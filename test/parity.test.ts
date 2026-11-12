@@ -48,10 +48,17 @@ describe("conformance vectors", () => {
     expect(fs.readFileSync(BUNDLED, "utf8")).toBe(fs.readFileSync(CANONICAL!, "utf8"));
   });
 
+  // The SDK now emits lowercase labels (NIP-SN §Wire Conventions); the shared
+  // cross-SDK fixture predates that and carries uppercase `Z`. Parity is on the
+  // numeric `(z, cc)` label, so compare case-insensitively.
+  const sameLabel = (actual: string, expected: string | undefined): void => {
+    expect(actual.toLowerCase()).toBe((expected ?? "").toLowerCase());
+  };
+
   for (const vector of byOp("add")) {
     it(`add: ${vector.name}`, () => {
       const result = combine(vector.inputs.map((i: { label: string }) => i.label));
-      expect(result.label).toBe(vector.expected.label);
+      sameLabel(result.label, vector.expected.label);
       expect(result.zBits).toBeCloseTo(vector.expected.z_bits!, 6);
       expectClose(result.difficulty(), vector.expected.difficulty!, 1e-9, 1e-6);
       expectClose(result.probabilityPerHash(), vector.expected.probability_per_hash!, 1e-9, 1e-18);
@@ -61,7 +68,7 @@ describe("conformance vectors", () => {
   for (const vector of byOp("subtract")) {
     it(`subtract: ${vector.name}`, () => {
       const result = Sharenote.from(vector.inputs.minuend.label).subtract(vector.inputs.subtrahend.label);
-      expect(result.label).toBe(vector.expected.label);
+      sameLabel(result.label, vector.expected.label);
       expect(result.zBits).toBeCloseTo(vector.expected.z_bits!, 6);
     });
   }
@@ -69,7 +76,7 @@ describe("conformance vectors", () => {
   for (const vector of byOp("scale")) {
     it(`scale: ${vector.name}`, () => {
       const result = Sharenote.from(vector.inputs.note.label).scale(vector.inputs.factor);
-      expect(result.label).toBe(vector.expected.label);
+      sameLabel(result.label, vector.expected.label);
       expect(result.zBits).toBeCloseTo(vector.expected.z_bits!, 6);
     });
   }

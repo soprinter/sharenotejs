@@ -2,73 +2,71 @@
  * The NIP-SN validation union, applied to a whole Nostr event.
  *
  * {@link validateEvent} dispatches a raw `{ kind, content, tags }` event to the
- * right domain validator and enforces the shared MUST-set
- * (`followup/VALIDATION-CONTRACT.md`): coordinate equality, 32-byte-hex block
- * hashes, the full A14 raw-header check (both clauses), the 35505 `chain`
- * requirement (D5), identity chain-hex / `pplns` rules, and telemetry shape. A
- * forged event throws a {@link SharenoteError}; a valid one returns cleanly.
+ * right domain validator for the redesigned "proof of energy" family:
+ * Sharenote (`1733`), Work Offer (`1734`), Accounting (`1735`), Identity
+ * (`10500`), and Telemetry (`20500`). A forged / malformed event throws a
+ * {@link SharenoteError}; a valid one returns cleanly.
+ *
+ * The **core** proof (A1) is a verdict, not a boolean — see
+ * {@link verifySharenote}; this union covers the companion kinds' shape rules
+ * plus a Sharenote's canonical-preimage check.
  */
 import { SharenoteError } from "./errors.js";
 import { SharenoteKind, type Tags } from "./kinds.js";
-import {
-  parseInvoiceTags,
-  parseShareTags,
-  validateInvoice,
-  validateShare,
-} from "./events/accounting.js";
-import { validateRawSharenoteEvent } from "./events/mint.js";
+import { validateAccountingEvent } from "./events/accounting.js";
+import { decodeSharenotePreimage } from "./events/sharenote.js";
 import { validateTelemetryEvent } from "./events/telemetry.js";
-import {
-  validateMinerIdentityEvent,
-  validatePoolIdentityEvent,
-} from "./identity.js";
+import { validateWorkOfferEvent } from "./events/workoffer.js";
+import { validateIdentityEvent } from "./identity.js";
 
 /** A raw Nostr event, as consumed by {@link validateEvent}. */
 export interface NostrEventLike {
   readonly kind: number;
   readonly content?: string;
   readonly tags: Tags;
+  readonly pubkey?: string;
 }
 
-/** Options for {@link validateEvent}. */
+/** Options for {@link validateEvent} (reserved for future per-kind knobs). */
 export interface ValidateEventOptions {
-  /**
-   * The primary chain's hex ID for a Raw Sharenote (kind 35510), known out of
-   * band. Forwarded to the A14 primary-present / primary-first checks.
-   */
-  readonly primaryChainId?: string;
+  /** Skip the Sharenote canonical-preimage decode (shape-only). */
+  readonly skipPreimageDecode?: boolean;
 }
 
 /**
- * Validate a NIP-SN event against the full MUST-set for its kind. Throws a
+ * Validate a NIP-SN event against the shape MUST-set for its kind. Throws a
  * {@link SharenoteError} describing the first violation; returns cleanly for a
  * valid event.
+ *
+ * For a Sharenote (`1733`) this checks that `content` is a canonical SNOT
+ * preimage; the A1 **verdict** (work + attribution + signature) is a separate,
+ * richer call — see {@link verifySharenote} and {@link verifyEvent}.
  *
  * @throws a {@link SharenoteError} for a forged/invalid event, or an
  *   unsupported kind.
  */
 export function validateEvent(event: NostrEventLike, opts?: ValidateEventOptions): void {
+  const content = event.content ?? "";
   switch (event.kind) {
-    case SharenoteKind.UnpaidInvoice:
-    case SharenoteKind.SettledInvoice:
-      validateInvoice(parseInvoiceTags(event.tags), event.kind);
+    case SharenoteKind.Sharenote:
+      if (!opts?.skipPreimageDecode) {
+        // A generic Sharenote's content MUST be a canonical SNOT preimage; a
+        // header-class share (SNP-10) carries a raw header instead and is not
+        // decoded here.
+        decodeSharenotePreimage(content);
+      }
       return;
-    case SharenoteKind.PendingShare:
-    case SharenoteKind.FinalizedShare:
-    case SharenoteKind.SharePayment:
-      validateShare(parseShareTags(event.tags), event.kind);
+    case SharenoteKind.WorkOffer:
+      validateWorkOfferEvent(content, event.tags);
       return;
-    case SharenoteKind.HashrateTelemetry:
-      validateTelemetryEvent(event.tags);
+    case SharenoteKind.Accounting:
+      validateAccountingEvent(content, event.tags);
       return;
-    case SharenoteKind.RawSharenote:
-      validateRawSharenoteEvent(event.tags, { primaryChainId: opts?.primaryChainId });
+    case SharenoteKind.Identity:
+      validateIdentityEvent(content, event.tags);
       return;
-    case SharenoteKind.MinerIdentity:
-      validateMinerIdentityEvent(event.tags);
-      return;
-    case SharenoteKind.PoolIdentity:
-      validatePoolIdentityEvent(event.content ?? "", event.tags);
+    case SharenoteKind.Telemetry:
+      validateTelemetryEvent(content, event.tags);
       return;
     default:
       throw new SharenoteError(`unsupported event kind: ${event.kind}`);

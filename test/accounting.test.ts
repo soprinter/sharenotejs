@@ -3,203 +3,144 @@ import { describe, expect, it } from "vitest";
 import {
   SharenoteError,
   SharenoteKind,
-  type Settlement,
-  buildInvoiceTags,
-  parseInvoiceTags,
-  buildShareTags,
-  parseShareTags,
-  validateInvoice,
-  validateShare,
-  computeHeightHash,
-  computePendingShareId,
-  computeFinalizedShareId,
-  createInvoice,
-  createShare,
-  pendingSettlement,
-  confirmedSettlement,
+  createAggregate,
+  createSplit,
+  createPayout,
+  buildAggregateTags,
+  buildSplitTags,
+  buildPayoutTags,
+  parseAccountingTags,
+  accountingType,
+  noteWeight,
+  allocateSplit,
+  aggregateDifficulty,
+  splitReconciles,
+  validateAccountingEvent,
+  TWO_256,
 } from "../src/index";
+import { loadVector } from "./load-vector";
 
-/** A valid 32-byte (64-hex-char) block hash for A7/A9 block-anchor checks. */
-const BH = "00".repeat(32);
-
-describe("accounting kinds", () => {
-  it("exposes the invoice and share kinds", () => {
-    expect(SharenoteKind.UnpaidInvoice).toBe(35500);
-    expect(SharenoteKind.SettledInvoice).toBe(35501);
-    expect(SharenoteKind.PendingShare).toBe(35503);
-    expect(SharenoteKind.FinalizedShare).toBe(35504);
-    expect(SharenoteKind.SharePayment).toBe(35505);
+describe("accounting (kind 1735, SNP-03)", () => {
+  it("is the regular immutable kind 1735", () => {
+    expect(SharenoteKind.Accounting).toBe(1735);
   });
-});
 
-describe("hash identifiers", () => {
-  it("computes a deterministic blake2b-256 height hash matching Go/Python", () => {
-    expect(computeHeightHash(843000)).toBe(computeHeightHash(843000));
-    expect(computeHeightHash(843000)).toHaveLength(64);
-    expect(computeHeightHash(843000)).toBe(
-      "9d83d89f11bc0b930935e9a58e93ac1e43cdcaf25e8e4d68dc4c96763208f479"
+  it("builds and parses an aggregate", () => {
+    const tags = buildAggregateTags(
+      createAggregate({ algorithm: "sha256d", offerId: "off", chain: "21", block: "843000", notes: ["n1", "n2"], n: "2", total: "34z58" })
     );
-    expect(computeHeightHash(1)).not.toBe(computeHeightHash(2));
+    expect(accountingType(tags)).toBe("aggregate");
+    const parsed = parseAccountingTags(tags);
+    expect(parsed.type).toBe("aggregate");
+    if (parsed.type === "aggregate") {
+      expect(parsed.algorithm).toBe("sha256d");
+      expect(parsed.notes).toEqual(["n1", "n2"]);
+      expect(parsed.n).toBe("2");
+      expect(parsed.total).toBe("34z58");
+    }
   });
 
-  it("varies share ids by their inputs", () => {
-    expect(computePendingShareId(100, "a", "rig01")).toBe(computePendingShareId(100, "a", "rig01"));
-    expect(computePendingShareId(100, "a", "rig01")).not.toBe(computePendingShareId(100, "a", "rig02"));
-    expect(computePendingShareId(100, "a", "w")).not.toBe(computePendingShareId(101, "a", "w"));
-    expect(computeFinalizedShareId(100, "a")).toHaveLength(64);
-    expect(computeFinalizedShareId(100, "a")).not.toBe(computeFinalizedShareId(100, "b"));
-  });
-});
-
-describe("invoices", () => {
-  it("builds and omits optional tags", () => {
-    const full = buildInvoiceTags(
-      createInvoice({ heightHash: "aabb", blockHash: "ccdd", height: 100, amount: 5000n, workers: 3n, shares: "34z10" })
+  it("builds and parses a split, each slice self-describing its backing notes", () => {
+    const tags = buildSplitTags(
+      createSplit({ algorithm: "sha256d", reward: 1000000n, slices: [
+        { id: "A", amount: 337008n, noteIds: ["na"] },
+        { id: "B", amount: 483328n, noteIds: ["nb", "nb2"] },
+      ] })
     );
-    expect(full).toEqual(
-      expect.arrayContaining([["d", "aabb"], ["b", "ccdd"], ["height", "100"], ["amount", "5000"], ["workers", "3"], ["shares", "34z10"]])
-    );
-
-    const minimal = buildInvoiceTags(createInvoice({ heightHash: "a", blockHash: "b", height: 1, amount: 1n, workers: 1n }));
-    expect(minimal.find((t) => t[0] === "shares")).toBeUndefined();
-    expect(minimal.find((t) => t[0] === "x")).toBeUndefined();
+    expect(tags).toContainEqual(["slice", "A", "337008", "na"]);
+    expect(tags).toContainEqual(["slice", "B", "483328", "nb", "nb2"]);
+    const parsed = parseAccountingTags(tags);
+    expect(parsed.type).toBe("split");
+    if (parsed.type === "split") {
+      expect(parsed.reward).toBe(1000000n);
+      expect(parsed.slices[1].noteIds).toEqual(["nb", "nb2"]);
+    }
   });
 
-  it("encodes settlement in short and full form", () => {
-    const unconfirmed = buildInvoiceTags(
-      createInvoice({ heightHash: "a", blockHash: "b", height: 1, amount: 1n, workers: 1n, settlement: pendingSettlement("txid123") })
+  it("builds and parses a payout with a fixed 4-element settle tuple", () => {
+    const tags = buildPayoutTags(
+      createPayout({ payee: "fc1q", amount: 990n, fee: 10n, forRef: "sliceA", settle: { ref: "txid", height: "843006", blockHash: "bh" } })
     );
-    expect(unconfirmed).toContainEqual(["x", "txid123"]);
-
-    const confirmed = buildInvoiceTags(
-      createInvoice({ heightHash: "a", blockHash: "b", height: 1, amount: 1n, workers: 1n, settlement: confirmedSettlement("txid123", 50, "bh") })
-    );
-    expect(confirmed).toContainEqual(["x", "txid123", "50", "bh"]);
+    expect(tags).toContainEqual(["settle", "txid", "843006", "bh"]);
+    const parsed = parseAccountingTags(tags);
+    expect(parsed.type).toBe("payout");
+    if (parsed.type === "payout") {
+      expect(parsed.amount).toBe(990n);
+      expect(parsed.fee).toBe(10n);
+      expect(parsed.settle).toEqual({ ref: "txid", height: "843006", blockHash: "bh" });
+    }
   });
 
-  it("parses, skipping short and unknown tags", () => {
-    const inv = parseInvoiceTags([["d"], ["d", "hh"], ["b", "bh"], ["height", "100"], ["amount", "5000"], ["workers", "3"], ["shares", "34z10"], ["unknown", "x"]]);
-    expect(inv).toMatchObject({ heightHash: "hh", blockHash: "bh", height: 100, amount: 5000n, workers: 3n, shares: "34z10" });
+  it("noteWeight is floor(2^256 * 2^128 / to_int(H))", () => {
+    const H = "00".repeat(31) + "04"; // to_int = 4
+    expect(noteWeight(H)).toBe((TWO_256 << 128n) / 4n);
   });
 
-  it("round-trips with a confirmed settlement", () => {
-    const inv = createInvoice({
-      heightHash: computeHeightHash(100), blockHash: "ab".repeat(32), height: 100, amount: 5000n, workers: 2n,
-      settlement: confirmedSettlement("ff".repeat(32), 101, "cd".repeat(32)),
+  it("aggregateDifficulty dedups by H and sums exact D", () => {
+    const H1 = "00".repeat(31) + "02";
+    const H2 = "00".repeat(31) + "04";
+    const agg = aggregateDifficulty([H1, H2, H1]); // H1 repeated → counted once
+    expect(agg.n).toBe(2);
+    expect(agg.dSum).toBe(TWO_256 / 2n + TWO_256 / 4n);
+  });
+
+  describe("validateAccountingEvent", () => {
+    it("rejects non-empty content, a missing acct, and a mismatched split sum", () => {
+      const splitTags = buildSplitTags(createSplit({ algorithm: "sha256d", reward: 100n, slices: [{ id: "A", amount: 100n, noteIds: ["n"] }] }));
+      expect(() => validateAccountingEvent("", splitTags)).not.toThrow();
+      expect(() => validateAccountingEvent("x", splitTags)).toThrow(/content/);
+      expect(() => validateAccountingEvent("", [["v", "1"]])).toThrow(/acct/);
+      expect(() => validateAccountingEvent("", [["acct", "split"], ["g", "sha256d"], ["reward", "100"], ["slice", "A", "99", "n"]])).toThrow(/reward/);
     });
-    const parsed = parseInvoiceTags(buildInvoiceTags(inv));
-    const s = parsed.settlement as Extract<Settlement, { confirmed: true }>;
-    expect(s.confirmed).toBe(true);
-    expect(s.txid).toBe("ff".repeat(32));
-    expect(s.blockHeight).toBe(101);
-  });
-
-  it("treats a tx with an empty block hash as unconfirmed", () => {
-    const inv = parseInvoiceTags([["d", "h"], ["x", "txid123", "50", ""]]);
-    expect(inv.settlement?.confirmed).toBe(false);
-  });
-
-  it("validates", () => {
-    expect(() => validateInvoice(createInvoice({ heightHash: computeHeightHash(100), blockHash: BH, height: 100, amount: 5000n }))).not.toThrow();
-    expect(() => validateInvoice(createInvoice({ height: 0, amount: 5000n }))).toThrow("height must be greater than zero");
-    expect(() => validateInvoice(createInvoice({ heightHash: "wrong", height: 100, amount: 5000n }))).toThrow("height hash mismatch");
-    expect(() => validateInvoice(createInvoice({ heightHash: computeHeightHash(100), blockHash: "deadbeef", height: 100, amount: 5000n }))).toThrow("block hash must be 32-byte hex");
-    expect(() => validateInvoice(createInvoice({ heightHash: computeHeightHash(100), blockHash: BH, height: 100, amount: 0n }))).toThrow("amount must be positive");
-  });
-
-  it("requires a full-form settlement for a settled invoice (A8)", () => {
-    const base = createInvoice({ heightHash: computeHeightHash(100), blockHash: BH, height: 100, amount: 5000n });
-    expect(() => validateInvoice(base, SharenoteKind.SettledInvoice)).toThrow("full-form settlement");
-    expect(() => validateInvoice({ ...base, settlement: pendingSettlement("tx") }, SharenoteKind.SettledInvoice)).toThrow("full-form settlement");
-    expect(() =>
-      validateInvoice({ ...base, settlement: confirmedSettlement("tx", 101, BH) }, SharenoteKind.SettledInvoice)
-    ).not.toThrow();
   });
 });
 
-describe("shares", () => {
-  it("builds the full tag set in order", () => {
-    const tags = buildShareTags(
-      createShare({
-        shareId: "sid", address: "addr", heightHash: "hh", blockHash: "bh", chainId: "15",
-        workers: ["rig01", "rig02"], height: 100, amount: 1000n, shares: "33z53", shareCount: 5n,
-        totalShares: "34z10", totalShareCount: 20n, timestamp: 1700000000, fee: 100n, estPaymentHeight: 200,
-        sharenoteEventIds: ["ev1", "ev2"],
-      })
-    );
-    expect(tags).toEqual(
-      expect.arrayContaining([
-        ["d", "sid"], ["a", "addr"], ["h", "hh"], ["b", "bh"], ["chain", "15"],
-        ["workers", "rig01", "rig02"], ["shares", "33z53", "5"], ["totalshares", "34z10", "20"],
-        ["timestamp", "1700000000"], ["fee", "100"], ["eph", "200"], ["sn", "ev1"], ["sn", "ev2"],
-      ])
-    );
+describe("accounting-split.json conformance", () => {
+  interface Vector {
+    algorithm: string;
+    reward: number;
+    slices: Array<{ note_H: string; amount: number }>;
+    rule: string;
+  }
+  const { data: v, canonicalMatches } = loadVector<Vector>("accounting-split.json");
+
+  it("bundled copy is byte-identical to the canonical nips vector", () => {
+    if (canonicalMatches !== null) expect(canonicalMatches).toBe(true);
   });
 
-  it("omits optional tags and skips blank event ids", () => {
-    const tags = buildShareTags(
-      createShare({ shareId: "s", address: "a", heightHash: "h", blockHash: "b", workers: ["w"], height: 1, amount: 1n, shares: "33z53", sharenoteEventIds: ["ev1", "  ", "", "ev2"] })
+  it("reproduces the fixed-point largest-remainder allocation exactly", () => {
+    const amounts = allocateSplit(
+      BigInt(v.reward),
+      v.slices.map((s) => ({ hashes: [s.note_H] }))
     );
-    expect(tags.find((t) => t[0] === "chain")).toBeUndefined();
-    expect(tags.find((t) => t[0] === "fee")).toBeUndefined();
-    expect(tags.find((t) => t[0] === "eph")).toBeUndefined();
-    expect(tags.find((t) => t[0] === "shares")).toEqual(["shares", "33z53"]);
-    expect(tags.filter((t) => t[0] === "sn")).toHaveLength(2);
+    expect(amounts.map(String)).toEqual(v.slices.map((s) => String(s.amount)));
+    // Σ slice == reward, exactly.
+    expect(amounts.reduce((a, b) => a + b, 0n)).toBe(BigInt(v.reward));
   });
 
-  it("parses counts and collects multiple sn tags", () => {
-    const s = parseShareTags([
-      ["d", "sid"], ["a", "addr"], ["h", "hh"], ["b", "bh"], ["workers", "w1", "w2"],
-      ["height", "1"], ["amount", "1"], ["shares", "33z53", "5"], ["totalshares", "34z10", "20"],
-      ["timestamp", "0"], ["sn", "ev1"], ["sn", "ev2", "ev3"], ["unknown", "v"],
-    ]);
-    expect(s.shareCount).toBe(5n);
-    expect(s.totalShareCount).toBe(20n);
-    expect(s.workers).toEqual(["w1", "w2"]);
-    expect(s.sharenoteEventIds).toEqual(["ev1", "ev2", "ev3"]);
-  });
+  it("splitReconciles accepts the honest split and rejects a cooked (same-sum) one", () => {
+    const noteIds = v.slices.map((_, i) => `note${i}`);
+    const resolve = (id: string): string => v.slices[noteIds.indexOf(id)].note_H;
 
-  it("round-trips a pending share", () => {
-    const share = createShare({
-      shareId: computePendingShareId(100, "addr1", "rig01"), address: "addr1", heightHash: computeHeightHash(100),
-      blockHash: "ab".repeat(32), workers: ["rig01"], height: 100, amount: 1000n, shares: "33z53", shareCount: 5n,
-      timestamp: 1700000000, fee: 100n, sharenoteEventIds: ["event1", "event2"],
-      settlement: pendingSettlement("cc".repeat(32)),
+    const honest = createSplit({
+      algorithm: v.algorithm,
+      reward: BigInt(v.reward),
+      slices: v.slices.map((s, i) => ({ id: `r${i}`, amount: BigInt(s.amount), noteIds: [noteIds[i]] })),
     });
-    const parsed = parseShareTags(buildShareTags(share));
-    expect(parsed.shareId).toBe(share.shareId);
-    expect(parsed.fee).toBe(100n);
-    expect(parsed.sharenoteEventIds).toEqual(["event1", "event2"]);
-    expect(parsed.settlement?.confirmed).toBe(false);
+    expect(splitReconciles(honest, resolve)).toBe(true);
+
+    // Shift one unit between two slices (same total) → MUST be rejected per-amount.
+    const cooked = createSplit({
+      ...honest,
+      slices: honest.slices.map((s, i) =>
+        i === 0 ? { ...s, amount: s.amount + 1n } : i === 1 ? { ...s, amount: s.amount - 1n } : s
+      ),
+    });
+    expect(splitReconciles(cooked, resolve)).toBe(false);
   });
+});
 
-  it("validates by kind", () => {
-    const pending = createShare({ shareId: computePendingShareId(100, "a", "rig01"), heightHash: computeHeightHash(100), blockHash: BH, height: 100, address: "a", workers: ["rig01"] });
-    expect(() => validateShare(pending, SharenoteKind.PendingShare)).not.toThrow();
-
-    const finalized = createShare({ shareId: computeFinalizedShareId(100, "a"), heightHash: computeHeightHash(100), blockHash: BH, height: 100, address: "a", workers: ["rig01"] });
-    expect(() => validateShare(finalized, SharenoteKind.FinalizedShare)).not.toThrow();
-
-    expect(() => validateShare(createShare({ height: 0, workers: ["w"] }), SharenoteKind.PendingShare)).toThrow("height must be greater than zero");
-    expect(() => validateShare(createShare({ heightHash: "wrong", height: 100, workers: ["w"] }), SharenoteKind.PendingShare)).toThrow("height hash mismatch");
-    expect(() => validateShare(createShare({ heightHash: computeHeightHash(100), blockHash: "deadbeef", height: 100, workers: ["w"] }), SharenoteKind.PendingShare)).toThrow("block hash must be 32-byte hex");
-    expect(() => validateShare(createShare({ heightHash: computeHeightHash(100), blockHash: BH, height: 100 }), SharenoteKind.PendingShare)).toThrow("at least one worker");
-    expect(() => validateShare(createShare({ shareId: "wrong", heightHash: computeHeightHash(100), blockHash: BH, height: 100, address: "a", workers: ["rig01"] }), SharenoteKind.PendingShare)).toThrow("shareID mismatch");
-    expect(() => validateShare(finalized, 99999 as SharenoteKind)).toThrow("unknown share kind");
-  });
-
-  it("requires a chain tag and full-form settlement for a share payment (A13/D5)", () => {
-    const base = createShare({ shareId: computeFinalizedShareId(100, "a"), heightHash: computeHeightHash(100), blockHash: BH, height: 100, address: "a", workers: ["rig01"] });
-    // No chain tag → rejected (no silent default).
-    expect(() => validateShare(base, SharenoteKind.SharePayment)).toThrow("chain tag");
-    // Chain present but no confirmed settlement → rejected.
-    expect(() => validateShare({ ...base, chainId: "15" }, SharenoteKind.SharePayment)).toThrow("full-form settlement");
-    // Chain + confirmed full-form settlement → accepted.
-    expect(() =>
-      validateShare({ ...base, chainId: "15", settlement: confirmedSettlement("tx", 101, BH) }, SharenoteKind.SharePayment)
-    ).not.toThrow();
-    // The builder also requires the chain for a payment.
-    expect(() => buildShareTags(base, SharenoteKind.SharePayment)).toThrow("chain tag");
-    expect(() => buildShareTags({ ...base, chainId: "15" }, SharenoteKind.SharePayment)).not.toThrow();
-  });
+it("throws SharenoteError on malformed accounting input", () => {
+  expect(() => parseAccountingTags([["v", "1"]])).toThrow(SharenoteError);
+  expect(() => allocateSplit(100n, [])).toThrow(SharenoteError);
 });

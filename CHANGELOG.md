@@ -6,46 +6,93 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Cross-SDK remediation for behavioural parity with the Go and Python SDKs against
-the frozen shared contract (`sdk_edge_tests.json`, `validation_tests.json`).
+**Event-layer migration to the redesigned "proof of energy" kinds** (NIP-SN +
+SNP-01…04). The `@noble/hashes`-only build gains `@noble/curves` for Schnorr
+verification. The exact Z-Arithmetic core (`Sharenote`, `combine`, `Work`,
+`exactDifficulty`, D1–D4 parity) is unchanged; only the event builders, parsers,
+validators, and kinds moved to the new family. Addresses SNJS-0003 (Telemetry)
+and SNJS-0004 (Identity).
 
 ### Added
 
-- **`Work`** — an exact, `bigint`-backed streaming accumulator of proof-of-work
-  with a proportional, floored `Payout`, mirroring Go's `Work`/`Work.Payout`
-  (NIP-SN A1/A11). `Sharenote.fromExactDifficulty` rebuilds a note from an exact
-  difficulty.
-- **Validation union.** `validateEvent` applies the full NIP-SN MUST-set
-  (A5–A16) to a whole `{ kind, content, tags }` event, backed by per-domain
-  validators `validateRawSharenoteEvent` (full A14 — both header-hash clauses,
-  shape, ordering), `validateTelemetryEvent` (A15), `validateMinerIdentityEvent`
-  / `validatePoolIdentityEvent` (A5/A6/A16). `is32ByteHex` / `isHex` predicates.
-- `test/exact.test.ts` and `test/validation.test.ts` load the two shared edge /
-  validation fixtures (canonical copy preferred, byte-identity guarded).
+- **Core Sharenote (`1733`).** The SNOT §Preimage Serialization codec
+  (`encodeSharenotePreimage` / `decodeSharenotePreimage`, strict: MAGIC,
+  u16 length-prefixes, no trailing bytes), `proofHash` recompute,
+  `difficultyFromHash`, `buildSharenoteTags` (advisory `v`/`g`/`z`/`r`/`o`),
+  `achievedLabel`, and **`verifySharenote`** returning the A1 verdict
+  `{ATTRIBUTED, UNATTRIBUTED, REJECT, SKIP}` (generic committed-identity check;
+  Tier-1 header-class ⇒ `UNATTRIBUTED`; unknown version/algorithm ⇒ `SKIP`).
+- **Header-class Tier-2 attribution (SNP-10).** `verifySharenote` now runs the
+  normative inclusion proof for a `sha256d-btcheader-id` share carrying
+  `target`/`coinbase`/`branch` tags (`content` = raw header hex): (1) work
+  `to_int(H) ≤ to_int(target)` little-endian; (2) fold `sha256d(coinbase)` up the
+  merkle `branch` (`acc ← sha256d(acc ‖ sibling)`, coinbase at index 0) to the
+  header's merkle-root field `header[36:68]`; (3) the coinbase `SNID‖pubkey`
+  commitment equals the share signer. All three pass ⇒ `ATTRIBUTED`; a missing
+  coinbase/commitment, non-folding branch, or mismatched identity ⇒ `REJECT`
+  (fail-closed). Reproduces `vectors/header-class-tier2.json`.
+- **Algorithm Registry.** `AlgorithmEntry`, `DEFAULT_REGISTRY` (`sha256d`,
+  `scrypt-1024`, `scrypt-2048`, header-class `sha256d-btcheader` /
+  `sha256d-btcheader-id`), `getAlgorithm`,
+  `registerAlgorithm` (rejects a non-header entry with `commitsIdentity=false`),
+  `sha256d`, `bigEndianToInt` / `littleEndianToInt`. Both header-class entries
+  compare in the chain's **little-endian** orientation; `sha256d-btcheader-id`
+  sets `commitsIdentity = true` (Tier-2, Mode B), `sha256d-btcheader` keeps
+  `commitsIdentity = false` (Tier-1, Mode A).
+- **Schnorr `verifyEvent`** — NIP-01 event-id recompute + BIP-340 verification
+  (`@noble/curves`), plus `computeEventId`. Verify-before-display (SNP-04 T1) /
+  verify-before-trust (SNP-01) are now constructible from the SDK.
+- **Exact integer `label ↔ target` map** (`src/label.ts`): the normative
+  `targetFromLabel` / `labelFromTarget` / `labelFromDifficulty` /
+  `targetForLabelComponents` over the embedded `S`-table (`SCALE_TABLE`, `TWO_256`)
+  — no float, no epsilon — so achieved labels and standing reproduce the vectors
+  byte-for-byte.
+- **Work Offer (`1734`, SNP-02).** `buildWorkOfferTags` / `parseWorkOfferTags`,
+  `offerBinding` / `offerBindingForOffer` (bare id vs `SHA256(offer_id ‖
+  template)`, optional length-prefixed `sub`), `templateMarker`,
+  `validateWorkOfferEvent` (V1), and `checkOnTemplate` (proof-of-templates
+  V2–V5).
+- **Accounting (`1735`, SNP-03).** `aggregate` / `split` / `payout` builders,
+  parsers (discriminated `parseAccountingTags`), and `validateAccountingEvent`,
+  plus the normative arithmetic: `noteWeight`, `allocateSplit` (fixed-point
+  largest-remainder, ties by smallest `H`), `aggregateDifficulty` (dedup by `H`,
+  exact `D`-sum), and `splitReconciles` (the watchtower per-amount check, A6).
+- **Identity standing (SNP-01).** `computeStanding` — ATTRIBUTED-only, one
+  algorithm, dedup by `H`, exact `D`-sum with its display label — plus
+  `discoveryFilter` (`{"kinds":[10500],"#g":[…]}`) and `identityWorksAlgorithm`.
+- Conformance tests reproducing `telemetry-20500.json`, `snp01-identity.json`,
+  `sharenote-1733.json`, `accounting-split.json`, and `work-offer.json` (bundled
+  under `test/vectors/`, canonical `nips/vectors` copy preferred + byte-identity
+  guarded).
 
 ### Changed
 
-- **`combine` is exact under composition (D3).** Folding a note that is itself
-  the result of a previous `combine` now reads its stored exact difficulty
-  rather than re-decomposing `2**zBits`, so the exact sum is preserved (A1).
-- **Note comparison orders by label components (D1).** `compareSharenotes`,
-  `Sharenote#compareTo`, and `#equals` compare `(z, centiBits)`; two notes with
-  the same label are equal even when their continuous `zBits` differ.
-- **Near-integer labels clamp, never carry (D2).** `labelComponents` clamps raw
-  cents to `[0, 99]` (no `(z+1)Z00` carry), matching Go/Python.
-- **Integer amounts are `bigint` (D4).** `Invoice.amount`/`workers`,
-  `Share.amount`/`fee`/`shareCount`/`totalShareCount`, and
-  `PayoutThreshold.amount` round-trip exactly across the full int64 range.
-- **35505 requires an explicit `chain` (D5).** `buildShareTags(share, kind)`
-  and `validateShare`/`validateEvent` reject a Share Payment without a `chain`
-  tag — no silent default.
-- **Invoice/share validation** adds the 32-byte-hex block-hash check (A7/A9),
-  the raw-header leading-zero bound (A14 clause 2), and A8/A13 settlement checks.
-- Amount/fee/threshold documentation uses "the coin's base unit" (satoshi only
-  as a Bitcoin example); on-wire tag names are unchanged (D8).
-- `package.json` `exports` nests per-condition `{ types, default }` so the CJS
-  build resolves its own `.d.cts` types. Migration table completed; `readonly`
-  claims in the README tightened to match the code.
+- **Kinds migrated** on `SharenoteKind`: `Sharenote=1733`, `WorkOffer=1734`,
+  `Accounting=1735`, `Identity=10500`, `Telemetry=20500`.
+- **Telemetry (`20500`, SNP-04, SNJS-0003).** `buildTelemetryTags` /
+  `parseTelemetryTags` / `validateTelemetryEvent` rewritten to the self-describing
+  `rate` / `unit` grammar: positional head at element `[1]`, sub-fields split on
+  the **first** colon (so `ua:` may contain `:`), prefix `[a-z][a-z0-9_]*`,
+  **ignore** unknown sub-fields/tags, keep-**first** on duplicate, a zero `rej:`
+  omitted. `effectiveTotalRate` sums unit rates as `bigint`.
+- **Identity (`10500`, SNP-01, SNJS-0004).** `createMinerIdentity` /
+  `createPoolIdentity` and the build/parse/validate helpers rewritten to the
+  role-neutral `10500` shape with `v` / `g` (0+) / `role` / `endpoint` / `addr`
+  tags, so `#g` discovery is constructible from the SDK.
+- **`formatLabel` emits lowercase `z`** (`34z10`); `Sharenote#label` /
+  `#toString` follow (NIP-SN §Wire Conventions). Parsing still accepts any case.
+- `validateEvent` now dispatches the redesigned kinds; a `1733` event is checked
+  for a canonical SNOT preimage (the A1 verdict is the richer `verifySharenote`).
+
+### Removed
+
+- The pre-redesign kinds and their machinery: Hashrate Telemetry (`35502`), Miner
+  / Pool Identity (`10520`/`10521`), pool accounting invoices/shares
+  (`35500`/`35501`/`35503`/`35504`/`35505`), Raw Sharenote / AuxPoW (`35510`), and
+  Operator Message (`35515`) — with `events/mint.ts`, `events/settlement.ts`, the
+  old `events/accounting.ts`/`identity.ts` surface, the `Settlement` union, and
+  the `validation_tests.json` fixture (superseded by in-tree new-kind cases).
+  Merged mining is now expressed by reuse + dedup, not an AuxPoW array.
 
 ## [2.0.0] - 2026-11-02
 

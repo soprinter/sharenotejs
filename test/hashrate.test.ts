@@ -111,9 +111,9 @@ describe("probability and required hashrate", () => {
 
 describe("hashrate <-> note", () => {
   it("recovers a note from hashrate (number, string, descriptor)", () => {
-    expect(sharenoteFromHashrate(2.480651469003486e9, 5).label).toBe("33Z53");
-    expect(sharenoteFromHashrate("2.480651469 GH/s", 5).label).toBe("33Z53");
-    expect(sharenoteFromHashrate({ value: 2.480651469003486, unit: HashrateUnit.GHps }, 5).label).toBe("33Z53");
+    expect(sharenoteFromHashrate(2.480651469003486e9, 5).label).toBe("33z53");
+    expect(sharenoteFromHashrate("2.480651469 GH/s", 5).label).toBe("33z53");
+    expect(sharenoteFromHashrate({ value: 2.480651469003486, unit: HashrateUnit.GHps }, 5).label).toBe("33z53");
     expect(sharenoteFromHashrate(5e9, 5, { reliability: ReliabilityId.Often95 }).z).toBeGreaterThan(0);
     expect(sharenoteFromHashrate(5e9, 5, { reliability: 0.95 }).z).toBeGreaterThan(0);
   });
@@ -130,7 +130,7 @@ describe("hashrate <-> note", () => {
 describe("estimate and plan", () => {
   it("builds a bill estimate", () => {
     const bill = estimate("33Z53", 5, { reliability: 0.95 });
-    expect(bill.label).toBe("33Z53");
+    expect(bill.label).toBe("33z53");
     expect(bill.requiredHashratePrimary).toBeCloseTo((2 ** bill.zBits / 5) * -Math.log(1 - 0.95), 6);
     expect(bill.requiredHashrateHuman.unit).toBe("GH/s");
     expect(bill.probabilityDisplay.startsWith("1 / 2^")).toBe(true);
@@ -149,7 +149,7 @@ describe("estimate and plan", () => {
 
   it("estimates many notes", () => {
     const bills = estimateMany(["33Z53", "20Z10"], 5);
-    expect(bills.map((b) => b.label)).toEqual(["33Z53", "20Z10"]);
+    expect(bills.map((b) => b.label)).toEqual(["33z53", "20z10"]);
   });
 
   it("plans a note from a rig's hashrate", () => {

@@ -6,103 +6,154 @@ import {
   buildTelemetryTags,
   parseTelemetryTags,
   createTelemetry,
-  createTelemetryWorker,
+  createTelemetryUnit,
+  effectiveTotalRate,
+  validateTelemetryEvent,
+  type Tags,
 } from "../src/index";
+import { loadVector } from "./load-vector";
 
-describe("telemetry (kind 35502)", () => {
-  it("is kind 35502", () => {
-    expect(SharenoteKind.HashrateTelemetry).toBe(35502);
+describe("telemetry (kind 20500, SNP-04)", () => {
+  it("is kind 20500", () => {
+    expect(SharenoteKind.Telemetry).toBe(20500);
   });
 
   describe("buildTelemetryTags", () => {
-    it("emits an address-only tag", () => {
-      expect(buildTelemetryTags(createTelemetry({ address: "fc1q" }))).toEqual([["a", "fc1q"]]);
-    });
-
-    it("emits an aggregate `all` tag with inline msn, taking priority over `h`", () => {
+    it("emits v/g and a self-describing rate total + unit", () => {
       const tags = buildTelemetryTags(
-        createTelemetry({ address: "fc1q", totalHashrate: "5000", hashrate: "1000", meanSharenote: "33z55" })
-      );
-      expect(tags).toContainEqual(["all", "5000", "msn:33z55"]);
-      expect(tags.find((t) => t[0] === "h")).toBeUndefined();
-    });
-
-    it("falls back to an `h` tag with inline msn", () => {
-      const tags = buildTelemetryTags(createTelemetry({ address: "fc1q", hashrate: "1000", meanSharenote: "30z00" }));
-      expect(tags).toContainEqual(["h", "1000", "msn:30z00"]);
-      expect(tags.find((t) => t[0] === "all")).toBeUndefined();
-    });
-
-    it("encodes a full worker, omitting crsn when zero", () => {
-      const full = buildTelemetryTags(
         createTelemetry({
-          address: "fc1q",
-          workers: [
-            createTelemetryWorker({
-              name: "rig01", hashrate: "2500", sharenote: "33z53", meanSharenote: "33z50",
-              countSharenotes: 42, countRejectedSharenotes: 3, meanTimeSec: "4.2",
-              lastAcceptedUnix: 1700000000, userAgent: "bmminer/2.0",
-            }),
+          algorithm: "sha256d",
+          total: { rate: "480000000000", msn: "34z10", unknown: {} },
+          units: [
+            createTelemetryUnit({ id: "unit-01", rate: "240000000000", msn: "34z12", n: "1842", rej: "3", last: "1743638400", ua: "prover/2.0.0" }),
           ],
         })
       );
-      const tag = full.find((t) => t[0] === "w:rig01")!;
-      expect(tag).toEqual(expect.arrayContaining(["h:2500", "sn:33z53", "msn:33z50", "csn:42", "crsn:3", "mt:4.2", "lsn:1700000000", "ua:bmminer/2.0"]));
-
-      const minimal = buildTelemetryTags(createTelemetry({ address: "fc1q", workers: [createTelemetryWorker({ name: "rig01" })] }));
-      const minTag = minimal.find((t) => t[0] === "w:rig01")!;
-      expect(minTag).toContain("csn:0");
-      expect(minTag.some((f) => f.startsWith("crsn:"))).toBe(false);
+      expect(tags).toContainEqual(["v", "1"]);
+      expect(tags).toContainEqual(["g", "sha256d"]);
+      expect(tags).toContainEqual(["rate", "480000000000", "msn:34z10"]);
+      expect(tags.find((t) => t[0] === "unit")).toEqual([
+        "unit", "unit-01", "rate:240000000000", "msn:34z12", "n:1842", "rej:3", "last:1743638400", "ua:prover/2.0.0",
+      ]);
     });
 
-    it("preserves worker order and skips blank names", () => {
+    it("omits a zero rej: sub-field and lowercases msn", () => {
       const tags = buildTelemetryTags(
-        createTelemetry({
-          address: "fc1q",
-          workers: [createTelemetryWorker({ name: "rig01" }), createTelemetryWorker({ name: "  " }), createTelemetryWorker({ name: "rig02" })],
-        })
+        createTelemetry({ algorithm: "sha256d", units: [createTelemetryUnit({ id: "u", rate: "5", rej: "0", msn: "34Z08" })] })
       );
-      expect(tags.filter((t) => t[0].startsWith("w:")).map((t) => t[0])).toEqual(["w:rig01", "w:rig02"]);
+      const unit = tags.find((t) => t[0] === "unit")!;
+      expect(unit.some((f) => f.startsWith("rej:"))).toBe(false);
+      expect(unit).toContain("msn:34z08");
     });
 
-    it("throws when address is missing", () => {
-      expect(() => buildTelemetryTags(createTelemetry())).toThrow(SharenoteError);
+    it("throws without an algorithm, without any rate/unit, or with a blank unit id", () => {
+      expect(() => buildTelemetryTags(createTelemetry({ units: [createTelemetryUnit({ id: "u", rate: "1" })] }))).toThrow(SharenoteError);
+      expect(() => buildTelemetryTags(createTelemetry({ algorithm: "sha256d" }))).toThrow(SharenoteError);
+      expect(() => buildTelemetryTags(createTelemetry({ algorithm: "sha256d", units: [createTelemetryUnit({ id: "  ", rate: "1" })] }))).toThrow(SharenoteError);
     });
   });
 
   describe("parseTelemetryTags", () => {
-    it("requires an address", () => {
-      expect(() => parseTelemetryTags([["h", "1000"]])).toThrow(SharenoteError);
-      expect(() => parseTelemetryTags([])).toThrow(SharenoteError);
+    it("splits sub-fields on the FIRST colon (ua may contain ':') and ignores unknowns", () => {
+      const t = parseTelemetryTags([
+        ["v", "1"], ["g", "sha256d"],
+        ["unit", "unit-x", "rate:5", "temp:71", "fanrpm:3000", "ua:prover/2.0.0+exp:beta"],
+        ["futuretag", "ignored"],
+      ]);
+      expect(t.units).toHaveLength(1);
+      expect(t.units[0].rate).toBe("5");
+      expect(t.units[0].ua).toBe("prover/2.0.0+exp:beta");
+      expect(t.units[0].unknown).toEqual({ temp: "71", fanrpm: "3000" });
     });
 
-    it("extracts the aggregate msn, preferring `all` over `h`", () => {
-      const hr = parseTelemetryTags([["a", "fc1q"], ["all", "5000", "msn:33z55"], ["h", "1000", "msn:30z00"]]);
-      expect(hr.totalHashrate).toBe("5000");
-      expect(hr.meanSharenote).toBe("33z55");
+    it("keeps the FIRST on a duplicate prefix and drops a no-colon element", () => {
+      const t = parseTelemetryTags([["v", "1"], ["g", "sha256d"], ["unit", "u", "rate:1", "rate:2", "nocolon"]]);
+      expect(t.units[0].rate).toBe("1");
     });
 
-    it("ignores malformed worker fields", () => {
-      const hr = parseTelemetryTags([["a", "fc1q"], ["w:", "h:100"], ["w:rig01", "unknown:v", "nocolon", "h:", "sn:33z53"]]);
-      expect(hr.workers).toHaveLength(1);
-      expect(hr.workers[0].hashrate).toBe("");
-      expect(hr.workers[0].sharenote).toBe("33z53");
+    it("drops a unit with an empty id and keeps the first total", () => {
+      const t = parseTelemetryTags([
+        ["v", "1"], ["g", "sha256d"],
+        ["rate", "100", "msn:10z00"], ["rate", "999"],
+        ["unit", "", "rate:1"],
+      ]);
+      expect(t.total?.rate).toBe("100");
+      expect(t.units).toHaveLength(0);
     });
   });
 
-  it("round-trips a full snapshot", () => {
-    const telemetry = createTelemetry({
-      address: "fc1qtest", totalHashrate: "5000", meanSharenote: "33z55",
-      workers: [
-        createTelemetryWorker({ name: "rig01", hashrate: "2500", countSharenotes: 42, countRejectedSharenotes: 3, userAgent: "bmminer/2.0" }),
-        createTelemetryWorker({ name: "rig02", hashrate: "2500", countSharenotes: 38 }),
-      ],
+  it("derives the effective total by summing unit rates when no rate total is present", () => {
+    const t = parseTelemetryTags([
+      ["v", "1"], ["g", "sha256d"],
+      ["unit", "a", "rate:240000000000"], ["unit", "b", "rate:240000000000"],
+    ]);
+    expect(effectiveTotalRate(t)).toBe(480000000000n);
+  });
+
+  describe("validateTelemetryEvent (T3/T5)", () => {
+    const base: Tags = [["v", "1"], ["g", "sha256d"], ["unit", "u", "rate:1"]];
+    it("accepts a well-formed gauge and rejects shape violations", () => {
+      expect(() => validateTelemetryEvent("", base)).not.toThrow();
+      expect(() => validateTelemetryEvent("not-empty", base)).toThrow(SharenoteError);
+      expect(() => validateTelemetryEvent("", [["g", "sha256d"], ["unit", "u", "rate:1"]])).toThrow(/one v/);
+      expect(() => validateTelemetryEvent("", [["v", "1"], ["v", "1"], ["g", "sha256d"], ["unit", "u", "rate:1"]])).toThrow(/one v/);
+      expect(() => validateTelemetryEvent("", [["v", "1"], ["g", "sha256d"]])).toThrow(/at least one/);
+      expect(() => validateTelemetryEvent("", [["v", "1"], ["g", "sha256d"], ["unit", "", "rate:1"]])).toThrow(/element 1/);
+      expect(() => validateTelemetryEvent("", [["v", "1"], ["g", "sha256d"], ["unit", "u", "n:5"]])).toThrow(/rate:/);
     });
-    const parsed = parseTelemetryTags(buildTelemetryTags(telemetry));
-    expect(parsed.address).toBe("fc1qtest");
-    expect(parsed.meanSharenote).toBe("33z55");
-    expect(parsed.workers).toHaveLength(2);
-    expect(parsed.workers[0].countRejectedSharenotes).toBe(3);
-    expect(parsed.workers[0].userAgent).toBe("bmminer/2.0");
+  });
+});
+
+describe("telemetry-20500.json conformance", () => {
+  interface Vector {
+    event: { kind: number; content: string; tags: Tags };
+    expect: {
+      v: string; g: string; has_total: boolean; total_rate: string; total_msn: string;
+      units: Array<{ id: string; rate: string; msn: string; n: string; rej: string; last: string; ua: string }>;
+      effective_total_rate: string; unit_rate_sum: string; rej_omitted_is_zero: boolean;
+    };
+    tolerance: { tags: Tags; expect_units: Array<{ id: string; rate: string; ua: string; unknown: Record<string, string> }> };
+  }
+  const { data: v, canonicalMatches } = loadVector<Vector>("telemetry-20500.json");
+
+  it("bundled copy is byte-identical to the canonical nips vector", () => {
+    if (canonicalMatches !== null) expect(canonicalMatches).toBe(true);
+  });
+
+  it("parses the golden gauge: v/g, total, per-unit table, omitted-rej→0", () => {
+    const t = parseTelemetryTags(v.event.tags);
+    expect(t.version).toBe(v.expect.v);
+    expect(t.algorithm).toBe(v.expect.g);
+    expect(t.total).not.toBeNull();
+    expect(t.total!.rate).toBe(v.expect.total_rate);
+    expect(t.total!.msn).toBe(v.expect.total_msn);
+
+    expect(t.units).toHaveLength(v.expect.units.length);
+    v.expect.units.forEach((e, i) => {
+      const u = t.units[i];
+      expect(u.id).toBe(e.id);
+      expect(u.rate).toBe(e.rate);
+      expect(u.msn).toBe(e.msn);
+      expect(u.n).toBe(e.n);
+      expect(u.rej).toBe(e.rej); // unit-02 rej was omitted → ""
+      expect(u.last).toBe(e.last);
+      expect(u.ua).toBe(e.ua);
+    });
+
+    // rej omitted reads back as 0.
+    expect(t.units[1].rej === "" ? 0 : Number(t.units[1].rej)).toBe(0);
+    // Effective total equals both the declared total and the unit-rate sum.
+    expect(effectiveTotalRate(t).toString()).toBe(v.expect.effective_total_rate);
+  });
+
+  it("ignores unknown sub-fields and an unknown top-level tag (tolerance case)", () => {
+    const t = parseTelemetryTags(v.tolerance.tags);
+    expect(t.units).toHaveLength(v.tolerance.expect_units.length);
+    const e = v.tolerance.expect_units[0];
+    const u = t.units[0];
+    expect(u.id).toBe(e.id);
+    expect(u.rate).toBe(e.rate);
+    expect(u.ua).toBe(e.ua); // ua: value may itself contain a colon
+    expect(u.unknown).toEqual(e.unknown);
   });
 });

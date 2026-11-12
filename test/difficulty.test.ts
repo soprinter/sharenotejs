@@ -23,23 +23,23 @@ describe("Sharenote construction", () => {
     expect(note.z).toBe(33);
     expect(note.centiBits).toBe(53);
     expect(note.zBits).toBeCloseTo(33 + 53 * CENTIBIT_STEP, 12);
-    expect(note.label).toBe("33Z53");
-    expect(note.toString()).toBe("33Z53");
+    expect(note.label).toBe("33z53");
+    expect(note.toString()).toBe("33z53");
   });
 
   it("builds from a total centi-bit count", () => {
-    expect(Sharenote.fromCentiBits(3353).label).toBe("33Z53");
+    expect(Sharenote.fromCentiBits(3353).label).toBe("33z53");
   });
 
   it("builds from continuous zBits, deriving the label floor", () => {
-    expect(Sharenote.fromZBits(33.537812).label).toBe("33Z53");
+    expect(Sharenote.fromZBits(33.537812).label).toBe("33z53");
     expect(Sharenote.fromZBits(33 + 53 * CENTIBIT_STEP).zBits).toBeCloseTo(33.53, 12);
   });
 
   it("builds from a float64 difficulty", () => {
     const note = Sharenote.fromDifficulty(2 ** 10);
     expect(note.zBits).toBe(10);
-    expect(note.label).toBe("10Z00");
+    expect(note.label).toBe("10z00");
   });
 
   it("parses every supported label form", () => {
@@ -58,9 +58,9 @@ describe("Sharenote construction", () => {
   });
 
   it("coerces strings and numbers via Sharenote.from", () => {
-    expect(Sharenote.from("33Z53").label).toBe("33Z53");
-    expect(Sharenote.from(33.53).label).toBe("33Z53");
-    expect(Sharenote.from(Sharenote.fromLabel("33Z53")).label).toBe("33Z53");
+    expect(Sharenote.from("33Z53").label).toBe("33z53");
+    expect(Sharenote.from(33.53).label).toBe("33z53");
+    expect(Sharenote.from(Sharenote.fromLabel("33Z53")).label).toBe("33z53");
   });
 
   it("rejects malformed input", () => {
@@ -96,7 +96,7 @@ describe("queries", () => {
   });
 
   it("formats labels", () => {
-    expect(formatLabel(57, 12)).toBe("57Z12");
+    expect(formatLabel(57, 12)).toBe("57z12");
   });
 });
 
@@ -116,9 +116,9 @@ describe("target and nBits", () => {
   it("round-trips nBits", () => {
     const nbits = Sharenote.fromLabel("33Z53").toNBits();
     expect(nbits).toMatch(/^[0-9a-f]{8}$/);
-    expect(Sharenote.fromNBits("19752b59").label).toBe("57Z12");
+    expect(Sharenote.fromNBits("19752b59").label).toBe("57z12");
     // 1d00ffff is Bitcoin's difficulty-1 target => zBits ~ 32.00002.
-    expect(Sharenote.fromNBits("1d00ffff").label).toBe("32Z00");
+    expect(Sharenote.fromNBits("1d00ffff").label).toBe("32z00");
   });
 
   it("rejects bad nBits", () => {
@@ -143,9 +143,9 @@ describe("target and nBits", () => {
 
 describe("arithmetic", () => {
   it("adds (combines) in difficulty space", () => {
-    expect(combine(["25Z00", "25Z00"]).label).toBe("26Z00");
+    expect(combine(["25Z00", "25Z00"]).label).toBe("26z00");
     const combined = combine(["33Z53", "20Z10"]);
-    expect(combined.label).toBe("33Z53");
+    expect(combined.label).toBe("33z53");
     const expected = Math.log2(2 ** 33.53 + 2 ** 20.1);
     expect(combined.zBits).toBeCloseTo(expected, 12);
     expect(Sharenote.fromLabel("33Z53").add("20Z10").zBits).toBeCloseTo(expected, 12);
@@ -156,13 +156,13 @@ describe("arithmetic", () => {
   });
 
   it("subtracts, clamping to zero", () => {
-    expect(Sharenote.fromLabel("33Z53").subtract("20Z10").label).toBe("33Z52");
+    expect(Sharenote.fromLabel("33Z53").subtract("20Z10").label).toBe("33z52");
     expect(Sharenote.fromLabel("10Z00").subtract("33Z53").zBits).toBe(0);
   });
 
   it("scales difficulty", () => {
-    expect(Sharenote.fromLabel("20Z10").scale(1.5).label).toBe("20Z68");
-    expect(Sharenote.fromLabel("33Z53").scale(0).label).toBe("0Z00");
+    expect(Sharenote.fromLabel("20Z10").scale(1.5).label).toBe("20z68");
+    expect(Sharenote.fromLabel("33Z53").scale(0).label).toBe("0z00");
     expect(() => Sharenote.fromLabel("33Z53").scale(-1)).toThrow(SharenoteError);
     expect(() => Sharenote.fromLabel("33Z53").scale(Number.NaN)).toThrow(SharenoteError);
   });
@@ -202,7 +202,7 @@ describe("exact serial aggregation", () => {
     const combined = combine(Array.from({ length: 1024 }, () => "0Z00"));
     expect(exactDifficultyToNumber(combined.exactDifficulty)).toBe(1024);
     expect(combined.zBits).toBe(10);
-    expect(combined.label).toBe("10Z00");
+    expect(combined.label).toBe("10z00");
   });
 
   it("is order-independent bit-for-bit", () => {
@@ -289,7 +289,7 @@ describe("exact arithmetic survives scale, subtract, and ratio (fuzz regression)
     // 2**7.3 - 2**5.1 is not exactly representable as a float64; the exact
     // difference has 54 significant bits that a float subtraction would drop.
     const diff = Sharenote.fromLabel("7Z30").subtract("5Z10");
-    expect(diff.label).toBe("6Z94");
+    expect(diff.label).toBe("6z94");
     expect(diff.exactDifficulty.sig).toBe(17351487518213693n);
     expect(diff.exactDifficulty.exp).toBe(-47);
 

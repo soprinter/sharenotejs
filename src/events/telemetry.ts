@@ -1,220 +1,287 @@
 /**
- * Hashrate telemetry events ({@link SharenoteKind.HashrateTelemetry}, kind 35502).
+ * **Telemetry** — a live work-rate gauge (kind `20500`, SNP-04).
  *
- * A miner streams live per-farm and per-worker metrics. All data travels in
- * tags to keep high-frequency broadcasts small, so the event `content` is empty.
+ * A reporter streams its current rate and mean difficulty so operators and
+ * dashboards watch contribution in real time. It is **advisory**, **ephemeral**,
+ * and **never valued** — a dashboard MUST verify the signature before display
+ * (T1) and MUST NOT let any value here influence accounting (T2). `content` is
+ * empty; every value rides a tag.
+ *
+ * The `rate` / `unit` tags are **self-describing**: element `[1]` is a
+ * positional head (the bare total / the unit-id), and every element after it is
+ * a `<prefix>:<value>` sub-field split on the **first** colon. Unknown
+ * sub-fields and unknown top-level tags are **ignored, never rejected**
+ * (forward-compatibility), and a duplicate prefix keeps the **first**.
  */
 import { SharenoteError } from "../errors.js";
 import { type Tags } from "../kinds.js";
 
-const WORKER_PREFIX = "w:";
-
-/** One worker's telemetry sub-fields (the `w:<name>` tag). */
-export interface TelemetryWorker {
-  /** The worker name (the part after `w:`). */
-  name: string;
-  /** EMA-adjusted hashrate in H/s (`h:`). */
-  hashrate: string;
-  /** Minimum difficulty actively assigned (`sn:`). */
-  sharenote: string;
-  /** Mean Sharenote achieved (`msn:`). */
-  meanSharenote: string;
-  /** Count of accepted sharenotes (`csn:`). */
-  countSharenotes: number;
-  /** Count of rejected sharenotes (`crsn:`, omitted when zero). */
-  countRejectedSharenotes: number;
-  /** Mean seconds between accepted shares (`mt:`). */
-  meanTimeSec: string;
-  /** Unix timestamp of the last valid share (`lsn:`). */
-  lastAcceptedUnix: number;
-  /** The mining software's user-agent (`ua:`). */
-  userAgent: string;
+/** One unit's live stats (a `unit` tag). */
+export interface TelemetryUnit {
+  /** The unit id — element `[1]`, positional (MUST be non-empty). */
+  id: string;
+  /** `rate:` — current work-rate, a non-negative decimal integer of units/s. */
+  rate: string;
+  /** `msn:` — mean-difficulty label `NNzcc` (lowercase), or empty. */
+  msn: string;
+  /** `n:` — accepted-proof count, or empty. */
+  n: string;
+  /** `rej:` — rejected count; **omitted when zero**, read back as `""` (→ 0). */
+  rej: string;
+  /** `last:` — Unix seconds of the last accepted proof, or empty. */
+  last: string;
+  /** `ua:` — the software-agent string (opaque; may itself contain `:`). */
+  ua: string;
+  /** Unknown sub-fields, captured but never interpreted (forward-compat). */
+  unknown: Record<string, string>;
 }
 
-/** A miner's telemetry snapshot. */
+/** The aggregate `rate` total (a `rate` tag). */
+export interface TelemetryTotal {
+  /** The bare total rate — element `[1]`, positional. */
+  rate: string;
+  /** `msn:` — inline mean-difficulty label, or empty. */
+  msn: string;
+  /** Unknown sub-fields on the total, captured but never interpreted. */
+  unknown: Record<string, string>;
+}
+
+/** A Telemetry gauge: one algorithm, an optional total, and zero+ units. */
 export interface Telemetry {
-  /** The chain address of the mining operation (the `a` tag). */
-  address: string;
-  /** Total EMA-adjusted hashrate across all workers (the `all` tag). */
-  totalHashrate: string;
-  /** The inline Mean Sharenote label carried with `all`/`h`. */
-  meanSharenote: string;
-  /** A single worker's hashrate when there is no aggregate (the `h` tag). */
-  hashrate: string;
-  /** Per-worker metrics, sorted alphabetically by name. */
-  workers: TelemetryWorker[];
+  /** The schema version (the `v` tag). */
+  version: string;
+  /** The algorithm the work-rate is measured in (the `g` tag, lowercase). */
+  algorithm: string;
+  /** The aggregate total rate, or `null` when only units are reported. */
+  total: TelemetryTotal | null;
+  /** Per-unit stats. */
+  units: TelemetryUnit[];
 }
 
-/** Create a {@link TelemetryWorker}, filling defaults for omitted fields. */
-export function createTelemetryWorker(
-  partial: Partial<TelemetryWorker> & { name: string }
-): TelemetryWorker {
+/** Create a {@link TelemetryUnit}, filling defaults for omitted fields. */
+export function createTelemetryUnit(
+  partial: Partial<TelemetryUnit> & { id: string }
+): TelemetryUnit {
   return {
-    hashrate: "",
-    sharenote: "",
-    meanSharenote: "",
-    countSharenotes: 0,
-    countRejectedSharenotes: 0,
-    meanTimeSec: "",
-    lastAcceptedUnix: 0,
-    userAgent: "",
+    rate: "0",
+    msn: "",
+    n: "",
+    rej: "",
+    last: "",
+    ua: "",
+    unknown: {},
     ...partial,
   };
 }
 
-/** Create a {@link Telemetry}, filling defaults for omitted fields. */
+/** Create a {@link Telemetry} gauge, filling defaults for omitted fields. */
 export function createTelemetry(partial?: Partial<Telemetry>): Telemetry {
   return {
-    address: "",
-    totalHashrate: "",
-    meanSharenote: "",
-    hashrate: "",
-    workers: [],
+    version: "1",
+    algorithm: "",
+    total: null,
+    units: [],
     ...partial,
   };
 }
 
-function buildWorkerTag(worker: TelemetryWorker): string[] | null {
-  const name = worker.name.trim();
-  if (!name) return null;
+const PREFIX_RE = /^[a-z][a-z0-9_]*$/;
 
-  const tag = [`${WORKER_PREFIX}${name}`];
-  if (worker.hashrate) tag.push(`h:${worker.hashrate}`);
-  if (worker.sharenote) tag.push(`sn:${worker.sharenote}`);
-  if (worker.meanSharenote) tag.push(`msn:${worker.meanSharenote}`);
-  tag.push(`csn:${worker.countSharenotes}`);
-  if (worker.countRejectedSharenotes > 0) tag.push(`crsn:${worker.countRejectedSharenotes}`);
-  if (worker.meanTimeSec) tag.push(`mt:${worker.meanTimeSec}`);
-  if (worker.lastAcceptedUnix) tag.push(`lsn:${worker.lastAcceptedUnix}`);
-  if (worker.userAgent) tag.push(`ua:${worker.userAgent}`);
-  return tag;
-}
-
-function inlineMeanSharenote(fields: readonly string[]): string {
-  for (const field of fields) {
-    if (field.startsWith("msn:")) return field.slice(4);
-  }
-  return "";
+/** Append a `<prefix>:<value>` sub-field to `tag` when `value` is non-empty. */
+function pushSubField(tag: string[], prefix: string, value: string): void {
+  if (value !== "") tag.push(`${prefix}:${value}`);
 }
 
 /**
- * Encode a {@link Telemetry} snapshot as Nostr event tags.
+ * Encode a {@link Telemetry} gauge as Nostr event tags. Emits `["v",…]`,
+ * `["g",…]`, an optional `["rate",<total>,…]`, and one `["unit",<id>,…]` per
+ * unit — each sub-field as `<prefix>:<value>`, a zero `rej:` and any empty field
+ * **omitted**. Labels (`msn:`) are lowercased on the wire.
  *
- * @throws a {@link SharenoteError} when `address` is empty (the required `a` tag).
+ * @throws a {@link SharenoteError} when `algorithm` is empty, there is neither a
+ *   total nor a unit, or a unit id is blank.
  */
 export function buildTelemetryTags(telemetry: Telemetry): Tags {
-  if (!telemetry.address) {
-    throw new SharenoteError("address is required");
+  if (!telemetry.algorithm) {
+    throw new SharenoteError("telemetry requires an algorithm (g)");
   }
-  const tags: string[][] = [["a", telemetry.address]];
-
-  if (telemetry.totalHashrate) {
-    const tag = ["all", telemetry.totalHashrate];
-    if (telemetry.meanSharenote) tag.push(`msn:${telemetry.meanSharenote}`);
-    tags.push(tag);
-  } else if (telemetry.hashrate) {
-    const tag = ["h", telemetry.hashrate];
-    if (telemetry.meanSharenote) tag.push(`msn:${telemetry.meanSharenote}`);
-    tags.push(tag);
+  if (!telemetry.total && telemetry.units.length === 0) {
+    throw new SharenoteError("telemetry requires at least one of a rate total or a unit");
   }
 
-  // Worker tags are sorted alphabetically by name for determinism (NIP-SN A15),
-  // matching the Go and Python builders. A copy is sorted so the caller's array
-  // is left untouched.
-  const sortedWorkers = [...telemetry.workers].sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
-  );
-  for (const worker of sortedWorkers) {
-    const tag = buildWorkerTag(worker);
-    if (tag) tags.push(tag);
+  const tags: string[][] = [
+    ["v", telemetry.version || "1"],
+    ["g", telemetry.algorithm.toLowerCase()],
+  ];
+
+  if (telemetry.total) {
+    const tag = ["rate", telemetry.total.rate];
+    pushSubField(tag, "msn", telemetry.total.msn.toLowerCase());
+    for (const [k, v] of Object.entries(telemetry.total.unknown)) pushSubField(tag, k, v);
+    tags.push(tag);
   }
+
+  for (const unit of telemetry.units) {
+    const id = unit.id.trim();
+    if (!id) {
+      throw new SharenoteError("telemetry unit id must be non-empty");
+    }
+    const tag = ["unit", id];
+    pushSubField(tag, "rate", unit.rate);
+    pushSubField(tag, "msn", unit.msn.toLowerCase());
+    pushSubField(tag, "n", unit.n);
+    // A zero rejected count is omitted (SNP-04 T5), read back as 0.
+    if (unit.rej !== "" && unit.rej !== "0") pushSubField(tag, "rej", unit.rej);
+    pushSubField(tag, "last", unit.last);
+    pushSubField(tag, "ua", unit.ua);
+    for (const [k, v] of Object.entries(unit.unknown)) pushSubField(tag, k, v);
+    tags.push(tag);
+  }
+
   return tags;
 }
 
-/** Decode Nostr event tags into a {@link Telemetry} snapshot. */
+/**
+ * Parse the sub-fields of a `rate` / `unit` tag (the elements after the
+ * positional head at `[1]`). Splits each on the **first** colon; ignores an
+ * element with no colon or an invalid prefix; keeps the **first** on a duplicate
+ * prefix. Returns a `prefix → value` map.
+ */
+function parseSubFields(elements: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const element of elements) {
+    const colon = element.indexOf(":");
+    if (colon === -1) continue; // not a sub-field
+    const prefix = element.slice(0, colon);
+    if (!PREFIX_RE.test(prefix)) continue; // invalid prefix — ignore
+    if (Object.prototype.hasOwnProperty.call(out, prefix)) continue; // keep first
+    out[prefix] = element.slice(colon + 1);
+  }
+  return out;
+}
+
+const KNOWN_UNIT = new Set(["rate", "msn", "n", "rej", "last", "ua"]);
+const KNOWN_TOTAL = new Set(["msn"]);
+
+/** Split a sub-field map into the known keys and the leftover unknowns. */
+function splitUnknown(
+  fields: Record<string, string>,
+  known: ReadonlySet<string>
+): Record<string, string> {
+  const unknown: Record<string, string> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    if (!known.has(k)) unknown[k] = v;
+  }
+  return unknown;
+}
+
+/**
+ * Decode Nostr event tags into a {@link Telemetry} gauge. Reads the first `v`
+ * and `g`, the `rate` total if present, and each `unit`; unknown sub-fields and
+ * unknown top-level tags are ignored (captured in `unknown`). Labels (`msn`) are
+ * normalized to lowercase.
+ */
 export function parseTelemetryTags(tags: Tags): Telemetry {
-  const telemetry = createTelemetry();
+  const telemetry = createTelemetry({ version: "", algorithm: "" });
 
   for (const tag of tags) {
     if (!tag.length) continue;
     const key = tag[0];
 
-    if (key === "a" && tag.length >= 2) {
-      telemetry.address = tag[1];
-    } else if (key === "all" && tag.length >= 2) {
-      telemetry.totalHashrate = tag[1];
-      telemetry.meanSharenote = inlineMeanSharenote(tag.slice(2));
-    } else if (key === "h" && tag.length >= 2) {
-      telemetry.hashrate = tag[1];
-      if (!telemetry.meanSharenote) {
-        telemetry.meanSharenote = inlineMeanSharenote(tag.slice(2));
-      }
-    } else if (key.startsWith(WORKER_PREFIX)) {
-      const name = key.slice(WORKER_PREFIX.length);
-      if (!name) continue;
-      const worker = createTelemetryWorker({ name });
-      for (const field of tag.slice(1)) {
-        const colon = field.indexOf(":");
-        if (colon === -1) continue;
-        const subKey = field.slice(0, colon);
-        const subValue = field.slice(colon + 1);
-        if (!subValue) continue;
-        if (subKey === "h") worker.hashrate = subValue;
-        else if (subKey === "sn") worker.sharenote = subValue;
-        else if (subKey === "msn") worker.meanSharenote = subValue;
-        else if (subKey === "csn") worker.countSharenotes = Number.parseInt(subValue, 10);
-        else if (subKey === "crsn") worker.countRejectedSharenotes = Number.parseInt(subValue, 10);
-        else if (subKey === "mt") worker.meanTimeSec = subValue;
-        else if (subKey === "lsn") worker.lastAcceptedUnix = Number.parseInt(subValue, 10);
-        else if (subKey === "ua") worker.userAgent = subValue;
-      }
-      telemetry.workers.push(worker);
+    if (key === "v") {
+      if (telemetry.version === "" && tag.length >= 2) telemetry.version = tag[1];
+    } else if (key === "g") {
+      if (telemetry.algorithm === "" && tag.length >= 2) telemetry.algorithm = tag[1].toLowerCase();
+    } else if (key === "rate") {
+      if (telemetry.total) continue; // keep the first total
+      const fields = parseSubFields(tag.slice(2));
+      telemetry.total = {
+        rate: tag[1] ?? "",
+        msn: (fields.msn ?? "").toLowerCase(),
+        unknown: splitUnknown(fields, KNOWN_TOTAL),
+      };
+    } else if (key === "unit") {
+      const id = tag[1] ?? "";
+      if (!id) continue; // a unit id MUST be non-empty
+      const fields = parseSubFields(tag.slice(2));
+      telemetry.units.push({
+        id,
+        rate: fields.rate ?? "",
+        msn: (fields.msn ?? "").toLowerCase(),
+        n: fields.n ?? "",
+        rej: fields.rej ?? "",
+        last: fields.last ?? "",
+        ua: fields.ua ?? "",
+        unknown: splitUnknown(fields, KNOWN_UNIT),
+      });
     }
+    // Any other top-level tag is ignored (forward-compatibility).
   }
 
-  if (!telemetry.address) {
-    throw new SharenoteError("missing address tag");
-  }
   return telemetry;
 }
 
 /**
- * Validate a Hashrate Telemetry (kind 35502) event's raw tags against NIP-SN
- * A15: exactly one `a` tag, **exactly one** of `all` / `h` carrying a hashrate,
- * and every `w:<name>` worker group carrying an `h:` sub-field.
+ * The gauge's effective total rate as an exact `bigint`: the declared `rate`
+ * total if present, else the big-integer sum of the unit `rate:` values
+ * (SNP-04 "Building each app"). A non-integer rate contributes `0`.
+ */
+export function effectiveTotalRate(telemetry: Telemetry): bigint {
+  if (telemetry.total && /^\d+$/.test(telemetry.total.rate)) {
+    return BigInt(telemetry.total.rate);
+  }
+  let sum = 0n;
+  for (const unit of telemetry.units) {
+    if (/^\d+$/.test(unit.rate)) sum += BigInt(unit.rate);
+  }
+  return sum;
+}
+
+/**
+ * Validate a Telemetry (kind 20500) event against SNP-04's shape rules (T3, T5):
+ * `content` MUST be empty; **exactly one** `v` and **exactly one** `g`; **at
+ * least one** of a `rate` total or a `unit` tag; and every `unit`'s id
+ * (element `[1]`) MUST be non-empty with a `rate:` sub-field present. Unknown
+ * sub-fields / tags are **never** a rejection (T4).
  *
  * @throws a {@link SharenoteError} on the first violation.
  */
-export function validateTelemetryEvent(tags: Tags): void {
-  let addressCount = 0;
-  let hasAll = false;
-  let hasSingle = false;
-  const workers: (readonly string[])[] = [];
+export function validateTelemetryEvent(content: string, tags: Tags): void {
+  if (content !== "") {
+    throw new SharenoteError("telemetry content must be empty (T3)");
+  }
+  let vCount = 0;
+  let gCount = 0;
+  let hasRate = false;
+  const units: (readonly string[])[] = [];
 
   for (const tag of tags) {
     if (!tag.length) continue;
-    const key = tag[0];
-    if (key === "a") addressCount += 1;
-    else if (key === "all") hasAll = true;
-    else if (key === "h") hasSingle = true;
-    else if (key.startsWith(WORKER_PREFIX) && key.length > WORKER_PREFIX.length) {
-      workers.push(tag);
-    }
+    if (tag[0] === "v") vCount += 1;
+    else if (tag[0] === "g") gCount += 1;
+    else if (tag[0] === "rate") hasRate = true;
+    else if (tag[0] === "unit") units.push(tag);
   }
 
-  if (addressCount !== 1) {
-    throw new SharenoteError("telemetry requires exactly one a tag (A15)");
+  if (vCount !== 1) {
+    throw new SharenoteError("telemetry requires exactly one v tag (T3)");
   }
-  if (hasAll === hasSingle) {
-    throw new SharenoteError("telemetry requires exactly one of all or h (A15)");
+  if (gCount !== 1) {
+    throw new SharenoteError("telemetry requires exactly one g tag (T3)");
   }
-  for (const worker of workers) {
-    const name = worker[0].slice(WORKER_PREFIX.length);
-    const hasHashrate = worker
-      .slice(1)
-      .some((field) => field.startsWith("h:") && field.length > 2);
-    if (!hasHashrate) {
-      throw new SharenoteError(`telemetry worker ${name} is missing its h: hashrate (A15)`);
+  if (!hasRate && units.length === 0) {
+    throw new SharenoteError("telemetry requires at least one of a rate or a unit tag (T3)");
+  }
+  for (const unit of units) {
+    if (!(unit[1] ?? "").trim()) {
+      throw new SharenoteError("telemetry unit id (element 1) must be non-empty (T5)");
+    }
+    const hasRateSub = unit.slice(2).some((f) => {
+      const colon = f.indexOf(":");
+      return colon > 0 && f.slice(0, colon) === "rate";
+    });
+    if (!hasRateSub) {
+      throw new SharenoteError(`telemetry unit "${unit[1]}" is missing its rate: sub-field (T5)`);
     }
   }
 }

@@ -51,13 +51,18 @@ function clampCentiBits(centiBits: number): number {
 /**
  * Format the integer-bits / centi-bits components as a denomination label.
  *
+ * The separator is emitted **lowercase** (`34z10`), per NIP-SN §Wire
+ * Conventions: "difficulty labels are lowercase on the wire; a parser MUST
+ * accept any case but MUST emit lowercase". {@link Sharenote.fromLabel} accepts
+ * either case on the way in.
+ *
  * @example
  * ```ts
- * formatLabel(34, 10); // "34Z10"
+ * formatLabel(34, 10); // "34z10"
  * ```
  */
 export function formatLabel(z: number, centiBits: number): string {
-  return `${z}Z${clampCentiBits(centiBits).toString().padStart(2, "0")}`;
+  return `${z}z${clampCentiBits(centiBits).toString().padStart(2, "0")}`;
 }
 
 /**
@@ -107,11 +112,11 @@ const LABEL_DECIMAL = /^(\d+(?:\.\d+)?)Z$/;
  * ```ts
  * import { Sharenote, combine } from "@soprinter/sharenotejs";
  *
- * const note = Sharenote.fromLabel("34Z10");
- * note.label;      // "34Z10"
+ * const note = Sharenote.fromLabel("34z10");
+ * note.label;      // "34z10" — lowercase on the wire (NIP-SN §Wire Conventions)
  * note.zBits;      // 34.1
  *
- * combine(["25Z00", "25Z00"]).label; // "26Z00" — summed in difficulty space
+ * combine(["25z00", "25z00"]).label; // "26z00" — summed in difficulty space
  * ```
  */
 export class Sharenote {

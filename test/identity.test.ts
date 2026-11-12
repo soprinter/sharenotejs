@@ -3,142 +3,147 @@ import { describe, expect, it } from "vitest";
 import {
   SharenoteError,
   SharenoteKind,
-  buildMinerIdentityTags,
-  parseMinerIdentityTags,
-  buildPoolIdentityTags,
-  parsePoolIdentityTags,
-  buildPoolIdentityContent,
-  parsePoolIdentityContent,
+  createIdentity,
   createMinerIdentity,
-  createChainAddress,
   createPoolIdentity,
-  createPoolChain,
-  createPayoutScheme,
-  createPoolProfile,
+  buildIdentityTags,
+  buildIdentityContent,
+  parseIdentityTags,
+  parseIdentityContent,
+  validateIdentityEvent,
+  identityWorksAlgorithm,
+  discoveryFilter,
+  computeStanding,
+  type StandingShare,
+  type Tags,
 } from "../src/index";
+import { loadVector } from "./load-vector";
 
-describe("identity kinds", () => {
-  it("are replaceable 1052x kinds", () => {
-    expect(SharenoteKind.MinerIdentity).toBe(10520);
-    expect(SharenoteKind.PoolIdentity).toBe(10521);
+describe("identity (kind 10500, SNP-01)", () => {
+  it("is the replaceable kind 10500", () => {
+    expect(SharenoteKind.Identity).toBe(10500);
+  });
+
+  it("createMinerIdentity / createPoolIdentity default a role but stay role-neutral", () => {
+    expect(createMinerIdentity().roles).toEqual(["minter"]);
+    expect(createPoolIdentity().roles).toEqual(["issuer"]);
+    expect(createMinerIdentity({ roles: ["minter", "issuer"] }).roles).toEqual(["minter", "issuer"]);
+  });
+
+  it("builds v/g/role/endpoint/addr tags so #g discovery is constructible", () => {
+    const tags = buildIdentityTags(
+      createIdentity({
+        algorithms: ["sha256d", "scrypt-1024"],
+        roles: ["minter", "issuer"],
+        endpoints: [{ uri: "wss://a.example", type: "relay" }],
+        addrs: [{ system: "21", address: "fc1qa0demo0addr" }],
+      })
+    );
+    expect(tags).toEqual([
+      ["v", "1"], ["g", "sha256d"], ["g", "scrypt-1024"],
+      ["role", "minter"], ["role", "issuer"],
+      ["endpoint", "wss://a.example", "relay"],
+      ["addr", "21", "fc1qa0demo0addr"],
+    ]);
+  });
+
+  it("round-trips tags and profile content; ignores unknown tags", () => {
+    const identity = createIdentity({
+      algorithms: ["sha256d"],
+      roles: ["minter"],
+      addrs: [{ system: "21", address: "fc1q" }],
+      profile: { name: "DeltaWorks", about: "sha256d prover", picture: "", website: "https://delta.example" },
+    });
+    const content = buildIdentityContent(identity);
+    const parsed = parseIdentityTags([...buildIdentityTags(identity), ["x-unknown", "ignored"]]);
+    parseIdentityContent(content, parsed);
+    expect(parsed.algorithms).toEqual(["sha256d"]);
+    expect(parsed.addrs).toEqual([{ system: "21", address: "fc1q" }]);
+    expect(parsed.profile.name).toBe("DeltaWorks");
+    expect(parsed.profile.website).toBe("https://delta.example");
+  });
+
+  it("discoveryFilter builds the relay-native #g filter", () => {
+    expect(discoveryFilter(["sha256d", "scrypt-1024"])).toEqual({
+      kinds: [10500],
+      "#g": ["sha256d", "scrypt-1024"],
+    });
+  });
+
+  describe("validateIdentityEvent (V3)", () => {
+    it("accepts a valid identity and rejects shape violations", () => {
+      const ok: Tags = [["v", "1"], ["g", "sha256d"], ["addr", "21", "fc1q"]];
+      expect(() => validateIdentityEvent("", ok)).not.toThrow();
+      expect(() => validateIdentityEvent('{"name":"x"}', ok)).not.toThrow();
+      expect(() => validateIdentityEvent("not json", ok)).toThrow(/JSON/);
+      expect(() => validateIdentityEvent("", [["g", "sha256d"]])).toThrow(/one v/);
+      expect(() => validateIdentityEvent("", [["v", "1"], ["g", "SHA256D"]])).toThrow(/lowercase/);
+      expect(() => validateIdentityEvent("", [["v", "1"], ["addr", "2a", "fc1q"]])).toThrow(/decimal/);
+    });
   });
 });
 
-describe("miner identity (kind 10520)", () => {
-  it("builds `a` tags and an optional payout hint", () => {
-    const tags = buildMinerIdentityTags(
-      createMinerIdentity({
-        chains: [createChainAddress({ chainId: "15", address: "fc1q" }), createChainAddress({ chainId: "01", address: "bc1q" })],
-        preferredPayout: "pplns",
-      })
-    );
-    expect(tags).toEqual([["a", "15", "fc1q"], ["a", "01", "bc1q"], ["payout", "pplns"]]);
+describe("snp02-identity.json conformance", () => {
+  interface Identity {
+    pubkey: string;
+    tags: Tags;
+  }
+  interface Share {
+    signer: string;
+    g: string;
+    preimage_hex?: string;
+    content_hex?: string;
+    H_hex: string;
+    expect: string;
+    note: string;
+  }
+  interface Vector {
+    identities: Identity[];
+    discovery: Array<{ filter_g: string; expect_pubkeys: string[] }>;
+    standing_algorithm: string;
+    shares: Share[];
+    expected_standing: Record<string, Record<string, { n: number; d_sum: string; label: string }>>;
+  }
+  const { data: v, canonicalMatches } = loadVector<Vector>("snp02-identity.json");
 
-    const noPayout = buildMinerIdentityTags(createMinerIdentity({ chains: [createChainAddress({ chainId: "15", address: "fc1q" })] }));
-    expect(noPayout.find((t) => t[0] === "payout")).toBeUndefined();
+  it("bundled copy is byte-identical to the canonical nips vector", () => {
+    if (canonicalMatches !== null) expect(canonicalMatches).toBe(true);
   });
 
-  it("validates when building", () => {
-    expect(() => buildMinerIdentityTags(createMinerIdentity())).toThrow("at least one chain");
-    expect(() => buildMinerIdentityTags(createMinerIdentity({ chains: [createChainAddress({ address: "fc1q" })] }))).toThrow("chainId is required");
-    expect(() => buildMinerIdentityTags(createMinerIdentity({ chains: [createChainAddress({ chainId: "15" })] }))).toThrow("address is required");
-    expect(() =>
-      buildMinerIdentityTags(createMinerIdentity({ chains: [createChainAddress({ chainId: "15", address: "a1" }), createChainAddress({ chainId: "15", address: "a2" })] }))
-    ).toThrow("duplicate chain ID");
+  it("#g discovery returns exactly the identities that declare the algorithm", () => {
+    const parsed = v.identities.map((i) => ({ pubkey: i.pubkey, identity: parseIdentityTags(i.tags) }));
+    for (const d of v.discovery) {
+      const matched = parsed.filter((p) => identityWorksAlgorithm(p.identity, d.filter_g)).map((p) => p.pubkey);
+      expect(matched.sort()).toEqual([...d.expect_pubkeys].sort());
+    }
   });
 
-  it("parses and requires a valid `a` tag", () => {
-    const m = parseMinerIdentityTags([["d", ""], ["a", "15", "fc1q"], ["a", "01", "bc1q"], ["payout", "pps"]]);
-    expect(m.chains).toHaveLength(2);
-    expect(m.preferredPayout).toBe("pps");
-    expect(() => parseMinerIdentityTags([["d", ""]])).toThrow("required tag 'a'");
-    expect(() => parseMinerIdentityTags([["a", "15"]])).toThrow("required tag 'a'");
+  it("each share verdict and recomputed H match the vector", async () => {
+    const { verifySharenote, proofHash } = await import("../src/index");
+    for (const s of v.shares) {
+      const content = s.preimage_hex ?? s.content_hex!;
+      const result = verifySharenote({ pubkey: s.signer, content, tags: [["g", s.g]] });
+      expect(result.verdict, s.note).toBe(s.expect);
+      expect(proofHash(content, s.g), s.note).toBe(s.H_hex);
+    }
   });
 
-  it("round-trips", () => {
-    const parsed = parseMinerIdentityTags(
-      buildMinerIdentityTags(createMinerIdentity({ chains: [createChainAddress({ chainId: "15", address: "fc1q" })], preferredPayout: "pplns" }))
-    );
-    expect(parsed.chains[0].chainId).toBe("15");
-    expect(parsed.preferredPayout).toBe("pplns");
-  });
-});
-
-describe("pool identity (kind 10521)", () => {
-  it("builds chains, schemes, floor, and thresholds", () => {
-    const tags = buildPoolIdentityTags(
-      createPoolIdentity({
-        chains: [createPoolChain({ chainId: "15", address: "fc1q", feeBps: 150 }), createPoolChain({ chainId: "01", address: "bc1q", feeBps: 0 })],
-        payouts: [createPayoutScheme({ scheme: "pps", params: ["fee:300"] }), createPayoutScheme({ scheme: "pplns", params: ["fee:150", "n:5000"] })],
-        minSharenote: "30z00",
-        thresholds: [{ chainId: "15", amount: 100000n }],
-      })
-    );
-    expect(tags).toEqual(
-      expect.arrayContaining([
-        ["a", "15", "fc1q", "150"], ["a", "01", "bc1q", "0"],
-        ["payout", "pps", "fee:300"], ["payout", "pplns", "fee:150", "n:5000"],
-        ["sharenote", "30z00"], ["threshold", "15", "100000"],
-      ])
-    );
-  });
-
-  it("validates when building", () => {
-    expect(() => buildPoolIdentityTags(createPoolIdentity({ payouts: [createPayoutScheme({ scheme: "pps" })] }))).toThrow("at least one chain");
-    expect(() => buildPoolIdentityTags(createPoolIdentity({ chains: [createPoolChain({ chainId: "15", address: "fc1q" })] }))).toThrow("at least one payout");
-    expect(() =>
-      buildPoolIdentityTags(createPoolIdentity({ chains: [createPoolChain({ chainId: "15", address: "fc1q", feeBps: -1 })], payouts: [createPayoutScheme({ scheme: "pps" })] }))
-    ).toThrow("fee must be non-negative");
-    expect(() =>
-      buildPoolIdentityTags(createPoolIdentity({ chains: [createPoolChain({ chainId: "15", address: "fc1q" })], payouts: [createPayoutScheme()] }))
-    ).toThrow("payout scheme is required");
-  });
-
-  it("parses, defaulting an invalid fee to zero", () => {
-    const p = parsePoolIdentityTags([["d", ""], ["a", "15", "fc1q", "nan"], ["payout", "pplns", "n:5000"], ["sharenote", "30z00"], ["threshold", "15", "100000"]]);
-    expect(p.chains[0].feeBps).toBe(0);
-    expect(p.payouts[0].params).toEqual(["n:5000"]);
-    expect(p.minSharenote).toBe("30z00");
-    expect(p.thresholds[0].amount).toBe(100000n);
-    expect(() => parsePoolIdentityTags([["a", "15", "fc1q"], ["payout", "pps"]])).toThrow("required tag 'a'");
-  });
-
-  it("builds and parses profile content", () => {
-    const identity = createPoolIdentity({
-      profile: createPoolProfile({ name: "TestPool", about: "A test pool" }),
-      chains: [createPoolChain({ chainId: "15", address: "fc1q", feeBps: 200 })],
-      payouts: [createPayoutScheme({ scheme: "pps" })],
-    });
-    const content = buildPoolIdentityContent(identity);
-    expect(JSON.parse(content)).toMatchObject({ name: "TestPool", about: "A test pool" });
-
-    expect(buildPoolIdentityContent(createPoolIdentity())).toBe("");
-
-    const target = createPoolIdentity();
-    parsePoolIdentityContent('{"name":"TestPool","about":"desc"}', target);
-    expect(target.profile.name).toBe("TestPool");
-    expect(target.profile.picture).toBe("");
-  });
-
-  it("round-trips a full pool identity", () => {
-    const identity = createPoolIdentity({
-      profile: createPoolProfile({ name: "AlphaPool", website: "https://alpha.io" }),
-      chains: [createPoolChain({ chainId: "15", address: "fc1qpool", feeBps: 200 }), createPoolChain({ chainId: "01", address: "bc1q", feeBps: 150 })],
-      payouts: [createPayoutScheme({ scheme: "pplns", params: ["n:10000"] })],
-      minSharenote: "30z00",
-      thresholds: [{ chainId: "15", amount: 100000n }, { chainId: "01", amount: 50000n }],
-    });
-    const parsed = parsePoolIdentityTags(buildPoolIdentityTags(identity));
-    parsePoolIdentityContent(buildPoolIdentityContent(identity), parsed);
-    expect(parsed.chains).toHaveLength(2);
-    expect(parsed.payouts[0].params).toEqual(["n:10000"]);
-    expect(parsed.thresholds).toHaveLength(2);
-    expect(parsed.profile.name).toBe("AlphaPool");
+  it("computes standing: ATTRIBUTED-only, one algorithm, dedup by H, exact D-sum", () => {
+    const alg = v.standing_algorithm;
+    for (const [pubkey, perAlg] of Object.entries(v.expected_standing)) {
+      const expected = perAlg[alg];
+      const shares: StandingShare[] = v.shares
+        .filter((s) => s.signer === pubkey)
+        .map((s) => ({ pubkey, content: s.preimage_hex ?? s.content_hex!, tags: [["g", s.g]] }));
+      const standing = computeStanding(shares, alg);
+      expect(standing.n).toBe(expected.n);
+      expect(standing.dSum.toString()).toBe(expected.d_sum);
+      expect(standing.label).toBe(expected.label);
+    }
   });
 });
 
 // `SharenoteError` is the single error type surfaced across identity helpers.
-it("throws SharenoteError on invalid identity input", () => {
-  expect(() => buildMinerIdentityTags(createMinerIdentity())).toThrow(SharenoteError);
-  expect(() => buildPoolIdentityTags(createPoolIdentity())).toThrow(SharenoteError);
+it("throws SharenoteError on an invalid identity event", () => {
+  expect(() => validateIdentityEvent("", [["g", "sha256d"]])).toThrow(SharenoteError);
 });

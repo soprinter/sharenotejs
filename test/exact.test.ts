@@ -19,9 +19,7 @@ import {
   combine,
   compareSharenotes,
   exactDifficultyToNumber,
-  parseInvoiceTags,
-  parseShareTags,
-  parsePoolIdentityTags,
+  parseAccountingTags,
   type ExactDifficulty,
 } from "../src/index";
 
@@ -85,7 +83,8 @@ describe("sdk edge vectors", () => {
     for (const c of byDecision("D2")) {
       it(c.name, () => {
         const note = Sharenote.fromZBits(c.inputs.z_bits);
-        expect(note.label).toBe(c.expected.label);
+        // The SDK emits lowercase labels; the shared fixture predates that.
+        expect(note.label.toLowerCase()).toBe(String(c.expected.label).toLowerCase());
         expect(note.z).toBe(c.expected.z);
         expect(note.centiBits).toBe(c.expected.cents);
       });
@@ -105,7 +104,7 @@ describe("sdk edge vectors", () => {
         }
         const final = results[c.inputs.result_step];
 
-        expect(final.label).toBe(c.expected.label);
+        expect(final.label.toLowerCase()).toBe(String(c.expected.label).toLowerCase());
         expect(exactToDecimal(final.exactDifficulty)).toBe(c.expected.exact_difficulty_decimal);
         expect(final.exactDifficulty.sig.toString()).toBe(c.expected.exact_dyadic.sig);
         expect(final.exactDifficulty.exp).toBe(c.expected.exact_dyadic.exp);
@@ -121,19 +120,16 @@ describe("sdk edge vectors", () => {
       it(c.name, () => {
         const wire = c.inputs.wire as string;
         const tag = c.context!.tag;
+        // The decimal-string → bigint round-trip is kind-agnostic (D4 is about
+        // integer exactness, not a specific kind); route it through the
+        // redesigned Accounting codec's bigint fields (`amount` / `reward`).
         let value: bigint;
         if (tag === "amount") {
-          value =
-            c.context!.kind >= 35503
-              ? parseShareTags([["amount", wire]]).amount
-              : parseInvoiceTags([["amount", wire]]).amount;
+          const parsed = parseAccountingTags([["acct", "payout"], ["y", "fc1q"], ["amount", wire]]);
+          value = parsed.type === "payout" ? parsed.amount : 0n;
         } else if (tag === "threshold") {
-          const pool = parsePoolIdentityTags([
-            ["a", "15", "fc1qpool", "0"],
-            ["payout", "pps"],
-            ["threshold", "15", wire],
-          ]);
-          value = pool.thresholds[0].amount;
+          const parsed = parseAccountingTags([["acct", "split"], ["g", "sha256d"], ["reward", wire]]);
+          value = parsed.type === "split" ? parsed.reward : 0n;
         } else {
           throw new Error(`unhandled D4 tag: ${tag}`);
         }
@@ -151,27 +147,27 @@ describe("Work — streaming accumulator and proportional payout", () => {
     const step0 = combine(["53Z00", "1Z00"]);
     const folded = new Work().add(step0).add("1Z00");
     expect(exactToDecimal(folded.exactDifficulty)).toBe("9007199254740996");
-    expect(folded.note().label).toBe("53Z00");
+    expect(folded.note().label).toBe("53z00");
   });
 
   it("sums unit notes exactly and recovers a denomination", () => {
     const work = new Work();
     for (let i = 0; i < 1024; i++) work.add("0Z00");
     expect(exactDifficultyToNumber(work.exactDifficulty)).toBe(1024);
-    expect(work.note().label).toBe("10Z00");
+    expect(work.note().label).toBe("10z00");
   });
 
   it("is an empty accumulator by default", () => {
     const work = new Work();
     expect(work.isZero()).toBe(true);
-    expect(work.note().label).toBe("0Z00");
+    expect(work.note().label).toBe("0z00");
   });
 
   it("slices a reward proportionally, floored to base units", () => {
     const a = new Work().add("34Z00");
     const b = new Work().add("34Z00");
     const total = new Work().addExact(a.exactDifficulty).addExact(b.exactDifficulty);
-    expect(total.note().label).toBe("35Z00");
+    expect(total.note().label).toBe("35z00");
     // Equal work => equal halves.
     expect(a.payout(total, 1000n)).toBe(500n);
     expect(b.payout(total, 1000n)).toBe(500n);

@@ -3,41 +3,39 @@
  */
 
 /**
- * The Nostr event kinds defined by NIP-SN.
+ * The Nostr event kinds of the redesigned "proof of energy" family (NIP-SN
+ * §Event Kinds). They span three NIP-01 ranges:
  *
- * Kinds `10520`–`10521` are **replaceable** (NIP-01 range 10000–19999): a relay
- * keeps only the latest event per `(kind, pubkey)`. Kinds `35500`–`35515` are
- * **addressable** (range 30000–39999): a relay keeps the latest per
- * `(kind, pubkey, d)`.
+ * - **Sharenote** (`1733`), **Work Offer** (`1734`), **Accounting** (`1735`) are
+ *   **regular, immutable** events (1000–9999) — facts that happened once, no
+ *   `d` tag, retained by relays.
+ * - **Identity** (`10500`) is **replaceable** (10000–19999): latest-wins per
+ *   `(kind, pubkey)`, no `d` tag.
+ * - **Telemetry** (`20500`) is **ephemeral** (20000–29999): a live gauge relays
+ *   do not retain.
+ *
+ * These replace the prior mining-specific kinds (`10520`/`10521` →
+ * `10500`; `355xx` → `1735`; `35502` → `20500`; `35510` → the `1733` SNOT
+ * proof), which have been removed.
  *
  * @example
  * ```ts
  * import { SharenoteKind } from "@soprinter/sharenotejs";
  *
- * event.kind === SharenoteKind.RawSharenote; // 35510
+ * event.kind === SharenoteKind.Sharenote; // 1733
  * ```
  */
 export const SharenoteKind = {
-  /** Chain addresses a miner controls (replaceable). */
-  MinerIdentity: 10520,
-  /** A pool's profile, chains, fees, and payout schemes (replaceable). */
-  PoolIdentity: 10521,
-  /** A secured block's total reward, miners not yet paid. */
-  UnpaidInvoice: 35500,
-  /** The invoice's payout transaction, confirmed. */
-  SettledInvoice: 35501,
-  /** Live per-farm and per-worker hashrate and share metrics. */
-  HashrateTelemetry: 35502,
-  /** An unconfirmed per-worker payout slice. */
-  PendingShare: 35503,
-  /** A consolidated unpaid slice per address. */
-  FinalizedShare: 35504,
-  /** A confirmed payout with on-chain transaction data. */
-  SharePayment: 35505,
-  /** A raw block header and its merged-mining branches. */
-  RawSharenote: 35510,
-  /** Encrypted operator↔miner messages (optional). */
-  OperatorMessage: 35515,
+  /** The core proof of energy — a SNOT preimage (regular, immutable). */
+  Sharenote: 1733,
+  /** Issued work / challenge / template (regular, immutable). See SNP-02. */
+  WorkOffer: 1734,
+  /** Aggregate / split / payout receipts (regular, immutable). See SNP-03. */
+  Accounting: 1735,
+  /** Role-neutral identity & discovery profile (replaceable). See SNP-01. */
+  Identity: 10500,
+  /** Live work-rate gauge; advisory, never retained (ephemeral). See SNP-04. */
+  Telemetry: 20500,
 } as const;
 
 /** A NIP-SN event kind — one of the values of {@link SharenoteKind}. */

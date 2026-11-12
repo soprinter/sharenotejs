@@ -1,15 +1,20 @@
 /**
  * `@soprinter/sharenotejs` — the reference TypeScript SDK for the Sharenote
- * protocol (NIP-SN: Proof-of-Work Bearer Notes).
+ * protocol (NIP-SN: Proof of Energy).
  *
  * The public API is organised around three domains:
  *
  * 1. **Z-Arithmetic** — the exact difficulty core: the {@link Sharenote} value
- *    type, exact `bigint` aggregation ({@link combine}), targets, `nBits`, and
- *    the hashrate / probability / planning helpers.
- * 2. **Events** — typed builders and parsers for the NIP-SN Nostr event kinds:
- *    telemetry, pool accounting (invoices and shares), and raw minting / AuxPoW.
- * 3. **Identity** — miner and pool identity events.
+ *    type, exact `bigint` aggregation ({@link combine}), targets, `nBits`, the
+ *    exact integer `label ↔ target` map, and the hashrate / probability /
+ *    planning helpers.
+ * 2. **Events** — typed builders, parsers, and validators for the redesigned
+ *    NIP-SN kinds: the core **Sharenote** (`1733`) with its SNOT preimage codec
+ *    and A1 verdict, **Work Offer** (`1734`), **Accounting** (`1735`),
+ *    **Identity** (`10500`), and **Telemetry** (`20500`), plus a Schnorr
+ *    {@link verifyEvent}.
+ * 3. **Identity & standing** — the role-neutral `10500` profile and the
+ *    computed-standing arithmetic ({@link computeStanding}).
  *
  * Everything is a named export; there is no default export, and the package is
  * side-effect-free for tree-shaking.
@@ -35,6 +40,16 @@ export {
   MIN_CENTIBITS,
   MAX_CENTIBITS,
 } from "./difficulty.js";
+
+// Z-Arithmetic: the exact integer label ↔ target map (S-table)
+export {
+  TWO_256,
+  SCALE_TABLE,
+  targetForLabelComponents,
+  targetFromLabel,
+  labelFromTarget,
+  labelFromDifficulty,
+} from "./label.js";
 
 // Hex predicates (chain IDs, block hashes)
 export { isHex, is32ByteHex } from "./hex.js";
@@ -90,83 +105,116 @@ export {
 // Event kinds and the shared tag representation
 export { SharenoteKind, type Tags } from "./kinds.js";
 
-// Events: settlement (the shared `x` tag)
+// Algorithm Registry
 export {
-  type Settlement,
-  pendingSettlement,
-  confirmedSettlement,
-  buildSettlementTag,
-  parseSettlementTag,
-} from "./events/settlement.js";
+  type AlgorithmEntry,
+  DEFAULT_REGISTRY,
+  getAlgorithm,
+  registerAlgorithm,
+  sha256d,
+  bigEndianToInt,
+  littleEndianToInt,
+} from "./registry.js";
 
-// Events: pool accounting (invoices and shares)
+// Signature verification (NIP-01 id recompute + BIP-340 Schnorr)
+export { type SignedEvent, computeEventId, verifyEvent } from "./verify.js";
+
+// Events: the core Sharenote (kind 1733) — SNOT preimage codec + A1 verdict
 export {
-  type Invoice,
-  type Share,
-  createInvoice,
-  createShare,
-  computeHeightHash,
-  computePendingShareId,
-  computeFinalizedShareId,
-  buildInvoiceTags,
-  parseInvoiceTags,
-  buildShareTags,
-  parseShareTags,
-  validateInvoice,
-  validateShare,
+  type Verdict,
+  type SharenotePreimage,
+  type SharenotePreimageInput,
+  type SharenoteVerdict,
+  type VerifySharenoteOptions,
+  type SharenoteEventLike,
+  type SharenoteTagsInput,
+  SNOT_MAGIC,
+  encodeSharenotePreimage,
+  decodeSharenotePreimage,
+  proofHash,
+  difficultyFromHash,
+  verifySharenote,
+  buildSharenoteTags,
+  achievedLabel,
+  targetToHex,
+} from "./events/sharenote.js";
+
+// Events: Work Offer (kind 1734, SNP-02)
+export {
+  type WorkOffer,
+  type OnTemplateResult,
+  createWorkOffer,
+  templateMarker,
+  buildWorkOfferTags,
+  parseWorkOfferTags,
+  offerBinding,
+  offerBindingForOffer,
+  validateWorkOfferEvent,
+  checkOnTemplate,
+} from "./events/workoffer.js";
+
+// Events: Accounting (kind 1735, SNP-03) — aggregate / split / payout
+export {
+  type AccountingType,
+  type Aggregate,
+  type Slice,
+  type Split,
+  type Settle,
+  type Payout,
+  type Accounting,
+  type SliceHashes,
+  type AggregateResult,
+  createAggregate,
+  createSplit,
+  createPayout,
+  buildAggregateTags,
+  buildSplitTags,
+  buildPayoutTags,
+  accountingType,
+  parseAccountingTags,
+  noteWeight,
+  allocateSplit,
+  aggregateDifficulty,
+  splitReconciles,
+  validateAccountingEvent,
 } from "./events/accounting.js";
 
-// Events: hashrate telemetry
+// Events: Telemetry (kind 20500, SNP-04)
 export {
   type Telemetry,
-  type TelemetryWorker,
+  type TelemetryUnit,
+  type TelemetryTotal,
   createTelemetry,
-  createTelemetryWorker,
+  createTelemetryUnit,
   buildTelemetryTags,
   parseTelemetryTags,
+  effectiveTotalRate,
   validateTelemetryEvent,
 } from "./events/telemetry.js";
 
-// Events: raw Sharenote minting / AuxPoW
+// Identity (kind 10500, SNP-01) and computed standing
 export {
-  type RawSharenote,
-  type AuxBlock,
-  type ValidateRawSharenoteOptions,
-  createRawSharenote,
-  createAuxBlock,
-  buildRawSharenoteTags,
-  parseRawSharenoteTags,
-  validateHeaderHash,
-  validateRawSharenoteEvent,
-  validateLabel,
-} from "./events/mint.js";
-
-// Identity: miner and pool
-export {
-  type ChainAddress,
-  type MinerIdentity,
-  type PoolChain,
-  type PayoutScheme,
-  type PayoutThreshold,
-  type PoolProfile,
-  type PoolIdentity,
-  createChainAddress,
+  type Identity,
+  type IdentityEndpoint,
+  type IdentityAddr,
+  type IdentityProfile,
+  type StandingShare,
+  type StandingResult,
+  createIdentity,
+  createIdentityProfile,
   createMinerIdentity,
-  createPoolChain,
-  createPayoutScheme,
-  createPoolProfile,
   createPoolIdentity,
-  buildMinerIdentityTags,
-  parseMinerIdentityTags,
-  buildPoolIdentityTags,
-  parsePoolIdentityTags,
-  buildPoolIdentityContent,
-  parsePoolIdentityContent,
-  validateMinerIdentityEvent,
-  validatePoolIdentityEvent,
+  buildIdentityTags,
+  buildIdentityContent,
+  parseIdentityTags,
+  parseIdentityContent,
+  validateIdentityEvent,
+  identityWorksAlgorithm,
+  discoveryFilter,
+  computeStanding,
 } from "./identity.js";
 
-// Validation: the NIP-SN MUST-set applied to a whole event
+// Validation: the NIP-SN shape MUST-set applied to a whole event
 export {
   type NostrEventLike,
   type ValidateEventOptions,
