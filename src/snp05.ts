@@ -1,5 +1,5 @@
 /**
- * **Telemetry** — a live work-rate gauge (kind `20500`, SNP-04).
+ * **Telemetry** — a live work-rate gauge (kind `20500`, SNP-05).
  *
  * A reporter streams its current rate and mean difficulty so operators and
  * dashboards watch contribution in real time. It is **advisory**, **ephemeral**,
@@ -13,8 +13,8 @@
  * sub-fields and unknown top-level tags are **ignored, never rejected**
  * (forward-compatibility), and a duplicate prefix keeps the **first**.
  */
-import { SharenoteError } from "../errors.js";
-import { type Tags } from "../kinds.js";
+import { SharenoteError } from "./errors.js";
+import { type Tags } from "./kinds.js";
 
 /** One unit's live stats (a `unit` tag). */
 export interface TelemetryUnit {
@@ -130,7 +130,7 @@ export function buildTelemetryTags(telemetry: Telemetry): Tags {
     pushSubField(tag, "rate", unit.rate);
     pushSubField(tag, "msn", unit.msn.toLowerCase());
     pushSubField(tag, "n", unit.n);
-    // A zero rejected count is omitted (SNP-04 T5), read back as 0.
+    // A zero rejected count is omitted (SNP-05 T5), read back as 0.
     if (unit.rej !== "" && unit.rej !== "0") pushSubField(tag, "rej", unit.rej);
     pushSubField(tag, "last", unit.last);
     pushSubField(tag, "ua", unit.ua);
@@ -224,7 +224,7 @@ export function parseTelemetryTags(tags: Tags): Telemetry {
 /**
  * The gauge's effective total rate as an exact `bigint`: the declared `rate`
  * total if present, else the big-integer sum of the unit `rate:` values
- * (SNP-04 "Building each app"). A non-integer rate contributes `0`.
+ * (SNP-05 "Building each app"). A non-integer rate contributes `0`.
  */
 export function effectiveTotalRate(telemetry: Telemetry): bigint {
   if (telemetry.total && /^\d+$/.test(telemetry.total.rate)) {
@@ -238,7 +238,7 @@ export function effectiveTotalRate(telemetry: Telemetry): bigint {
 }
 
 /**
- * Validate a Telemetry (kind 20500) event against SNP-04's shape rules (T3, T5):
+ * Validate a Telemetry (kind 20500) event against SNP-05's shape rules (T3, T5):
  * `content` MUST be empty; **exactly one** `v` and **exactly one** `g`; **at
  * least one** of a `rate` total or a `unit` tag; and every `unit`'s id
  * (element `[1]`) MUST be non-empty with a `rate:` sub-field present. Unknown

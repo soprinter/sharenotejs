@@ -1,7 +1,7 @@
 /**
  * Hex-string predicates shared by the event validators.
  *
- * Chain IDs and block hashes travel as hex strings on the wire; NIP-SN requires
+ * Chain IDs and block hashes travel as hex strings on the wire; SNP-01 requires
  * strict hex parsing (A16) and a 32-byte block-hash key (A7/A9). These mirror Go
  * `isHex` / `is32ByteHex` exactly so all three SDKs accept and reject the same
  * strings.
@@ -12,7 +12,7 @@ export function isHex(s: string): boolean {
   return s.length > 0 && s.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(s);
 }
 
-/** Whether `s` is exactly 64 hex characters — a 32-byte key (NIP-SN A7/A9). */
+/** Whether `s` is exactly 64 hex characters — a 32-byte key (SNP-01 A7/A9). */
 export function is32ByteHex(s: string): boolean {
   return s.length === 64 && isHex(s);
 }

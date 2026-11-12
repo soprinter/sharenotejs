@@ -1,19 +1,19 @@
 /**
- * **Accounting** — verifiable receipts (kind `1735`, SNP-03).
+ * **Accounting** — verifiable receipts (kind `1735`, SNP-04).
  *
  * One parameterized kind carries three statement types, selected by the `acct`
  * tag: an **aggregate** (a deduped, same-algorithm `D`-sum of work), a **split**
  * (a deterministic reward apportionment), and a **payout** (a settlement
  * record). The **arithmetic** is the one normative part — every aggregate and
- * split is **recomputable from the public notes it cites** (NIP-SN A6), so a
+ * split is **recomputable from the public notes it cites** (SNP-01 A6), so a
  * watchtower holds an accountant honest with no cooperation.
  *
  * Supersedes the prior pool-bookkeeping kinds (`35500`/`35501`/`35503`/`35504`/
  * `35505`).
  */
-import { SharenoteError } from "../errors.js";
-import { type Tags } from "../kinds.js";
-import { TWO_256, labelFromDifficulty } from "../label.js";
+import { SharenoteError } from "./errors.js";
+import { type Tags } from "./kinds.js";
+import { TWO_256, labelFromDifficulty } from "./snp01/label.js";
 
 /** The three statement types carried by kind 1735, by their `acct` value. */
 export type AccountingType = "aggregate" | "split" | "payout";
@@ -280,7 +280,7 @@ export function parseAccountingTags(tags: Tags): Accounting {
   return { type, ...payout };
 }
 
-// ── Arithmetic (the normative part, NIP-SN §Z-Arithmetic) ───────────────────
+// ── Arithmetic (the normative part, SNP-01 §Z-Arithmetic) ───────────────────
 
 /** Interpret a proof hash hex as a big-endian 256-bit integer. */
 function hashToInt(H: string): bigint {
@@ -291,7 +291,7 @@ function hashToInt(H: string): bigint {
 
 /**
  * A note's fixed-point difficulty **weight** `w = ⌊2²⁵⁶ · 2¹²⁸ / to_int(H)⌋`
- * (NIP-SN §Z-Arithmetic) — the basis of every apportionment. The `2¹²⁸` headroom
+ * (SNP-01 §Z-Arithmetic) — the basis of every apportionment. The `2¹²⁸` headroom
  * is far beyond any realizable reward, so integer weights never lose precision
  * at the rounding boundary.
  */
@@ -307,7 +307,7 @@ export interface SliceHashes {
 
 /**
  * Apportion `reward` (base units) across slices by the **fixed-point
- * largest-remainder** law (NIP-SN §Z-Arithmetic / SNP-03): weight each slice by
+ * largest-remainder** law (SNP-01 §Z-Arithmetic / SNP-04): weight each slice by
  * `Σ ⌊2²⁵⁶·2¹²⁸/H⌋` over its notes, floor each share, then hand the leftover
  * units **one each** to the largest remainders, breaking ties by each slice's
  * **smallest contributing `H`**, ascending. `Σ result == reward` exactly.
@@ -372,7 +372,7 @@ export interface AggregateResult {
 }
 
 /**
- * Recompute an aggregate from a set of proof hashes (NIP-SN A6 / SNP-03):
+ * Recompute an aggregate from a set of proof hashes (SNP-01 A6 / SNP-04):
  * **dedup by `H`**, **sum in linear `D`** as a `bigint`, and derive the display
  * `total` label. `n` is the distinct count.
  */
@@ -393,7 +393,7 @@ export function aggregateDifficulty(hashes: readonly string[]): AggregateResult 
 
 /**
  * Whether a {@link Split}'s on-wire `amount`s reproduce the deterministic
- * allocation (NIP-SN A6) — the watchtower check. `resolveHash` maps a cited note
+ * allocation (SNP-01 A6) — the watchtower check. `resolveHash` maps a cited note
  * id to its recomputed proof hash `H`. Returns `false` if **any** amount
  * mismatches or `Σ amount ≠ reward`, not merely on a sum mismatch.
  */
@@ -414,7 +414,7 @@ export function splitReconciles(
 // ── Validation ──────────────────────────────────────────────────────────────
 
 /**
- * Validate a kind-1735 Accounting event's shape (SNP-03): `content` MUST be
+ * Validate a kind-1735 Accounting event's shape (SNP-04): `content` MUST be
  * empty; exactly one `acct`; an `aggregate`/`split` carries exactly one `g`; an
  * `aggregate` cites ≥ 1 `note` and a `split` ≥ 1 `slice` (each with ≥ 1 note
  * id); a `payout` carries exactly one `y`, `amount`, and a 4-element `settle`;

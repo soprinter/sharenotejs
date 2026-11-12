@@ -1,7 +1,7 @@
 /**
  * Exact (dyadic-rational) difficulty arithmetic.
  *
- * NIP-SN §Z-Arithmetic ("Exact Accumulation") forbids using IEEE-754
+ * SNP-01 §Z-Arithmetic ("Exact Accumulation") forbids using IEEE-754
  * `float64` as a *sequential accumulator* when summing proof-of-work: over
  * long runs of micro-shares, precision loss silently drops fractional hashes
  * and reopens the halt-early attack (A1).
@@ -15,7 +15,7 @@
  *
  * @see {@link combine} — the public aggregation entry point built on this.
  */
-import { SharenoteError } from "./errors.js";
+import { SharenoteError } from "../errors.js";
 
 /**
  * An exact difficulty as a dyadic rational: `value === sig * 2 ** exp`, with

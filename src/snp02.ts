@@ -1,5 +1,5 @@
 /**
- * **Identity** — a role-neutral discovery profile (kind `10500`, SNP-01).
+ * **Identity** — a role-neutral discovery profile (kind `10500`, SNP-02).
  *
  * One **replaceable** event in which any pubkey declares the algorithms it works
  * (`g`, the discovery key), the roles it plays (`role`), where to reach it
@@ -13,13 +13,13 @@
  */
 import { SharenoteError } from "./errors.js";
 import { type Tags } from "./kinds.js";
-import { labelFromDifficulty } from "./label.js";
+import { labelFromDifficulty } from "./snp01/label.js";
 import { type AlgorithmEntry } from "./registry.js";
 import {
   type SharenoteEventLike,
   type VerifySharenoteOptions,
   verifySharenote,
-} from "./events/sharenote.js";
+} from "./snp01/sharenote.js";
 
 /** A reachability hint (`["endpoint", "<uri>", "<type>"]`). */
 export interface IdentityEndpoint {
@@ -31,7 +31,7 @@ export interface IdentityEndpoint {
 
 /** An advisory receiving address (`["addr", "<system>", "<address>"]`). */
 export interface IdentityAddr {
-  /** A **decimal** chain/system id (never hex — NIP-SN §Wire Conventions). */
+  /** A **decimal** chain/system id (never hex — SNP-01 §Wire Conventions). */
   system: string;
   /** That system's native address. */
   address: string;
@@ -162,7 +162,7 @@ export function parseIdentityContent(content: string, identity: Identity): void 
 }
 
 /**
- * Validate an Identity (kind 10500) event against SNP-01's shape rules (V3):
+ * Validate an Identity (kind 10500) event against SNP-02's shape rules (V3):
  * **exactly one** `v`; every `g` value lowercase; every `addr` `<system>` a
  * decimal integer; and, when non-empty, `content` valid JSON. An **unknown tag
  * is ignored, never a rejection**. The Identity **proves nothing** — it has no
@@ -208,7 +208,7 @@ export function identityWorksAlgorithm(identity: Identity, g: string): boolean {
 /**
  * The relay-native discovery filter for identities that work the given
  * algorithms: `{"kinds":[10500],"#g":[…]}` (tag-value OR). A relay answers it
- * from the indexed `g` tag without parsing event bodies (SNP-01 §Discovery).
+ * from the indexed `g` tag without parsing event bodies (SNP-02 §Discovery).
  */
 export function discoveryFilter(algorithms: readonly string[]): {
   kinds: number[];
@@ -220,7 +220,7 @@ export function discoveryFilter(algorithms: readonly string[]): {
 /** A pubkey's share, as consumed by {@link computeStanding}. */
 export interface StandingShare extends SharenoteEventLike {}
 
-/** The computed standing of a pubkey in one algorithm (SNP-01 §Reputation). */
+/** The computed standing of a pubkey in one algorithm (SNP-02 §Reputation). */
 export interface StandingResult {
   /** The count of distinct `ATTRIBUTED` proof hashes in this algorithm. */
   n: number;
@@ -232,7 +232,7 @@ export interface StandingResult {
 
 /**
  * Compute a pubkey's **standing** in one algorithm from the shares it has
- * signed (SNP-01 §Reputation / NIP-SN A1): verify each share, keep only
+ * signed (SNP-02 §Reputation / SNP-01 A1): verify each share, keep only
  * `ATTRIBUTED`, restrict to the given `algorithm`, **dedup by proof hash `H`**,
  * and **sum exact `D`** as a `bigint`. Standing is computed, never asserted — a
  * re-publish (same `H`), another algorithm, an `UNATTRIBUTED` (header-class

@@ -20,7 +20,7 @@ import {
 } from "../src/index";
 import { loadVector } from "./load-vector";
 
-describe("accounting (kind 1735, SNP-03)", () => {
+describe("accounting (kind 1735, SNP-04)", () => {
   it("is the regular immutable kind 1735", () => {
     expect(SharenoteKind.Accounting).toBe(1735);
   });

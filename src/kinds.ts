@@ -1,9 +1,9 @@
 /**
- * NIP-SN Nostr event kinds and the shared tag representation.
+ * SNP-01 Nostr event kinds and the shared tag representation.
  */
 
 /**
- * The Nostr event kinds of the redesigned "proof of energy" family (NIP-SN
+ * The Nostr event kinds of the redesigned "proof of energy" family (SNP-01
  * §Event Kinds). They span three NIP-01 ranges:
  *
  * - **Sharenote** (`1733`), **Work Offer** (`1734`), **Accounting** (`1735`) are
@@ -28,17 +28,17 @@
 export const SharenoteKind = {
   /** The core proof of energy — a SNOT preimage (regular, immutable). */
   Sharenote: 1733,
-  /** Issued work / challenge / template (regular, immutable). See SNP-02. */
+  /** Issued work / challenge / template (regular, immutable). See SNP-03. */
   WorkOffer: 1734,
-  /** Aggregate / split / payout receipts (regular, immutable). See SNP-03. */
+  /** Aggregate / split / payout receipts (regular, immutable). See SNP-04. */
   Accounting: 1735,
-  /** Role-neutral identity & discovery profile (replaceable). See SNP-01. */
+  /** Role-neutral identity & discovery profile (replaceable). See SNP-02. */
   Identity: 10500,
-  /** Live work-rate gauge; advisory, never retained (ephemeral). See SNP-04. */
+  /** Live work-rate gauge; advisory, never retained (ephemeral). See SNP-05. */
   Telemetry: 20500,
 } as const;
 
-/** A NIP-SN event kind — one of the values of {@link SharenoteKind}. */
+/** A SNP-01 event kind — one of the values of {@link SharenoteKind}. */
 export type SharenoteKind = (typeof SharenoteKind)[keyof typeof SharenoteKind];
 
 /**

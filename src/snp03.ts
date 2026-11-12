@@ -1,5 +1,5 @@
 /**
- * **Work Offer** — issued work / challenge (kind `1734`, SNP-02).
+ * **Work Offer** — issued work / challenge (kind `1734`, SNP-03).
  *
  * One public, **immutable** event in which an issuer publishes the work it asks
  * for — the algorithm (`g`), a difficulty floor (`z`), and an optional opaque
@@ -11,16 +11,16 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { SharenoteError } from "../errors.js";
-import { type Tags } from "../kinds.js";
-import { targetFromLabel } from "../label.js";
+import { SharenoteError } from "./errors.js";
+import { type Tags } from "./kinds.js";
+import { targetFromLabel } from "./snp01/label.js";
 import {
   type SharenoteEventLike,
   type SharenoteVerdict,
   type VerifySharenoteOptions,
   decodeSharenotePreimage,
   verifySharenote,
-} from "./sharenote.js";
+} from "./snp01/sharenote.js";
 
 /** A Work Offer (kind 1734). `content` is the template payload or prose. */
 export interface WorkOffer {
@@ -156,7 +156,7 @@ export function offerBindingForOffer(offerId: string, offer: WorkOffer): string 
 }
 
 /**
- * Validate a Work Offer (kind 1734) event (SNP-02 V1): **exactly one** `g` and
+ * Validate a Work Offer (kind 1734) event (SNP-03 V1): **exactly one** `g` and
  * `z`; it MUST be **immutable** (no `d` tag); at most one `template`/`expires`;
  * and a `template` marker MUST be `sha256:<64-hex>`.
  *
@@ -208,7 +208,7 @@ export interface OnTemplateResult {
 }
 
 /**
- * Run **proof-of-templates** (SNP-02 V2–V5) for a generic Sharenote against a
+ * Run **proof-of-templates** (SNP-03 V2–V5) for a generic Sharenote against a
  * published offer and its 32-byte `offerId`: recompute `H`; check the committed
  * algorithm equals the offer's `g`; `to_int(H) ≤ declared target`; the declared
  * target clears the `z` floor; and the committed binding reproduces

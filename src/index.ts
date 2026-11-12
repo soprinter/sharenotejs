@@ -1,6 +1,6 @@
 /**
  * `@soprinter/sharenotejs` — the reference TypeScript SDK for the Sharenote
- * protocol (NIP-SN: Proof of Energy).
+ * protocol (SNP-01: Proof of Energy).
  *
  * The public API is organised around three domains:
  *
@@ -9,7 +9,7 @@
  *    exact integer `label ↔ target` map, and the hashrate / probability /
  *    planning helpers.
  * 2. **Events** — typed builders, parsers, and validators for the redesigned
- *    NIP-SN kinds: the core **Sharenote** (`1733`) with its SNOT preimage codec
+ *    SNP-01 kinds: the core **Sharenote** (`1733`) with its SNOT preimage codec
  *    and A1 verdict, **Work Offer** (`1734`), **Accounting** (`1735`),
  *    **Identity** (`10500`), and **Telemetry** (`20500`), plus a Schnorr
  *    {@link verifyEvent}.
@@ -39,7 +39,7 @@ export {
   CENTIBIT_STEP,
   MIN_CENTIBITS,
   MAX_CENTIBITS,
-} from "./difficulty.js";
+} from "./snp01/difficulty.js";
 
 // Z-Arithmetic: the exact integer label ↔ target map (S-table)
 export {
@@ -49,7 +49,7 @@ export {
   targetFromLabel,
   labelFromTarget,
   labelFromDifficulty,
-} from "./label.js";
+} from "./snp01/label.js";
 
 // Hex predicates (chain IDs, block hashes)
 export { isHex, is32ByteHex } from "./hex.js";
@@ -65,7 +65,7 @@ export {
   zBitsFromExactDifficulty,
   exactDifficultyToNumber,
   exactRatioToNumber,
-} from "./exact.js";
+} from "./snp01/exact.js";
 
 // Z-Arithmetic: hashrate, probability, and planning
 export {
@@ -100,7 +100,7 @@ export {
   estimate,
   estimateMany,
   planFromHashrate,
-} from "./hashrate.js";
+} from "./snp01/hashrate.js";
 
 // Event kinds and the shared tag representation
 export { SharenoteKind, type Tags } from "./kinds.js";
@@ -137,9 +137,9 @@ export {
   buildSharenoteTags,
   achievedLabel,
   targetToHex,
-} from "./events/sharenote.js";
+} from "./snp01/sharenote.js";
 
-// Events: Work Offer (kind 1734, SNP-02)
+// Events: Work Offer (kind 1734, SNP-03)
 export {
   type WorkOffer,
   type OnTemplateResult,
@@ -151,9 +151,9 @@ export {
   offerBindingForOffer,
   validateWorkOfferEvent,
   checkOnTemplate,
-} from "./events/workoffer.js";
+} from "./snp03.js";
 
-// Events: Accounting (kind 1735, SNP-03) — aggregate / split / payout
+// Events: Accounting (kind 1735, SNP-04) — aggregate / split / payout
 export {
   type AccountingType,
   type Aggregate,
@@ -177,9 +177,9 @@ export {
   aggregateDifficulty,
   splitReconciles,
   validateAccountingEvent,
-} from "./events/accounting.js";
+} from "./snp04.js";
 
-// Events: Telemetry (kind 20500, SNP-04)
+// Events: Telemetry (kind 20500, SNP-05)
 export {
   type Telemetry,
   type TelemetryUnit,
@@ -190,9 +190,9 @@ export {
   parseTelemetryTags,
   effectiveTotalRate,
   validateTelemetryEvent,
-} from "./events/telemetry.js";
+} from "./snp05.js";
 
-// Identity (kind 10500, SNP-01) and computed standing
+// Identity (kind 10500, SNP-02) and computed standing
 export {
   type Identity,
   type IdentityEndpoint,
@@ -212,9 +212,9 @@ export {
   identityWorksAlgorithm,
   discoveryFilter,
   computeStanding,
-} from "./identity.js";
+} from "./snp02.js";
 
-// Validation: the NIP-SN shape MUST-set applied to a whole event
+// Validation: the SNP-01 shape MUST-set applied to a whole event
 export {
   type NostrEventLike,
   type ValidateEventOptions,

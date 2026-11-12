@@ -1,5 +1,5 @@
 /**
- * The Sharenote Algorithm Registry (NIP-SN §Algorithm Registry).
+ * The Sharenote Algorithm Registry (SNP-01 §Algorithm Registry).
  *
  * A Sharenote's `algorithm` names a fully-specified proof-of-work function. An
  * entry fixes everything a verifier needs to be deterministic and
@@ -10,7 +10,7 @@
  * foreign-chain block header (`headerClass`).
  *
  * `D` is comparable and summable **only within one `id`** (the algorithm is the
- * note's "currency", NIP-SN §Terminology). An **unknown `id`** ⇒ **SKIP**.
+ * note's "currency", SNP-01 §Terminology). An **unknown `id`** ⇒ **SKIP**.
  *
  * Generic entries hash the §Preimage Serialization record, orient big-endian,
  * and are `commitsIdentity = true`. Registering `commitsIdentity = false` for a
@@ -137,7 +137,7 @@ export function getAlgorithm(
 
 /**
  * Build a registry extended with a custom {@link AlgorithmEntry}. A non-header
- * entry with `commitsIdentity = false` is **forbidden** (NIP-SN §Algorithm
+ * entry with `commitsIdentity = false` is **forbidden** (SNP-01 §Algorithm
  * Registry) and throws.
  *
  * @throws a {@link SharenoteError} for a forbidden entry.
@@ -148,7 +148,7 @@ export function registerAlgorithm(
 ): ReadonlyMap<string, AlgorithmEntry> {
   if (!entry.headerClass && !entry.commitsIdentity) {
     throw new SharenoteError(
-      `algorithm "${entry.id}": a non-header-class entry MUST commit identity (NIP-SN §Algorithm Registry)`
+      `algorithm "${entry.id}": a non-header-class entry MUST commit identity (SNP-01 §Algorithm Registry)`
     );
   }
   if (entry.id !== entry.id.toLowerCase()) {

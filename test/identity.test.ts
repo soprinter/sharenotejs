@@ -19,7 +19,7 @@ import {
 } from "../src/index";
 import { loadVector } from "./load-vector";
 
-describe("identity (kind 10500, SNP-01)", () => {
+describe("identity (kind 10500, SNP-02)", () => {
   it("is the replaceable kind 10500", () => {
     expect(SharenoteKind.Identity).toBe(10500);
   });

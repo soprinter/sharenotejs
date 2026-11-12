@@ -1,5 +1,5 @@
 /**
- * Exact integer `label ↔ target` arithmetic (NIP-SN §Z-Arithmetic).
+ * Exact integer `label ↔ target` arithmetic (SNP-01 §Z-Arithmetic).
  *
  * A denomination label `NNzcc` (lowercase `z`, e.g. `34z10`) is a **display
  * floor** derived from the exact 256-bit `target`/`H` by a **canonical integer
@@ -14,9 +14,9 @@
  * verbatim (runtime `Math.pow` rounds some entries off by one, so the published
  * integers are the source of truth).
  *
- * @see {@link https://github.com/soprinter/nips/blob/master/NIP-SN.md | NIP-SN §Z-Arithmetic}
+ * @see {@link https://github.com/soprinter/nips/blob/master/SNP-01.md | SNP-01 §Z-Arithmetic}
  */
-import { SharenoteError } from "./errors.js";
+import { SharenoteError } from "../errors.js";
 
 /** `2²⁵⁶`, the numerator of every difficulty `D = 2²⁵⁶ / to_int(H)`. */
 export const TWO_256 = 1n << 256n;
@@ -77,7 +77,7 @@ const LABEL_RE = /^(\d+)z(\d{1,2})$/;
 
 /**
  * Resolve a label `NNzcc` to its canonical 256-bit `target` (exact, identical
- * on every platform). Accepts **any case** on the separator (NIP-SN §Wire
+ * on every platform). Accepts **any case** on the separator (SNP-01 §Wire
  * Conventions); `cc` may be one or two digits.
  *
  * @throws a {@link SharenoteError} on a malformed label or `z < 1`.
@@ -127,7 +127,7 @@ export function labelFromTarget(target: bigint): string {
 /**
  * The display label of an exact difficulty `D` (an integer `bigint`): derive the
  * effective target `T_eff = ⌊2²⁵⁶ / D⌋` and resolve its label. This is the
- * projection standing (SNP-01) and an aggregate `total` (SNP-03) use — the
+ * projection standing (SNP-02) and an aggregate `total` (SNP-04) use — the
  * exact `D`-sum is authoritative, the label is for humans.
  *
  * @throws a {@link SharenoteError} when `difficulty` is not positive.

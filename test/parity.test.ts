@@ -48,7 +48,7 @@ describe("conformance vectors", () => {
     expect(fs.readFileSync(BUNDLED, "utf8")).toBe(fs.readFileSync(CANONICAL!, "utf8"));
   });
 
-  // The SDK now emits lowercase labels (NIP-SN §Wire Conventions); the shared
+  // The SDK now emits lowercase labels (SNP-01 §Wire Conventions); the shared
   // cross-SDK fixture predates that and carries uppercase `Z`. Parity is on the
   // numeric `(z, cc)` label, so compare case-insensitively.
   const sameLabel = (actual: string, expected: string | undefined): void => {

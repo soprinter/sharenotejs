@@ -1,5 +1,5 @@
 /**
- * The NIP-SN validation union, applied to a whole Nostr event.
+ * The SNP-01 validation union, applied to a whole Nostr event.
  *
  * {@link validateEvent} dispatches a raw `{ kind, content, tags }` event to the
  * right domain validator for the redesigned "proof of energy" family:
@@ -13,11 +13,11 @@
  */
 import { SharenoteError } from "./errors.js";
 import { SharenoteKind, type Tags } from "./kinds.js";
-import { validateAccountingEvent } from "./events/accounting.js";
-import { decodeSharenotePreimage } from "./events/sharenote.js";
-import { validateTelemetryEvent } from "./events/telemetry.js";
-import { validateWorkOfferEvent } from "./events/workoffer.js";
-import { validateIdentityEvent } from "./identity.js";
+import { validateAccountingEvent } from "./snp04.js";
+import { decodeSharenotePreimage } from "./snp01/sharenote.js";
+import { validateTelemetryEvent } from "./snp05.js";
+import { validateWorkOfferEvent } from "./snp03.js";
+import { validateIdentityEvent } from "./snp02.js";
 
 /** A raw Nostr event, as consumed by {@link validateEvent}. */
 export interface NostrEventLike {
@@ -34,7 +34,7 @@ export interface ValidateEventOptions {
 }
 
 /**
- * Validate a NIP-SN event against the shape MUST-set for its kind. Throws a
+ * Validate a SNP-01 event against the shape MUST-set for its kind. Throws a
  * {@link SharenoteError} describing the first violation; returns cleanly for a
  * valid event.
  *

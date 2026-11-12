@@ -34,7 +34,7 @@ The surface is organised around three domains.
 
 ### 1. Z-Arithmetic
 
-The [`Sharenote`](src/difficulty.ts) value type is the unit of measurement. It
+The [`Sharenote`](src/snp01/difficulty.ts) value type is the unit of measurement. It
 separates the authoritative exact difficulty from the human-readable
 denomination label and the `number`-valued `zBits`, both of which are display
 projections.

@@ -17,7 +17,7 @@ import {
 } from "../src/index";
 import { loadVector } from "./load-vector";
 
-describe("work offer (kind 1734, SNP-02)", () => {
+describe("work offer (kind 1734, SNP-03)", () => {
   it("is the regular immutable kind 1734", () => {
     expect(SharenoteKind.WorkOffer).toBe(1734);
   });

@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Reshaped the source into per-SNP modules** (nostr-tools style), tracking the
+  unified Sharenote Proposals (SNP) series: core proof + Z-arithmetic live under
+  `src/snp01/` (`difficulty`/`label`/`exact`/`hashrate`/`sharenote`); the
+  extensions are `src/snp02.ts` (Identity `10500`), `src/snp03.ts` (Work Offer
+  `1734`), `src/snp04.ts` (Accounting `1735`), `src/snp05.ts` (Telemetry
+  `20500`); shared infra (`errors`/`hex`/`kinds`/`registry`/`verify`/`validate`)
+  stays at the root. The public API (the `@soprinter/sharenotejs` barrel) is
+  unchanged — every named export keeps its name. SNP doc-labels were renumbered
+  to the new scheme (the former primitives shifted up one slot). All 190 tests
+  pass. (Entry below retains the pre-renumber ids as a record of the v2.0.0 work.)
+
 **Event-layer migration to the redesigned "proof of energy" kinds** (NIP-SN +
 SNP-01…04). The `@noble/hashes`-only build gains `@noble/curves` for Schnorr
 verification. The exact Z-Arithmetic core (`Sharenote`, `combine`, `Work`,

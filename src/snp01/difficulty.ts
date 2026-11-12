@@ -1,5 +1,5 @@
 /**
- * Z-Arithmetic: the exact proof-of-work difficulty core of NIP-SN.
+ * Z-Arithmetic: the exact proof-of-work difficulty core of SNP-01.
  *
  * The {@link Sharenote} value type is the unit of measurement. It separates the
  * **authoritative** difficulty — an exact dyadic rational, see
@@ -7,9 +7,9 @@
  * **Denomination Class** label (`34Z10`) and the `number`-valued `zBits`, both
  * of which are display projections only.
  *
- * @see {@link https://github.com/soprinter/nips/blob/master/NIP-SN.md | NIP-SN §Z-Arithmetic}
+ * @see {@link https://github.com/soprinter/nips/blob/master/SNP-01.md | SNP-01 §Z-Arithmetic}
  */
-import { SharenoteError, assertFinite } from "./errors.js";
+import { SharenoteError, assertFinite } from "../errors.js";
 import {
   type ExactDifficulty,
   decomposeFloatToExact,
@@ -51,7 +51,7 @@ function clampCentiBits(centiBits: number): number {
 /**
  * Format the integer-bits / centi-bits components as a denomination label.
  *
- * The separator is emitted **lowercase** (`34z10`), per NIP-SN §Wire
+ * The separator is emitted **lowercase** (`34z10`), per SNP-01 §Wire
  * Conventions: "difficulty labels are lowercase on the wire; a parser MUST
  * accept any case but MUST emit lowercase". {@link Sharenote.fromLabel} accepts
  * either case on the way in.
@@ -67,7 +67,7 @@ export function formatLabel(z: number, centiBits: number): string {
 
 /**
  * Project continuous Z-bits onto the discrete `(z, centiBits)` label floor
- * (NIP-SN §Discrete Denomination Class). Raw cents are computed with the
+ * (SNP-01 §Discrete Denomination Class). Raw cents are computed with the
  * pricing-floor epsilon (`+1e-9`) and **clamped** to `[0, 99]` — there is no
  * carry to `(z+1)Z00` (decision D2). A near-integer value whose cents round to
  * `100` labels as `zZ99`, never the next whole bit, matching Go
@@ -113,7 +113,7 @@ const LABEL_DECIMAL = /^(\d+(?:\.\d+)?)Z$/;
  * import { Sharenote, combine } from "@soprinter/sharenotejs";
  *
  * const note = Sharenote.fromLabel("34z10");
- * note.label;      // "34z10" — lowercase on the wire (NIP-SN §Wire Conventions)
+ * note.label;      // "34z10" — lowercase on the wire (SNP-01 §Wire Conventions)
  * note.zBits;      // 34.1
  *
  * combine(["25z00", "25z00"]).label; // "26z00" — summed in difficulty space
@@ -188,7 +188,7 @@ export class Sharenote {
   }
 
   /**
-   * Build a note that carries an exact accumulated difficulty (NIP-SN A1). The
+   * Build a note that carries an exact accumulated difficulty (SNP-01 A1). The
    * stored {@link ExactDifficulty} is authoritative; `zBits`, `label`, and
    * {@link difficulty} are derived from it for display. A zero (or negative)
    * difficulty yields the zero note (`0Z00`). This is the factory behind
@@ -263,7 +263,7 @@ export class Sharenote {
   }
 
   /**
-   * Sum notes by adding their difficulties exactly (NIP-SN §Z-Arithmetic).
+   * Sum notes by adding their difficulties exactly (SNP-01 §Z-Arithmetic).
    * The result carries the exact `bigint`-accumulated difficulty; see
    * {@link combine} for the free-function form.
    */
@@ -275,7 +275,7 @@ export class Sharenote {
     // re-derived from its display `zBits`. A note that is itself the result of
     // a previous `combine` carries its stored exact sum (see
     // {@link exactDifficulty}); folding it in preserves the exact total rather
-    // than collapsing it back onto its label floor (decision D3 / NIP-SN A1).
+    // than collapsing it back onto its label floor (decision D3 / SNP-01 A1).
     const exact = sumExactDifficulties(
       notes.map((note) => Sharenote.from(note).exactDifficulty)
     );
@@ -342,7 +342,7 @@ export class Sharenote {
    *
    * The difference is carried as an EXACT dyadic difficulty, not re-derived from
    * a `float64` — so a subtracted note folds into {@link combine} with zero
-   * precision loss (NIP-SN A1). Matches Go `Note.Sub` (`big.Rat`) and Python
+   * precision loss (SNP-01 A1). Matches Go `Note.Sub` (`big.Rat`) and Python
    * `difference` (`Fraction`). A positive result below one hash (negative
    * Z-bits) is out of range and rejected rather than snapped to `0Z00`.
    */
@@ -366,7 +366,7 @@ export class Sharenote {
    * The scaled difficulty is carried EXACTLY: this note's authoritative dyadic
    * difficulty is multiplied by the exact dyadic of the `float64` `factor`, and
    * the product of two dyadic rationals is itself dyadic — so a scaled note
-   * folds into {@link combine} with zero precision loss (NIP-SN A1). Matches Go
+   * folds into {@link combine} with zero precision loss (SNP-01 A1). Matches Go
    * `Note.Scale` (`big.Rat`) and Python `scale` (`Fraction`). A `factor` of `0`
    * yields `0Z00`; a positive `factor` that drives the difficulty below one hash
    * (negative Z-bits) is out of range and rejected rather than snapped to `0Z00`.
@@ -434,7 +434,7 @@ export class Sharenote {
 /**
  * Sum notes by adding their difficulties exactly — the free-function form of
  * {@link Sharenote.combine}. Aggregation must happen in linear difficulty
- * space, never by summing labels (NIP-SN §Z-Arithmetic).
+ * space, never by summing labels (SNP-01 §Z-Arithmetic).
  *
  * @example
  * ```ts
@@ -450,7 +450,7 @@ export function combine(notes: readonly SharenoteInput[]): Sharenote {
 
 /**
  * An exact, streaming accumulator of proof-of-work in linear difficulty space
- * (NIP-SN A1). It is the tool for summing many shares — a block's whole pool
+ * (SNP-01 A1). It is the tool for summing many shares — a block's whole pool
  * total, or one address's slice — without the `float64` drift forbidden on
  * accounting paths: every term is added as an exact dyadic rational
  * ({@link ExactDifficulty}) with `bigint` arithmetic, so the total is
@@ -498,7 +498,7 @@ export class Work {
   }
 
   /**
-   * This accumulator's exact proportional slice of `amount` under the NIP-SN
+   * This accumulator's exact proportional slice of `amount` under the SNP-01
    * payout law `payout = amount * (this work / total work)`, computed with
    * `bigint` arithmetic and **floored** to a whole number of base units.
    *

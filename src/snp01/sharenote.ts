@@ -1,5 +1,5 @@
 /**
- * The core **Sharenote** — proof of energy (kind `1733`, NIP-SN §Sharenote).
+ * The core **Sharenote** — proof of energy (kind `1733`, SNP-01 §Sharenote).
  *
  * A Sharenote proves that **one identity did at least a declared amount of
  * work, in a stated algorithm.** The committed content is the §Preimage
@@ -15,7 +15,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import { SharenoteError } from "../errors.js";
 import { type Tags } from "../kinds.js";
-import { TWO_256, labelFromTarget } from "../label.js";
+import { TWO_256, labelFromTarget } from "./label.js";
 import {
   type AlgorithmEntry,
   DEFAULT_REGISTRY,
@@ -255,7 +255,7 @@ export function decodeSharenotePreimage(contentHex: string): SharenotePreimage {
 
 /**
  * Recompute a Sharenote's proof hash `H` from its `content` hex under a named
- * `algorithm` — `H = algorithm.hash(content_bytes)` (NIP-SN §Wire Conventions).
+ * `algorithm` — `H = algorithm.hash(content_bytes)` (SNP-01 §Wire Conventions).
  * `H` is returned as lowercase hex in the digest's natural (big-endian) order.
  *
  * @throws a {@link SharenoteError} when `algorithm` is not in the registry.
@@ -333,7 +333,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 /**
  * Run the SNP-10 **Tier-2 inclusion proof** for a header-class share that
  * commits identity (`sha256d-btcheader-id`). Three fail-closed steps mirror
- * NIP-SN §Sharenote check 4:
+ * SNP-01 §Sharenote check 4:
  *
  * 1. **work** — `to_int(H) ≤ to_int(target)` in the registry's (little-endian)
  *    orientation, where `H = sha256d(header)`;
@@ -394,7 +394,7 @@ function verifyTier2InclusionProof(
 }
 
 /**
- * Verify a Sharenote and return its A1 **verdict** (NIP-SN §Verification). This
+ * Verify a Sharenote and return its A1 **verdict** (SNP-01 §Verification). This
  * performs the canonical **re-hash** and **attribution** checks; the NIP-01
  * **signature** check (A4) is a separate concern — a per-identity consumer
  * combines this verdict with {@link verifyEvent}.
@@ -487,7 +487,7 @@ export interface SharenoteTagsInput {
   version?: number;
   /** Advisory `r` attachments — targets a free note backs (discovery only). */
   refs?: readonly (readonly [target: string, relation?: string])[];
-  /** An advisory `o` Work-Offer id to mirror for `#o` discovery (SNP-02). */
+  /** An advisory `o` Work-Offer id to mirror for `#o` discovery (SNP-03). */
   offerId?: string;
 }
 
@@ -495,7 +495,7 @@ export interface SharenoteTagsInput {
  * Build a Sharenote's **advisory** event tags: `["v","1"]`, `["g",<algorithm>]`,
  * `["z",<label>]`, plus any `["r",…]` attachments and an optional `["o",…]`
  * offer mirror. These are display/discovery only — the committed preimage in
- * `content` is authoritative and `H` carries no tag (NIP-SN §Wire Conventions).
+ * `content` is authoritative and `H` carries no tag (SNP-01 §Wire Conventions).
  */
 export function buildSharenoteTags(input: SharenoteTagsInput): Tags {
   const targetInt =

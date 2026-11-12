@@ -2,11 +2,11 @@
  * NIP-01 event-id recomputation and Schnorr signature verification.
  *
  * Every Sharenote kind is an ordinary Nostr event; its authenticity rests on a
- * valid NIP-01 signature (NIP-SN A4). A consumer that values or displays an
+ * valid NIP-01 signature (SNP-01 A4). A consumer that values or displays an
  * event MUST **verify before trust** — recompute the event id from
  * `[0, pubkey, created_at, kind, tags, content]` and verify the BIP-340 Schnorr
- * signature over it (e.g. a Telemetry dashboard, SNP-04 T1; an ATTRIBUTED share
- * reader, SNP-01). This module exports that check, backed by `@noble/curves`.
+ * signature over it (e.g. a Telemetry dashboard, SNP-05 T1; an ATTRIBUTED share
+ * reader, SNP-02). This module exports that check, backed by `@noble/curves`.
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
@@ -56,7 +56,7 @@ export function computeEventId(event: {
 }
 
 /**
- * Verify a signed Nostr event (NIP-SN A4). Recomputes the NIP-01 event id and,
+ * Verify a signed Nostr event (SNP-01 A4). Recomputes the NIP-01 event id and,
  * when the event carries an `id`, requires it to match; then verifies the
  * BIP-340 Schnorr signature over the id with the event's x-only `pubkey`.
  *

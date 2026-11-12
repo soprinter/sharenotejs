@@ -6,7 +6,7 @@
  * and human-readable displays. Values here are `number`-valued by design: they
  * are statistical estimates and presentation, never accounting accumulators.
  */
-import { SharenoteError, assertFinite } from "./errors.js";
+import { SharenoteError, assertFinite } from "../errors.js";
 import { Sharenote, type SharenoteInput, CENTIBIT_STEP } from "./difficulty.js";
 
 /** A named confidence level for hashrate planning. */

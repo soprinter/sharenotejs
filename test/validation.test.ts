@@ -1,5 +1,5 @@
 /**
- * The NIP-SN validation union ({@link validateEvent}) against the redesigned
+ * The SNP-01 validation union ({@link validateEvent}) against the redesigned
  * kinds. The prior shared `validation_tests.json` fixture encoded the removed
  * mining-specific kinds (`355xx`/`1052x`); this suite exercises the new family
  * (`1733`/`1734`/`1735`/`10500`/`20500`) with constructed events — accept cases
@@ -75,7 +75,7 @@ const CASES: Case[] = [
   { name: "unsupported kind", expect: "reject", event: { kind: 42, content: "", tags: [] } },
 ];
 
-describe("validation union (redesigned NIP-SN kinds)", () => {
+describe("validation union (redesigned SNP-01 kinds)", () => {
   for (const c of CASES) {
     it(`${c.expect}: ${c.name}`, () => {
       const run = (): void => validateEvent(c.event);

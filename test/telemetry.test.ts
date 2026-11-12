@@ -13,7 +13,7 @@ import {
 } from "../src/index";
 import { loadVector } from "./load-vector";
 
-describe("telemetry (kind 20500, SNP-04)", () => {
+describe("telemetry (kind 20500, SNP-05)", () => {
   it("is kind 20500", () => {
     expect(SharenoteKind.Telemetry).toBe(20500);
   });
