@@ -10,3 +10,5 @@ coverage/
 .vscode/
 *.local
 *debug.test.ts
+# git worktrees for parallel work (Claude Code convention)
+/.claude/worktrees/
