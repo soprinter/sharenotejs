@@ -217,11 +217,17 @@ export interface DeliveredNote {
   readonly note: Verification;
 }
 
+/** The note keys a customer has received (SNP-06 delivery check 4). A key names its note's identity through `H`. */
+export interface ReceivedKeys {
+  has(key: string): boolean;
+}
+
 /**
- * Checks one delivered note against an order: (1) record checks 1–5 give `ATTRIBUTED`; (2) its algorithm,
+ * Checks one delivered note against an order, in order: (1) record checks 1–5 give `ATTRIBUTED`; (2) its algorithm,
  * identity and binding equal the order's; (3) its Z-bit is at least the order's; (4) its key is not in `received`.
+ * `key` is set once the note passed check 1: from then on the note counts as received, whether or not it passes 2–4.
  */
-export function checkDeliveredNote(order: Order, record: string, received: ReadonlySet<string>, reg: Registry = REGISTRY): { failed?: DeliveryCheck; key?: string; note: Verification } {
+export function checkDeliveredNote(order: Order, record: string, received: ReceivedKeys, reg: Registry = REGISTRY): { failed?: DeliveryCheck; key?: string; note: Verification } {
   const note = isLowerHex(record) ? verifyRecord(fromHex(record), reg) : ({ verdict: "REJECT" } as Verification);
   if (note.verdict !== "ATTRIBUTED") return { failed: 1, note };
   const f = note.fields!;
@@ -234,12 +240,14 @@ export function checkDeliveredNote(order: Order, record: string, received: Reado
 }
 
 /**
- * A customer's delivery ledger: the keys received per identity, across orders and ordering keys, and per order the
- * notes already checked and the ones counted. A note is recorded as received once it passes checks 1–3. A note listed again by a later read of the same order is the same
- * note, checked once; at most `count` passing notes count.
+ * A customer's delivery ledger: the note keys received, across orders and ordering keys, and per order the notes
+ * already checked and the ones counted. A note is received once it passes check 1 (`ATTRIBUTED`), whether or not it
+ * then passes checks 2–3 or counts. A note listed again by a later read of the same order is the same note, checked
+ * once; at most `count` passing notes count.
  */
 export class DeliveryLedger {
-  private readonly received = new Map<string, Set<string>>();
+  /** Received note keys, each with its note's identity. */
+  private readonly received = new Map<string, string>();
   private readonly orders = new Map<string, { counted: string[]; checked: Map<string, DeliveredNote> }>();
 
   constructor(private readonly registry: Registry = REGISTRY) {}
@@ -248,13 +256,11 @@ export class DeliveryLedger {
   receive(orderId: string, order: Order, notes: readonly string[]): DeliveredNote[] {
     const o = this.orders.get(orderId) ?? { counted: [], checked: new Map<string, DeliveredNote>() };
     this.orders.set(orderId, o);
-    const seen = this.received.get(order.identity) ?? new Set<string>();
-    this.received.set(order.identity, seen);
     return notes.map((record) => {
       const prior = o.checked.get(record);
       if (prior) return prior;
-      const r = checkDeliveredNote(order, record, seen, this.registry);
-      if (r.failed === undefined) seen.add(r.key!);
+      const r = checkDeliveredNote(order, record, this.received, this.registry);
+      if (r.key !== undefined && !this.received.has(r.key)) this.received.set(r.key, toHex(r.note.fields!.identity));
       let out: DeliveredNote;
       if (r.failed) out = { record, counted: false, failed: r.failed, ...(r.key ? { key: r.key } : {}), note: r.note };
       else if (o.counted.length >= order.count) out = { record, counted: false, surplus: true, key: r.key!, note: r.note };
@@ -272,8 +278,8 @@ export class DeliveryLedger {
     return this.orders.get(orderId)?.counted ?? [];
   }
 
-  /** Whether an identity's notes include this key. */
+  /** Whether a note of this identity with this key was received. */
   hasReceived(identity: string, key: string): boolean {
-    return this.received.get(identity)?.has(key) ?? false;
+    return this.received.get(key) === identity;
   }
 }

@@ -173,15 +173,34 @@ describe("snp06 delivery ledger", () => {
     expect(l.hasReceived(order.identity, out[2]!.key!)).toBe(true);
   });
 
-  it("received keys are per identity, across orders; failing notes are not recorded", () => {
+  it("received keys hold across orders; a note is received once it passes check 1", () => {
     const l = new DeliveryLedger();
     l.receive("o1", order, recs);
     const bob = { ...order, identity: pk(SK.BOB) };
     expect(l.receive("o2", bob, [recs[0]])[0]).toMatchObject({ failed: 2 });
     expect(l.hasReceived(pk(SK.BOB), l.counted("o1")[0]!)).toBe(false);
+    expect(l.hasReceived(order.identity, l.counted("o1")[0]!)).toBe(true);
     const fresh = mineRecord({ algorithm: "sha256d", identity: pkBytes(SK.ALICE), zbit: { z: 12, cc: 0 }, binding: fromHex(order.binding), }, { start: 9n * 10n ** 6n });
     const hex = Buffer.from(fresh).toString("hex");
     expect(l.receive("o3", order, [hex])[0]).toMatchObject({ counted: true });
     expect(checkDeliveredNote(order, "zz", new Set()).failed).toBe(1);
+  });
+
+  it("a note that failed checks 2 or 3 was still received: delivered again it fails check 4", () => {
+    const l = new DeliveryLedger();
+    const big = { ...order, z: "30z00" };
+    expect(l.receive("o1", big, [recs[0]])[0]).toMatchObject({ failed: 3, counted: false });
+    const bob = { ...order, identity: pk(SK.BOB) };
+    expect(l.receive("o2", bob, [recs[1]])[0]).toMatchObject({ failed: 2 });
+    const again = l.receive("o3", order, [recs[0], recs[1], recs[2]]);
+    expect(again.map((d) => [d.failed, d.counted])).toEqual([[4, false], [4, false], [undefined, true]]);
+  });
+
+  it("checks run in order: a received note of another order fails check 2, not 4", () => {
+    const l = new DeliveryLedger();
+    l.receive("o1", order, recs);
+    expect(l.receive("o2", { ...order, z: "30z00" }, [recs[0]])[0]).toMatchObject({ failed: 3 });
+    expect(l.receive("o3", { ...order, binding: "00" }, [recs[1]])[0]).toMatchObject({ failed: 2 });
+    expect(checkDeliveredNote(order, "00", new Set()).failed).toBe(1);
   });
 });
