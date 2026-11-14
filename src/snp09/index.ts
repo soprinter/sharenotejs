@@ -9,6 +9,7 @@ import { type EventTemplate, type NostrEvent } from "../nostr.js";
 import { checkHttpAuth, decodeHttpAuth, encodeHttpAuth, httpAuthTemplate } from "../nip98.js";
 import { type Registry, type ZBit, formatZBit, isAlgorithmId, parseRecord, parseZBit, weight } from "../snp01/index.js";
 import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
+import { hostToASCII } from "../uts46/index.js";
 
 /** Header names. */
 export const HEADER_PRICE = "Sharenote-Price";
@@ -166,14 +167,22 @@ export function formatPriceHeader(list: PriceList): string {
 // ---------------------------------------------------------------------------------------------- paying
 
 /**
- * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, the host an IDNA A-label per UTS #46
- * (non-transitional, as WHATWG URL maps it), default port omitted (`https://api.example`) — from the URL that
- * returned the `402`. Throws on a URL with no such origin (not http(s), or a host UTS #46 refuses).
+ * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, the host an IDNA A-label (UTS #46
+ * non-transitional with CheckHyphens, CheckBidi, CheckJoiners, UseSTD3ASCIIRules and VerifyDnsLength; NV8 and XV8
+ * code points refused), default port omitted (`https://api.example`) — from the URL that returned the `402`. Throws
+ * on a URL with no such origin (not http(s), or a host that processing refuses).
+ *
+ * WHATWG URL parsing maps a domain with lax UTS #46 options; the strict processing then runs on its A-labels, which
+ * gives the result of running it on the host as written (the mapping is idempotent, and A-labels are decoded and
+ * validated again).
  */
 export function serializeOrigin(url: string): string {
   const u = new URL(url);
   if (u.protocol !== "https:" && u.protocol !== "http:") throw new TypeError("not an http(s) URL");
-  return u.origin;
+  const ip = u.hostname.startsWith("[") || /^[0-9]+(?:\.[0-9]+){3}$/.test(u.hostname); // URL serializes IPv4 dotted
+  const host = ip ? u.hostname : hostToASCII(u.hostname);
+  if (host === undefined) throw new TypeError("the host is not a valid IDNA name");
+  return `${u.protocol}//${host}${u.port === "" ? "" : `:${u.port}`}`;
 }
 
 /** The payment binding: `SHA-256(origin)` (32 bytes) then the epoch (4 bytes, big-endian). */
