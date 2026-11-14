@@ -20,7 +20,7 @@ One namespace per SNP:
 |---|---|---|
 | `snp01` | Proof of Energy | SN4U record encode/parse, verdicts (checks 1–6), algorithm registry, exact Z-arithmetic, `kind:1723` |
 | `snp02` | Z-Chain | `-aux` algorithms, z-chain header/hash, slot, commitment, proofs, coinbase, merged notes, hashrate |
-| `snp03` | Announcement | provider `31724`, NSP `31725`, pay `31726`: build, parse, validate, addresses |
+| `snp03` | Announcement | provider `31724`, NSP `31725`, pay `31726`: build, parse, validate, addresses, expiration; withdrawal by `kind:5` deletion (`isLive`) |
 | `snp04` | Work Offer | `kind:1726` offers, answering checks, contributions, reward split |
 | `snp05` | Payout Receipts | `kind:1727` receipts, audit findings, equivocation, destination requests |
 | `snp06` | Mining Providers | orders, cost, quotes, delivery checks and ledger |

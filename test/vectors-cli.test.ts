@@ -61,6 +61,10 @@ describe("parity CLI over the vectors", () => {
     const got = outcomes("snp03.json");
     const want = vector("snp03.json").addresses;
     for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(got[k], k).toMatchObject({ valid: true, address: want[k] });
+    const v = vector("snp03.json");
+    v.withdrawal.forEach((c: { case: string; withdrawn: boolean; expired: boolean }, i: number) =>
+      expect(got.withdrawal[i], c.case).toEqual({ case: c.case, withdrawn: c.withdrawn, expired: c.expired, live: !c.withdrawn && !c.expired }));
+    v.expiration_edges.forEach((c: { case: string; valid: boolean }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: c.valid }));
   });
 
   it("snp04: rules, failing checks and the split", () => {

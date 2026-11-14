@@ -1,10 +1,20 @@
 import fc from "fast-check";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
 import {
+  KIND_DELETION,
   KIND_NSP,
   KIND_PAY,
   KIND_PROVIDER,
+  MAX_EXPIRATION,
   address,
+  announcementExpiration,
+  isAnnouncementKind,
+  isExpired,
+  isLive,
+  isWithdrawn,
+  parseWithdrawal,
+  withdrawalTemplate,
+  withdraws,
   chooseDestination,
   isChainId,
   isLightningDestination,
@@ -214,5 +224,91 @@ describe("snp03 fuzz", () => {
         if (r.ok) expect(address(e)).toBe(`${kind}:${e.pubkey}:${r.value.d}`);
       }
     }), { numRuns: 200 });
+  });
+});
+
+describe("snp03 withdrawal and expiration", () => {
+  const byKind = (e: NostrEvent) => (e.kind === KIND_PROVIDER ? parseProvider(e) : e.kind === KIND_NSP ? parseNsp(e) : parsePay(e));
+
+  it("each withdrawal vector: withdrawn, expired, live", () => {
+    expect(V.withdrawal.length).toBeGreaterThan(0);
+    for (const c of V.withdrawal) {
+      const r = byKind(c.announcement);
+      if (!r.ok) throw new Error(`${c.case}: ${r.reason}`);
+      expect(isWithdrawn(c.announcement, c.deletions), c.case).toBe(c.withdrawn);
+      expect(isExpired(r.value, c.now), c.case).toBe(c.expired);
+      expect(isLive(c.announcement, c.deletions, c.now), c.case).toBe(!c.withdrawn && !c.expired);
+    }
+  });
+
+  it("each expiration edge: valid or not", () => {
+    for (const c of V.expiration_edges) {
+      const r = byKind(c.announcement);
+      expect(r.ok, c.case).toBe(c.valid);
+      if (!r.ok) expect(r.reason, c.case).toBe("expiration");
+      expect(announcementExpiration(c.announcement).ok, c.case).toBe(c.valid);
+    }
+  });
+
+  it("builds a withdrawal that parses back and withdraws up to its created_at", () => {
+    const service = pk(SK.SERVICE);
+    const addr = V.addresses.nsp as string;
+    const other = `${KIND_NSP}:${service}:other`;
+    const t = withdrawalTemplate({ pubkey: service, addresses: [addr, other, `${KIND_PROVIDER}:${service}:main`], content: "closed" }, NOW + 10);
+    expect(t.kind).toBe(KIND_DELETION);
+    expect(t.tags).toEqual([["a", addr], ["a", other], ["a", `31724:${service}:main`], ["k", "31725"], ["k", "31724"]]);
+    const e = signEvent(t, sk(SK.SERVICE));
+    const w = parseWithdrawal(e);
+    if (!w.ok) throw new Error(w.reason);
+    expect(w.value).toMatchObject({ pubkey: service, content: "closed", created_at: NOW + 10 });
+    expect(withdraws(w.value, addr, NOW)).toBe(true);
+    expect(withdraws(w.value, addr, NOW + 10)).toBe(true);
+    expect(withdraws(w.value, addr, NOW + 11)).toBe(false);
+    expect(isWithdrawn(V.nsp, [e])).toBe(true);
+    expect(isLive(V.nsp, [e], NOW)).toBe(false);
+    expect(isAnnouncementKind(KIND_PAY) && !isAnnouncementKind(30023)).toBe(true);
+  });
+
+  it("ignores tampered deletions, other kinds, and a tags naming anything but the author's announcements", () => {
+    const service = pk(SK.SERVICE);
+    const addr = V.addresses.nsp as string;
+    const e = signEvent({ kind: KIND_DELETION, created_at: NOW + 10, tags: [["a", addr]], content: "" }, sk(SK.SERVICE));
+    const tampered = { ...e, sig: (e.sig[0] === "0" ? "1" : "0") + e.sig.slice(1) };
+    expect(parseWithdrawal(tampered)).toEqual({ ok: false, reason: "signature" });
+    expect(isWithdrawn(V.nsp, [tampered, "junk", null])).toBe(false);
+    const k1 = signEvent({ kind: 1, created_at: NOW + 10, tags: [["a", addr]], content: "" }, sk(SK.SERVICE));
+    expect(parseWithdrawal(k1)).toEqual({ ok: false, reason: "kind" });
+    const mixed = signEvent({
+      kind: KIND_DELETION, created_at: NOW + 10, content: "",
+      tags: [["a", `31725:${pk(SK.PROVIDER)}:main`], ["a", `30023:${service}:main`], ["a", `031725:${service}:main`], ["a", `31725:${service}`],
+        ["a"], ["e", V.nsp.id], ["a", addr, "wss://relay.example"], ["a", addr]],
+    }, sk(SK.SERVICE));
+    const w = parseWithdrawal(mixed);
+    expect(w.ok && w.value.addresses).toEqual([addr]);
+    expect(() => withdrawalTemplate({ pubkey: service, addresses: [] }, NOW)).toThrow(TypeError);
+    expect(() => withdrawalTemplate({ pubkey: service, addresses: [`31725:${pk(SK.PROVIDER)}:main`] }, NOW)).toThrow(TypeError);
+    expect(() => withdrawalTemplate({ pubkey: service, addresses: [`30023:${service}:main`] }, NOW)).toThrow(TypeError);
+  });
+
+  it("templates write expiration, parsers read it, isExpired from that second", () => {
+    const n = parseNsp(V.nsp);
+    if (!n.ok) throw new Error();
+    const { event: _e, ...nsp } = n.value;
+    const e = signEvent(nspTemplate({ ...nsp, expiration: NOW + 1000 }, NOW), sk(SK.SERVICE));
+    expect(e.tags.at(-1)).toEqual(["expiration", String(NOW + 1000)]);
+    const back = parseNsp(e);
+    expect(back).toMatchObject({ ok: true, value: { expiration: NOW + 1000 } });
+    expect(back.ok && isExpired(back.value, NOW + 999)).toBe(false);
+    expect(back.ok && isExpired(back.value, NOW + 1000)).toBe(true);
+    expect(isLive(e, [], NOW + 999) && !isLive(e, [], NOW + 1000)).toBe(true);
+    expect("expiration" in n.value).toBe(false);
+    expect(isExpired({}, MAX_EXPIRATION)).toBe(false);
+    expect(() => payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], expiration: MAX_EXPIRATION + 1 }, NOW)).toThrow(TypeError);
+    const p = parseProvider(V.provider);
+    if (!p.ok) throw new Error();
+    const { event: _p, ...prov } = p.value;
+    expect(parseProvider(signEvent(providerTemplate({ ...prov, expiration: 0 }, NOW), sk(SK.PROVIDER)))).toMatchObject({ ok: true, value: { expiration: 0 } });
+    const broken = signEvent({ ...V.nsp, tags: [...V.nsp.tags, ["expiration", "01"]] }, sk(SK.SERVICE));
+    expect(isLive(broken, [], 0)).toBe(false);
   });
 });

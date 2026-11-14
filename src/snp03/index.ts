@@ -1,6 +1,7 @@
 /**
  * SNP-03 Announcement: the provider (`kind:31724`), NSP (`kind:31725`) and pay (`kind:31726`) announcements —
- * build, parse and validate — their addresses, and the queries that find them.
+ * build, parse and validate — their addresses, the queries that find them, their expiration, and the NIP-09
+ * deletions that withdraw them.
  *
  * @module
  */
@@ -33,7 +34,8 @@ export type AnnouncementFailure =
   | "fee"
   | "pay"
   | "min"
-  | "relay";
+  | "relay"
+  | "expiration";
 
 /** A parse result. */
 export type Parsed<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: AnnouncementFailure };
@@ -48,6 +50,32 @@ export function address(e: { kind: number; pubkey: string; tags: Tag[] }): strin
   const d = tagsNamed(e.tags, "d");
   if (d.length !== 1) throw new TypeError("an addressable event has exactly one d tag");
   return `${e.kind}:${e.pubkey}:${d[0]![0]}`;
+}
+
+/** The largest `expiration` an announcement may carry: 2^53 − 1. */
+export const MAX_EXPIRATION = Number.MAX_SAFE_INTEGER;
+
+/**
+ * The announcement's optional NIP-40 `expiration` (SNP-03 §Common rules): `undefined` when it has none; refused when
+ * it has more than one, or one that is not a decimal without leading zeros of at most 2^53 − 1. From that second on
+ * the announcement is expired.
+ */
+export function announcementExpiration(e: { tags: Tag[] }): Parsed<number | undefined> {
+  const t = tagsNamed(e.tags, "expiration");
+  if (t.length === 0) return { ok: true, value: undefined };
+  const v = t[0]![0];
+  if (t.length > 1 || v === undefined || !isDecimal(v) || v.length > 16 || Number(v) > MAX_EXPIRATION) return { ok: false, reason: "expiration" };
+  return { ok: true, value: Number(v) };
+}
+
+/** Whether an announcement with this `expiration` (`undefined`: none) is expired at `now`, Unix seconds. */
+export function isExpired(a: { readonly expiration?: number | undefined }, now: number): boolean {
+  return a.expiration !== undefined && now >= a.expiration;
+}
+
+/** Appends the `expiration` tag, when there is one. */
+function withExpiration(tags: Tag[], expiration: number | undefined): Tag[] {
+  return expiration === undefined ? tags : [...tags, ["expiration", String(expiration)]];
 }
 
 // ---------------------------------------------------------------------------------------------- provider
@@ -70,6 +98,8 @@ export interface Provider {
   readonly max: number;
   readonly prices: readonly Price[];
   readonly content: string;
+  /** When the announcement expires, Unix seconds; absent ⇒ never. */
+  readonly expiration?: number;
 }
 
 /** A parsed, signed provider announcement. */
@@ -86,7 +116,7 @@ export function providerTemplate(p: Provider, createdAt: number): EventTemplate 
     ["max", String(p.max)],
     ...p.prices.map((x) => ["price", x.amount.toString(), x.unit, x.algorithm, formatZBit(x.zbit)]),
   ];
-  const t = { kind: KIND_PROVIDER, created_at: createdAt, tags, content: p.content };
+  const t = { kind: KIND_PROVIDER, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content };
   const r = readProvider(t, REGISTRY);
   if (!r.ok) throw new TypeError(`invalid provider announcement: ${r.reason}`);
   return t;
@@ -103,6 +133,8 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
   if (e.kind !== KIND_PROVIDER) return { ok: false, reason: "kind" };
   const d = one(e.tags, "d");
   if (d === undefined) return { ok: false, reason: "d" };
+  const exp = announcementExpiration(e);
+  if (!exp.ok) return exp;
   const url = one(e.tags, "url");
   if (url === undefined || !isHttpsUrl(url)) return { ok: false, reason: "url" };
   const gs = tagsNamed(e.tags, "g");
@@ -124,7 +156,7 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     if (prices.some((x) => x.algorithm === algorithm) || !algorithms.some((a) => a.algorithm === algorithm)) return { ok: false, reason: "price" };
     prices.push({ amount: BigInt(amount), unit, algorithm, zbit });
   }
-  return { ok: true, value: { d, url, algorithms, max: Number(max), prices, content: e.content } };
+  return { ok: true, value: { d, url, algorithms, max: Number(max), prices, content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The query for providers mining `algorithm`. */
@@ -146,6 +178,8 @@ export interface Nsp {
   /** The NSP's share of each block reward, parts per million; absent ⇒ none. */
   readonly fee?: number;
   readonly content: string;
+  /** When the announcement expires, Unix seconds; absent ⇒ never. */
+  readonly expiration?: number;
 }
 
 /** A parsed, signed NSP announcement. */
@@ -157,7 +191,7 @@ export interface NspAnnouncement extends Nsp {
 export function nspTemplate(n: Nsp, createdAt: number): EventTemplate {
   const tags: Tag[] = [["d", n.d], ...n.chains.map((c) => ["c", c]), ...n.algorithms.map((g) => ["g", g]), ["url", n.url]];
   if (n.fee !== undefined) tags.push(["fee", String(n.fee)]);
-  const t = { kind: KIND_NSP, created_at: createdAt, tags, content: n.content };
+  const t = { kind: KIND_NSP, created_at: createdAt, tags: withExpiration(tags, n.expiration), content: n.content };
   const r = readNsp(t);
   if (!r.ok) throw new TypeError(`invalid NSP announcement: ${r.reason}`);
   return t;
@@ -174,6 +208,8 @@ function readNsp(e: EventTemplate): Parsed<Nsp> {
   if (e.kind !== KIND_NSP) return { ok: false, reason: "kind" };
   const d = one(e.tags, "d");
   if (d === undefined) return { ok: false, reason: "d" };
+  const exp = announcementExpiration(e);
+  if (!exp.ok) return exp;
   const chains = tagsNamed(e.tags, "c").map((c) => c[0] ?? "");
   if (chains.length === 0 || !chains.every(isChainId) || new Set(chains).size !== chains.length) return { ok: false, reason: "c" };
   const algorithms = tagsNamed(e.tags, "g").map((g) => g[0] ?? "");
@@ -188,7 +224,7 @@ function readNsp(e: EventTemplate): Parsed<Nsp> {
     if (!isDecimal(f) || Number(f) > PPM) return { ok: false, reason: "fee" };
     fee = Number(f);
   }
-  return { ok: true, value: { d, chains, algorithms, url, ...(fee === undefined ? {} : { fee }), content: e.content } };
+  return { ok: true, value: { d, chains, algorithms, url, ...(fee === undefined ? {} : { fee }), content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The query for NSPs serving a chain. */
@@ -220,6 +256,8 @@ export interface Pay {
   readonly relays: readonly string[];
   /** A description for people; absent ⇒ empty. */
   readonly content?: string;
+  /** When the announcement expires, Unix seconds; absent ⇒ never. */
+  readonly expiration?: number;
 }
 
 /** A parsed, signed pay announcement; `pubkey` is the payee. */
@@ -234,7 +272,7 @@ export function payTemplate(p: Pay, createdAt: number): EventTemplate {
   const tags: Tag[] = [["d", p.d], ...p.pay.map((x) => ["pay", x.method, x.destination])];
   if (p.min) tags.push(["min", p.min.amount.toString(), p.min.unit]);
   for (const r of p.relays) tags.push(["relay", r]);
-  const t = { kind: KIND_PAY, created_at: createdAt, tags, content: p.content ?? "" };
+  const t = { kind: KIND_PAY, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content ?? "" };
   const r = readPay(t);
   if (!r.ok) throw new TypeError(`invalid pay announcement: ${r.reason}`);
   return t;
@@ -266,6 +304,8 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   if (e.kind !== KIND_PAY) return { ok: false, reason: "kind" };
   const d = one(e.tags, "d");
   if (d === undefined || (d !== LIGHTNING && !isChainId(d))) return { ok: false, reason: "d" };
+  const exp = announcementExpiration(e);
+  if (!exp.ok) return exp;
   const pay: Destination[] = [];
   for (const [method, destination] of tagsNamed(e.tags, "pay")) {
     if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" };
@@ -284,7 +324,7 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
   if (!relays.every(isWssUrl)) return { ok: false, reason: "relay" };
-  return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content } };
+  return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The first destination whose method the payer supports, or `undefined`. */
@@ -316,6 +356,100 @@ export function selectPayAnnouncement(
       latest.set(a.d, a);
   }
   return (chain !== undefined ? latest.get(chain) : undefined) ?? latest.get(LIGHTNING);
+}
+
+// ---------------------------------------------------------------------------------------------- withdrawal
+
+/** The NIP-09 deletion request kind. */
+export const KIND_DELETION = 5;
+
+/** Whether `kind` is one of the SNP-03 announcement kinds. */
+export function isAnnouncementKind(kind: number): boolean {
+  return kind === KIND_PROVIDER || kind === KIND_NSP || kind === KIND_PAY;
+}
+
+/** A withdrawal (SNP-03 §Withdrawal): the announcement addresses of `pubkey` it withdraws. */
+export interface Withdrawal {
+  /** The author: only its own announcements can be withdrawn. */
+  readonly pubkey: string;
+  /** Addresses `<kind>:<pubkey>:<d>` of announcements of `pubkey`. */
+  readonly addresses: readonly string[];
+  /** A reason; absent ⇒ empty. */
+  readonly content?: string;
+}
+
+/** A parsed, signed withdrawal: a `kind:5` deletion. */
+export interface WithdrawalEvent extends Withdrawal {
+  readonly content: string;
+  readonly created_at: number;
+  readonly event: NostrEvent;
+}
+
+/** Whether `a` is the address of an announcement of `pubkey`, `<kind>:<pubkey>:<d>` (`d` may hold colons). */
+function isOwnAnnouncementAddress(a: string, pubkey: string): boolean {
+  const i = a.indexOf(":");
+  const j = a.indexOf(":", i + 1);
+  if (i < 0 || j < 0) return false;
+  const kind = a.slice(0, i);
+  return isDecimal(kind) && isAnnouncementKind(Number(kind)) && a.slice(i + 1, j) === pubkey;
+}
+
+/**
+ * The unsigned deletion withdrawing `w.addresses`: an `a` tag per address, then a `k` tag per kind they name (NIP-09).
+ * Sign it with `w.pubkey`'s key. Throws when there is no address, or one is not an announcement of `w.pubkey`.
+ */
+export function withdrawalTemplate(w: Withdrawal, createdAt: number): EventTemplate {
+  if (w.addresses.length === 0 || !w.addresses.every((a) => isOwnAnnouncementAddress(a, w.pubkey)))
+    throw new TypeError("a withdrawal names announcements of its own key");
+  const kinds = [...new Set(w.addresses.map((a) => a.slice(0, a.indexOf(":"))))];
+  const tags: Tag[] = [...w.addresses.map((a) => ["a", a]), ...kinds.map((k) => ["k", k])];
+  return { kind: KIND_DELETION, created_at: createdAt, tags, content: w.content ?? "" };
+}
+
+/**
+ * Reads a signed `kind:5` event as a withdrawal. Its `addresses` are those of its `a` tags that name an announcement
+ * of its own key, deduplicated, in order; any other tag, and an `a` tag naming anything else, withdraws nothing (so
+ * `addresses` may be empty).
+ */
+export function parseWithdrawal(e: unknown): Parsed<WithdrawalEvent> {
+  if (!verifyEvent(e)) return { ok: false, reason: "signature" };
+  if (e.kind !== KIND_DELETION) return { ok: false, reason: "kind" };
+  const addresses: string[] = [];
+  for (const [a] of tagsNamed(e.tags, "a"))
+    if (a !== undefined && isOwnAnnouncementAddress(a, e.pubkey) && !addresses.includes(a)) addresses.push(a);
+  return { ok: true, value: { pubkey: e.pubkey, addresses, content: e.content, created_at: e.created_at, event: e } };
+}
+
+/** Whether `w` withdraws the version of `addr` created at `createdAt`: it names `addr`, at or after that version. */
+export function withdraws(w: WithdrawalEvent, addr: string, createdAt: number): boolean {
+  return createdAt <= w.created_at && w.addresses.includes(addr);
+}
+
+/**
+ * Whether any of `deletions` withdraws the announcement `e` (SNP-03 §Withdrawal). A deletion that is not a validly
+ * signed `kind:5` event is ignored.
+ */
+export function isWithdrawn(e: NostrEvent, deletions: Iterable<unknown>): boolean {
+  const addr = address(e);
+  for (const d of deletions) {
+    const w = parseWithdrawal(d);
+    if (w.ok && withdraws(w.value, addr, e.created_at)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a client still lists the announcement `e` at `now`: neither withdrawn by any of `deletions` nor expired. An
+ * announcement with a malformed `expiration` is broken, so not live; the rest of `e` is not checked (parse it first).
+ */
+export function isLive(e: NostrEvent, deletions: Iterable<unknown>, now: number): boolean {
+  const exp = announcementExpiration(e);
+  return exp.ok && !isExpired({ expiration: exp.value }, now) && !isWithdrawn(e, deletions);
+}
+
+/** `{ expiration }` when there is one, else nothing (optional properties stay absent). */
+function expirationOf(expiration: number | undefined): { expiration?: number } {
+  return expiration === undefined ? {} : { expiration };
 }
 
 /** The value of the only tag named `name`; `undefined` when absent, repeated or empty-valued. */

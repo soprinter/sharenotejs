@@ -151,8 +151,30 @@ function payOut(ev) {
   };
 }
 
+function announcementValid(ev) {
+  if (ev.kind === snp03.KIND_PROVIDER) return snp03.parseProvider(ev, REG).ok;
+  if (ev.kind === snp03.KIND_NSP) return snp03.parseNsp(ev).ok;
+  return snp03.parsePay(ev).ok;
+}
+
+function withdrawalOut(ev, deletions, now) {
+  const exp = snp03.announcementExpiration(ev);
+  return {
+    withdrawn: snp03.isWithdrawn(ev, deletions ?? []),
+    expired: exp.ok && snp03.isExpired({ expiration: exp.value }, now),
+    live: snp03.isLive(ev, deletions ?? [], now),
+  };
+}
+
 function snp03File(v) {
-  return { provider: providerOut(v.provider), nsp: nspOut(v.nsp), pay: payOut(v.pay), pay_lightning: payOut(v.pay_lightning) };
+  return {
+    provider: providerOut(v.provider),
+    nsp: nspOut(v.nsp),
+    pay: payOut(v.pay),
+    pay_lightning: payOut(v.pay_lightning),
+    withdrawal: v.withdrawal.map((c) => ({ case: c.case, ...withdrawalOut(c.announcement, c.deletions, c.now) })),
+    expiration_edges: v.expiration_edges.map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ snp04
@@ -526,6 +548,12 @@ async function extraCase(c) {
       return { valid: snp03.parseNsp(c.event).ok };
     case "pay":
       return { valid: snp03.parsePay(c.event).ok };
+    case "withdrawal":
+      return withdrawalOut(c.announcement, c.deletions, c.now);
+    case "deletion": {
+      const w = snp03.parseWithdrawal(c.event);
+      return w.ok ? { valid: true, addresses: [...w.value.addresses] } : { valid: false, addresses: null };
+    }
     case "counts_for_reward":
       return { counts: snp04.countsForReward(c.closes === null ? {} : { closes: c.closes }, c.first_seen, c.published) };
     case "delivery": {

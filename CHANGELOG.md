@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-11-14
+
+Follows snps SNP-03 §Withdrawal (M5.3a; `vectors/snp03.json` gains `withdrawal` and `expiration_edges`): an author
+withdraws an announcement with a NIP-09 deletion (`kind:5`) naming its address in an `a` tag, every version whose
+`created_at` is at most the deletion's; an announcement may carry one NIP-40 `expiration`. Byte-identical outcomes
+with go-sharenote and sharenotelib on every vector file and go-sharenote's `scripts/parity/extra.json`.
+
+### Added
+
+- `snp03.withdrawalTemplate`, `snp03.parseWithdrawal`, `snp03.withdraws`, `snp03.KIND_DELETION`,
+  `snp03.isAnnouncementKind` and the `Withdrawal` / `WithdrawalEvent` types: the deletion that withdraws
+  announcements of its own key; `a` tags naming another key's address, another kind or a malformed address withdraw
+  nothing.
+- `snp03.isWithdrawn(event, deletions)` and `snp03.isLive(event, deletions, now)`: whether a client still lists an
+  announcement — neither withdrawn by a validly signed deletion it holds nor expired.
+- `snp03.announcementExpiration`, `snp03.isExpired`, `snp03.MAX_EXPIRATION` (2^53 − 1); an optional `expiration` on
+  `Provider`, `Nsp` and `Pay`, written by the templates as the last tag and read by the parsers.
+- `scripts/vectors-cli.mjs`: the `withdrawal` and `expiration_edges` outcomes of `snp03.json`; the `withdrawal` and
+  `deletion` case kinds.
+
+### Changed
+
+- `parseProvider`, `parseNsp` and `parsePay` refuse an announcement with more than one `expiration` tag or one that
+  is not a decimal without leading zeros of at most 2^53 − 1 (reason `"expiration"`, a new `AnnouncementFailure`);
+  such a tag was ignored before.
+
 ## [4.0.0] - 2026-11-14
 
 Follows snps SNP-09 §MCP and SNP-06 numbers as written (M0.20; `vectors/snp09.json` gains `mcp_errors`,
