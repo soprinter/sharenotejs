@@ -1,0 +1,206 @@
+import fc from "fast-check";
+import { type NostrEvent, signEvent } from "../src/nostr.js";
+import {
+  KIND_NSP,
+  KIND_PAY,
+  KIND_PROVIDER,
+  address,
+  chooseDestination,
+  isChainId,
+  isLightningDestination,
+  nspAddress,
+  nspTemplate,
+  nspsFilter,
+  parseNsp,
+  parsePay,
+  parseProvider,
+  payFilter,
+  payTemplate,
+  providerTemplate,
+  providersFilter,
+  selectPayAnnouncement,
+} from "../src/snp03/index.js";
+import { NOW, SK, pk, sk, vector } from "./helpers.js";
+
+const V = vector("snp03.json");
+const GENESIS = "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2";
+const resign = (e: NostrEvent, tags: string[][], content = e.content, kind = e.kind) =>
+  signEvent({ kind, created_at: e.created_at, tags, content }, sk(SK.ALICE));
+
+describe("snp03 vectors", () => {
+  it("each announcement parses, with its address", () => {
+    const prov = parseProvider(V.provider);
+    expect(prov).toMatchObject({ ok: true, value: { d: "main", url: "https://prov.example", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
+    expect(prov.ok && prov.value.prices).toEqual([{ amount: 1n, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } }]);
+    expect(parseNsp(V.nsp)).toMatchObject({ ok: true, value: { d: "main", chains: [GENESIS], algorithms: ["scrypt-aux"], url: "https://nsp.example", fee: 10000 } });
+    expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
+    expect(parsePay(V.pay_lightning)).toMatchObject({ ok: true, value: { d: "lightning" } });
+    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(address(V[k]), k).toBe(V.addresses[k]);
+    expect(nspAddress(V.nsp.pubkey, "main")).toBe(V.addresses.nsp);
+  });
+
+  it("the templates rebuild the vector events", () => {
+    const p = parseProvider(V.provider);
+    const n = parseNsp(V.nsp);
+    const y = parsePay(V.pay);
+    if (!p.ok || !n.ok || !y.ok) throw new Error("vectors must parse");
+    const strip = <T extends { event: unknown }>(x: T) => {
+      const { event: _e, ...rest } = x;
+      return rest;
+    };
+    expect(signEvent(providerTemplate(strip(p.value), NOW), sk(SK.PROVIDER)).id).toBe(V.provider.id);
+    expect(signEvent(nspTemplate(strip(n.value), NOW), sk(SK.SERVICE)).id).toBe(V.nsp.id);
+    expect(signEvent(payTemplate(strip(y.value), NOW), sk(SK.ALICE)).id).toBe(V.pay.id);
+  });
+});
+
+describe("snp03 provider", () => {
+  const base = [["d", "main"], ["url", "https://prov.example"], ["g", "sha256d", "24z00"], ["max", "100"]];
+  const make = (tags: string[][]) => signEvent({ kind: KIND_PROVIDER, created_at: NOW, tags, content: "" }, sk(SK.PROVIDER));
+
+  it("accepts the minimal announcement and -aux algorithms", () => {
+    expect(parseProvider(make(base)).ok).toBe(true);
+    expect(parseProvider(make([...base, ["g", "scrypt-aux", "12z00"], ["price", "0", "msat", "scrypt-aux", "1z00"]])).ok).toBe(true);
+  });
+
+  it.each([
+    ["bad signature", { ...make(base), sig: "00".repeat(64) }, "signature"],
+    ["wrong kind", signEvent({ kind: 1, created_at: NOW, tags: base, content: "" }, sk(SK.PROVIDER)), "kind"],
+    ["no d", make(base.slice(1)), "d"],
+    ["two d", make([...base, ["d", "x"]]), "d"],
+    ["no url", make(base.filter((t) => t[0] !== "url")), "url"],
+    ["two urls", make([...base, ["url", "https://b.example"]]), "url"],
+    ["url with trailing slash", make([base[0]!, ["url", "https://prov.example/"], ...base.slice(2)]), "url"],
+    ["http url", make([base[0]!, ["url", "http://prov.example"], ...base.slice(2)]), "url"],
+    ["no g", make(base.filter((t) => t[0] !== "g")), "g"],
+    ["g without Z-bit", make([...base.filter((t) => t[0] !== "g"), ["g", "sha256d"]]), "g"],
+    ["g with unknown algorithm", make([...base, ["g", "blake3", "1z00"]]), "g"],
+    ["g twice for one algorithm", make([...base, ["g", "sha256d", "12z00"]]), "g"],
+    ["no max", make(base.filter((t) => t[0] !== "max")), "max"],
+    ["max 0", make([...base.slice(0, 3), ["max", "0"]]), "max"],
+    ["max with leading zero", make([...base.slice(0, 3), ["max", "010"]]), "max"],
+    ["two max", make([...base, ["max", "5"]]), "max"],
+    ["price amount not decimal", make([...base, ["price", "1.5", "sat", "sha256d", "16z00"]]), "price"],
+    ["price without unit", make([...base, ["price", "1", "", "sha256d", "16z00"]]), "price"],
+    ["price with bad Z-bit", make([...base, ["price", "1", "sat", "sha256d", "16z0"]]), "price"],
+    ["two prices for one algorithm", make([...base, ["price", "1", "sat", "sha256d", "16z00"], ["price", "2", "sat", "sha256d", "17z00"]]), "price"],
+  ])("refuses %s (%s)", (_n, e, reason) => {
+    expect(parseProvider(e)).toEqual({ ok: false, reason });
+  });
+
+  it("templates refuse what would not validate", () => {
+    expect(() => providerTemplate({ d: "m", url: "https://x.example/", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 1, prices: [], content: "" }, NOW)).toThrow(TypeError);
+    expect(() => nspTemplate({ d: "m", chains: [GENESIS], algorithms: ["sha256d"], url: "https://x.example", content: "" }, NOW)).toThrow(TypeError);
+    expect(() => payTemplate({ d: "lightning", pay: [{ method: "onchain", destination: "bc1q" }], relays: [] }, NOW)).toThrow(TypeError);
+    expect(providersFilter("sha256d")).toEqual({ kinds: [31724], "#g": ["sha256d"] });
+  });
+});
+
+describe("snp03 NSP", () => {
+  const base = [["d", "main"], ["c", GENESIS], ["g", "scrypt-aux"], ["url", "https://nsp.example"]];
+  const make = (tags: string[][]) => signEvent({ kind: KIND_NSP, created_at: NOW, tags, content: "a node service" }, sk(SK.SERVICE));
+
+  it("fee is optional, at most 1,000,000 ppm", () => {
+    expect(parseNsp(make(base))).toMatchObject({ ok: true, value: { content: "a node service" } });
+    expect(parseNsp(make(base)).ok && "fee" in (parseNsp(make(base)) as { value: object }).value).toBe(false);
+    expect(parseNsp(make([...base, ["fee", "1000000"]]))).toMatchObject({ ok: true, value: { fee: 1000000 } });
+    expect(parseNsp(make([...base, ["fee", "0"]]))).toMatchObject({ ok: true, value: { fee: 0 } });
+  });
+
+  it.each([
+    ["no c", base.filter((t) => t[0] !== "c"), "c"],
+    ["c not a genesis id", [...base, ["c", GENESIS.toUpperCase()]], "c"],
+    ["c twice", [...base, ["c", GENESIS]], "c"],
+    ["no g", base.filter((t) => t[0] !== "g"), "g"],
+    ["g not an SNP-02 algorithm", [...base, ["g", "sha256d"]], "g"],
+    ["no url", base.filter((t) => t[0] !== "url"), "url"],
+    ["fee above 1,000,000", [...base, ["fee", "1000001"]], "fee"],
+    ["fee with leading zero", [...base, ["fee", "01"]], "fee"],
+    ["two fees", [...base, ["fee", "1"], ["fee", "2"]], "fee"],
+    ["no d", base.slice(1), "d"],
+  ])("refuses %s (%s)", (_n, tags, reason) => {
+    expect(parseNsp(make(tags))).toEqual({ ok: false, reason });
+  });
+
+  it("filter and kind", () => {
+    expect(nspsFilter(GENESIS)).toEqual({ kinds: [31725], "#c": [GENESIS] });
+    expect(parseNsp(V.provider)).toEqual({ ok: false, reason: "kind" });
+  });
+});
+
+describe("snp03 pay", () => {
+  const base = [["d", GENESIS], ["pay", "lightning", "alice@ln.example"]];
+  const make = (tags: string[][], content = "") => signEvent({ kind: KIND_PAY, created_at: NOW, tags, content }, sk(SK.ALICE));
+
+  it("onchain, unknown methods for a chain, LNURL", () => {
+    expect(parsePay(make([...base, ["pay", "onchain", "fc1qexample"]])).ok).toBe(true);
+    expect(parsePay(make([...base, ["pay", "ecash", "anything"]])).ok).toBe(true);
+    expect(parsePay(make([["d", "lightning"], ["pay", "lightning", "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS"]])).ok).toBe(true);
+  });
+
+  it.each([
+    ["content not empty", make(base, "hello"), "content"],
+    ["no d", make(base.slice(1)), "d"],
+    ["d neither a chain nor lightning", make([["d", "main"], base[1]!]), "d"],
+    ["no pay", make(base.slice(0, 1)), "pay"],
+    ["pay without destination", make([...base, ["pay", "onchain"]]), "pay"],
+    ["onchain on a lightning announcement", make([["d", "lightning"], ["pay", "onchain", "fc1q"]]), "pay"],
+    ["a wallet connection (a secret)", make([["d", "lightning"], ["pay", "lightning", "nostr+walletconnect://abc?secret=1"]]), "pay"],
+    ["two min", make([...base, ["min", "1", "sat"], ["min", "2", "sat"]]), "min"],
+    ["min without unit", make([...base, ["min", "1"]]), "min"],
+    ["min not decimal", make([...base, ["min", "-1", "sat"]]), "min"],
+    ["relay not wss", make([...base, ["relay", "https://r.example"]]), "relay"],
+  ])("refuses %s (%s)", (_n, e, reason) => {
+    expect(parsePay(e)).toEqual({ ok: false, reason });
+  });
+
+  it("lightning destinations", () => {
+    expect(isLightningDestination("alice@ln.example")).toBe(true);
+    for (const s of ["alice", "alice@", "@ln.example", "Alice@ln.example", "lnurl1", "LnUrl1dp68", "lnbc1..."]) expect(isLightningDestination(s), s).toBe(false);
+    expect(isChainId(GENESIS)).toBe(true);
+    expect(isChainId("main")).toBe(false);
+  });
+
+  it("chooses the first supported destination", () => {
+    const p = parsePay(make([...base, ["pay", "onchain", "fc1q"]]));
+    if (!p.ok) throw new Error();
+    expect(chooseDestination(p.value, ["onchain"])).toEqual({ method: "onchain", destination: "fc1q" });
+    expect(chooseDestination(p.value, ["onchain", "lightning"])).toEqual({ method: "lightning", destination: "alice@ln.example" });
+    expect(chooseDestination(p.value, ["ecash"])).toBeUndefined();
+  });
+
+  it("selects the chain's announcement first, then lightning; only the payee's, latest version", () => {
+    const parse = (e: unknown) => {
+      const r = parsePay(e);
+      if (!r.ok) throw new Error(r.reason);
+      return r.value;
+    };
+    const chain = parse(V.pay);
+    const ln = parse(V.pay_lightning);
+    const newer = parse(resign(V.pay, [["d", GENESIS], ["pay", "onchain", "fc1qnew"]], ""));
+    const forged = parse(signEvent({ kind: KIND_PAY, created_at: NOW + 99, tags: [["d", GENESIS], ["pay", "onchain", "evil"]], content: "" }, sk(SK.MALLORY)));
+    const alice = pk(SK.ALICE);
+    expect(selectPayAnnouncement(alice, [chain, ln], GENESIS)).toBe(chain);
+    expect(selectPayAnnouncement(alice, [ln], GENESIS)).toBe(ln);
+    expect(selectPayAnnouncement(alice, [chain, ln])).toBe(ln);
+    expect(selectPayAnnouncement(alice, [chain])).toBeUndefined();
+    expect(selectPayAnnouncement(alice, [forged, ln], GENESIS)).toBe(ln);
+    // same created_at: the lower id is kept (NIP-01 replaceable events)
+    const pick = selectPayAnnouncement(alice, [chain, newer], GENESIS)!;
+    expect(pick.event.id).toBe([chain.event.id, newer.event.id].sort()[0]);
+    expect(payFilter(alice, GENESIS)).toEqual({ kinds: [31726], authors: [alice], "#d": [GENESIS, "lightning"] });
+  });
+});
+
+describe("snp03 fuzz", () => {
+  const tag = fc.array(fc.oneof(fc.constantFrom("d", "url", "g", "max", "price", "c", "fee", "pay", "min", "relay", "lightning", "sha256d", "scrypt-aux", "1z00", "1", GENESIS, "https://a.example", "wss://r.example", "a@b.example"), fc.string({ maxLength: 6 })), { minLength: 1, maxLength: 5 });
+  it("parsers never throw on arbitrary tags, and what they accept rebuilds to the same tags' meaning", () => {
+    fc.assert(fc.property(fc.array(tag, { maxLength: 8 }), fc.constantFrom(KIND_PROVIDER, KIND_NSP, KIND_PAY), (tags, kind) => {
+      const e = signEvent({ kind, created_at: NOW, tags, content: "" }, sk(SK.BOB));
+      for (const parse of [parseProvider, parseNsp, parsePay]) {
+        const r = parse(e);
+        if (r.ok) expect(address(e)).toBe(`${kind}:${e.pubkey}:${r.value.d}`);
+      }
+    }), { numRuns: 200 });
+  });
+});
