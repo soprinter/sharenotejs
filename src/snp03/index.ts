@@ -24,7 +24,6 @@ export const PPM = 1_000_000;
 export type AnnouncementFailure =
   | "signature"
   | "kind"
-  | "content"
   | "d"
   | "url"
   | "g"
@@ -114,14 +113,15 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     algorithms.push({ algorithm: g[0]!, max });
   }
   if (algorithms.length === 0) return { ok: false, reason: "g" };
-  const max = one(e.tags, "max");
+  const max = one(e.tags, "max"); // at least 1
   if (max === undefined || !isPositiveDecimal(max) || !Number.isSafeInteger(Number(max))) return { ok: false, reason: "max" };
   const prices: Price[] = [];
   for (const p of tagsNamed(e.tags, "price")) {
     const [amount, unit, algorithm, z] = p;
     const zbit = parseZBit(z ?? "");
     if (amount === undefined || !isDecimal(amount) || !unit || !algorithm || !reg.has(algorithm) || !zbit) return { ok: false, reason: "price" };
-    if (prices.some((x) => x.algorithm === algorithm)) return { ok: false, reason: "price" };
+    // at most one per algorithm, and only for an algorithm a g tag lists
+    if (prices.some((x) => x.algorithm === algorithm) || !algorithms.some((a) => a.algorithm === algorithm)) return { ok: false, reason: "price" };
     prices.push({ amount: BigInt(amount), unit, algorithm, zbit });
   }
   return { ok: true, value: { d, url, algorithms, max: Number(max), prices, content: e.content } };
@@ -218,10 +218,14 @@ export interface Pay {
   readonly pay: readonly Destination[];
   readonly min?: { readonly amount: bigint; readonly unit: string };
   readonly relays: readonly string[];
+  /** A description for people; absent ⇒ empty. */
+  readonly content?: string;
 }
 
 /** A parsed, signed pay announcement; `pubkey` is the payee. */
 export interface PayAnnouncement extends Pay {
+  /** The event's `content`: a description, or empty. */
+  readonly content: string;
   readonly event: NostrEvent;
 }
 
@@ -230,7 +234,7 @@ export function payTemplate(p: Pay, createdAt: number): EventTemplate {
   const tags: Tag[] = [["d", p.d], ...p.pay.map((x) => ["pay", x.method, x.destination])];
   if (p.min) tags.push(["min", p.min.amount.toString(), p.min.unit]);
   for (const r of p.relays) tags.push(["relay", r]);
-  const t = { kind: KIND_PAY, created_at: createdAt, tags, content: "" };
+  const t = { kind: KIND_PAY, created_at: createdAt, tags, content: p.content ?? "" };
   const r = readPay(t);
   if (!r.ok) throw new TypeError(`invalid pay announcement: ${r.reason}`);
   return t;
@@ -258,9 +262,8 @@ export function isLightningDestination(s: string): boolean {
   return lud16 || lnurl;
 }
 
-function readPay(e: EventTemplate): Parsed<Pay> {
+function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   if (e.kind !== KIND_PAY) return { ok: false, reason: "kind" };
-  if (e.content !== "") return { ok: false, reason: "content" };
   const d = one(e.tags, "d");
   if (d === undefined || (d !== LIGHTNING && !isChainId(d))) return { ok: false, reason: "d" };
   const pay: Destination[] = [];
@@ -281,7 +284,7 @@ function readPay(e: EventTemplate): Parsed<Pay> {
   }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
   if (!relays.every(isWssUrl)) return { ok: false, reason: "relay" };
-  return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays } };
+  return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content } };
 }
 
 /** The first destination whose method the payer supports, or `undefined`. */

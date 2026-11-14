@@ -83,6 +83,7 @@ describe("snp03 provider", () => {
     ["price amount not decimal", make([...base, ["price", "1.5", "sat", "sha256d", "16z00"]]), "price"],
     ["price without unit", make([...base, ["price", "1", "", "sha256d", "16z00"]]), "price"],
     ["price with bad Z-bit", make([...base, ["price", "1", "sat", "sha256d", "16z0"]]), "price"],
+    ["a price for an algorithm no g lists", make([...base, ["price", "1", "sat", "scrypt", "16z00"]]), "price"],
     ["two prices for one algorithm", make([...base, ["price", "1", "sat", "sha256d", "16z00"], ["price", "2", "sat", "sha256d", "17z00"]]), "price"],
   ])("refuses %s (%s)", (_n, e, reason) => {
     expect(parseProvider(e)).toEqual({ ok: false, reason });
@@ -132,6 +133,16 @@ describe("snp03 pay", () => {
   const base = [["d", GENESIS], ["pay", "lightning", "alice@ln.example"]];
   const make = (tags: string[][], content = "") => signEvent({ kind: KIND_PAY, created_at: NOW, tags, content }, sk(SK.ALICE));
 
+  it("content is a description, and round-trips", () => {
+    const p = parsePay(make(base, "pay me"));
+    expect(p).toMatchObject({ ok: true, value: { content: "pay me" } });
+    expect(parsePay(make(base))).toMatchObject({ ok: true, value: { content: "" } });
+    const t = payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], content: "tips welcome" }, NOW);
+    expect(t.content).toBe("tips welcome");
+    expect(parsePay(signEvent(t, sk(SK.ALICE)))).toMatchObject({ ok: true, value: { content: "tips welcome" } });
+    expect(payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [] }, NOW).content).toBe("");
+  });
+
   it("onchain, unknown methods for a chain, LNURL", () => {
     expect(parsePay(make([...base, ["pay", "onchain", "fc1qexample"]])).ok).toBe(true);
     expect(parsePay(make([...base, ["pay", "ecash", "anything"]])).ok).toBe(true);
@@ -139,7 +150,6 @@ describe("snp03 pay", () => {
   });
 
   it.each([
-    ["content not empty", make(base, "hello"), "content"],
     ["no d", make(base.slice(1)), "d"],
     ["d neither a chain nor lightning", make([["d", "main"], base[1]!]), "d"],
     ["no pay", make(base.slice(0, 1)), "pay"],
