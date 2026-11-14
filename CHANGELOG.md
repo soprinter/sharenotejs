@@ -6,6 +6,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-11-14
+
+Follows the snps clarifications (`main` 45d4374: "Clarifications from the SDK redesign" and "Clarifications,
+batch 2"), and adds the cross-SDK parity CLI. Byte-identical to go-sharenote's on every vector file and on its
+`scripts/parity/extra.json`.
+
+### Added
+
+- `scripts/vectors-cli.mjs`: the parity CLI (canonical JSON of the SDK's outcomes per vector file), its test, and a
+  CI `parity` job running go-sharenote's `scripts/parity/run.sh` over the three SDKs.
+- `snp01.MAX_READBACK_Z` (247).
+- `snp04.OFFER_RULE_TEXT`, `answerFailureText`, `rewardMode`; offer rules `method-once` and `via-once`.
+- `snp05.FINDING_KIND`, `findingKinds`, `parseDestinationRequest`.
+- `snp06.ReceivedKeys`.
+- `snp08.Rig.progressStatus()`, `isReasonOf`.
+- `snp09.sameService` (exported).
+
+### Changed
+
+- SNP-01: check 1 needs `SN4U` and a version byte (a 4-byte record is `REJECT` at check 1, not 4); a note event
+  without `id` fails check 6 with reason `id`; the read-back is out of range above `247z` (`zbitOfTarget`,
+  `zbitOfWeight` and `addZBits` throw).
+- SNP-03: a provider `price` only for an algorithm a `g` tag lists; a Pay announcement's `content` may describe it
+  (`Pay.content`, `PayAnnouncement.content`); the `content` announcement failure is gone.
+- SNP-04: via event checks run signed, identity, kind, target; `countsForReward` takes any `{ closes }`.
+- SNP-05: BOLT11 amounts without leading zeros (`lnbc0100n` has none).
+- SNP-06: a note is received once it passes check 1, whether or not it then counts; `checkDeliveredNote` takes
+  any `{ has }`.
+- SNP-08: `parseStatus` enforces the status shape per state (`g`/`z` while queued or running, `queue` while queued,
+  `rate` only while running, `progress` with at least one note, `reason` a code of its state, `d` required) and
+  `statusTemplate` refuses what would not parse; `Status.d` is a string, empty when a refused rumor had no `d`
+  (was `null`); `parseReport` requires `1 ≤ i ≤ n`; asks expiring at once all end before the queue moves, so none
+  is started.
+- SNP-09: service fields compared after defaults (a price without `size` and one with `size=256` agree); `size`
+  kept, formatted and sent in MCP `data.prices` only when it is not 256.
+
 ## [3.0.0] - 2026-11-14
 
 A new SDK, rebuilt from the Sharenote Proposals (snps `main`, SNP-01 … SNP-09) only. The API is new: one namespace

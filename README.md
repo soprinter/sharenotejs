@@ -77,6 +77,30 @@ npm run build          # tsup: dist/ (ESM, CJS, .d.ts)
 `test/fixtures/vectors` are byte copies of the snps vectors on `main`; `MANIFEST` holds their SHA-256 and
 `npm run vectors:sync` refreshes them.
 
+## Cross-SDK parity
+
+`scripts/vectors-cli.mjs` runs the built package over one vector file (or go-sharenote's
+`scripts/parity/extra.json`) and prints the canonical JSON of what it computes — every outcome from the public API,
+never an expected value:
+
+```bash
+npm run build
+node scripts/vectors-cli.mjs "$PWD/test/fixtures/vectors/snp08.json"
+```
+
+go-sharenote's [`scripts/parity/run.sh`](https://github.com/soprinter/go-sharenote/tree/main/scripts/parity) runs
+this CLI, go-sharenote's and sharenotelib's over the same files and fails on any byte of difference. With the three
+repositories side by side (`soprinter/go-sharenote`, `soprinter/sharenotejs`, `soprinter/sharenotelib`):
+
+```bash
+(cd ../sharenotejs && npm ci && npm run build)
+(cd ../sharenotelib && python -m venv .venv && .venv/bin/pip install -e . idna)
+cd ../go-sharenote && JS_DIR=../sharenotejs PY_DIR=../sharenotelib scripts/parity/run.sh
+```
+
+CI's `parity` job does the same, checking out go-sharenote and sharenotelib next to this repository in its
+workspace. `test/vectors-cli.test.ts` checks the CLI's outcomes against the vectors' own.
+
 ## License
 
 CC0-1.0
