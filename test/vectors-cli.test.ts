@@ -152,6 +152,7 @@ describe("parity CLI over the vectors", () => {
         size: 256,
         keyed: false,
         session: 0,
+        header: "g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16", // size 256 is not sent
         mcp: [{ g: "sha256d", z: "12z00", epoch: 7, until: 1, period: 1, max: 16 }],
       },
     ]);
