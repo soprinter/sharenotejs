@@ -20,6 +20,7 @@ import {
   encodeHeader,
   parentHash,
   parseCoinbase,
+  readCompactSize,
   slot,
   zchainHash,
 } from "../snp02/index.js";
@@ -211,13 +212,14 @@ export interface Dropped {
 
 /**
  * The client checks, in order (SNP-07 §Client checks):
- * 1. it parses — the assembled coinbase (any commitment, any extra-nonce) parses as in SNP-02 §Commitment, and the
- *    template's fields have their sizes (32-byte hashes, branches ≤ 30, extra-nonce 4–16 bytes);
+ * 1. it is well-formed — every field has its size (32-byte hashes, branches ≤ 30, extra-nonce 4–16 bytes), and the
+ *    assembled coinbase (any commitment, any extra-nonce) parses as in SNP-02 §Commitment with the commitment and
+ *    the extra-nonce inside the first input's script;
  * 2. `FA BE 6D 6D` occurs only in the commitment — once in the whole coinbase, inside the first input's script —
  *    with `tree_size = 2^len(aux_branch)` and `slot` the z-chain's slot for `merkle_nonce`;
  * 3. the outputs pay as the NSP must, against the announcement version the template names: every non-zero output
  *    pays `payout_script`, except at most one worth at most `fee` ppm of the coinbase's total value;
- * 4. `prev_block` is the client's tip.
+ * 4. `prev_block` is the client's tip (`ChainEvents` ids are display order: compared after byte-reversing).
  * Returns `undefined` when the template may be mined.
  */
 export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefined {
@@ -230,6 +232,10 @@ export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefi
   const coinbase = assembleCoinbase(t, probe, new Uint8Array(t.extranonceSize));
   const cb = parseCoinbase(coinbase);
   if (!cb) return drop(1, "coinbase");
+  const script = firstScriptRange(coinbase);
+  const commitAt = t.coinbaseHead.length;
+  const extraAt = commitAt + COMMITMENT_SIZE + t.coinbaseMiddle.length;
+  if (commitAt < script.start || extraAt + t.extranonceSize > script.end) return drop(1, "outside-script");
 
   const h = t.auxBranch.length;
   if (occurrences(coinbase, MARKER).count !== 1 || occurrences(cb.inputs[0]!.script, MARKER).count !== 1) return drop(2, "marker");
@@ -246,6 +252,13 @@ export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefi
 
   if (toHex(reversed(t.prevBlock)) !== ctx.tip) return drop(4, "stale");
   return undefined;
+}
+
+/** The byte range of the first input's script in a coinbase that parses. */
+function firstScriptRange(cb: Uint8Array): { start: number; end: number } {
+  const nin = readCompactSize(cb, 4)!;
+  const len = readCompactSize(cb, nin.next + 36)!;
+  return { start: len.next, end: len.next + Number(len.value) };
 }
 
 // ---------------------------------------------------------------------------------------------- blocks and tips

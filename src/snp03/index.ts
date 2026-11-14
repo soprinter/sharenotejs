@@ -243,6 +243,11 @@ export function parsePay(e: unknown): Parsed<PayAnnouncement> {
   return r.ok ? { ok: true, value: { ...r.value, event: e } } : r;
 }
 
+/** Whether a destination carries a secret and must never be announced: a `nostr+walletconnect:` URI or any `secret=`. */
+export function isSecretDestination(s: string): boolean {
+  return s.toLowerCase().startsWith("nostr+walletconnect:") || s.toLowerCase().includes("secret=");
+}
+
 /**
  * Whether `s` is a Lightning destination a pay announcement may carry: a Lightning address (`name@domain`) or an
  * LNURL (bech32 `lnurl1…`). Anything else — a wallet connection string above all — is refused.
@@ -260,7 +265,7 @@ function readPay(e: EventTemplate): Parsed<Pay> {
   if (d === undefined || (d !== LIGHTNING && !isChainId(d))) return { ok: false, reason: "d" };
   const pay: Destination[] = [];
   for (const [method, destination] of tagsNamed(e.tags, "pay")) {
-    if (!method || !destination) return { ok: false, reason: "pay" };
+    if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" };
     if (d === LIGHTNING && method !== "lightning") return { ok: false, reason: "pay" };
     if (method === "lightning" && !isLightningDestination(destination)) return { ok: false, reason: "pay" };
     pay.push({ method, destination });

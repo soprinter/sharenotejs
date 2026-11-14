@@ -146,6 +146,8 @@ describe("snp03 pay", () => {
     ["pay without destination", make([...base, ["pay", "onchain"]]), "pay"],
     ["onchain on a lightning announcement", make([["d", "lightning"], ["pay", "onchain", "fc1q"]]), "pay"],
     ["a wallet connection (a secret)", make([["d", "lightning"], ["pay", "lightning", "nostr+walletconnect://abc?secret=1"]]), "pay"],
+    ["a secret on an onchain destination", make([...base, ["pay", "onchain", "addr?secret=abc"]]), "pay"],
+    ["a wallet connection under another method", make([...base, ["pay", "nwc", "NOSTR+WALLETCONNECT://abc"]]), "pay"],
     ["two min", make([...base, ["min", "1", "sat"], ["min", "2", "sat"]]), "min"],
     ["min without unit", make([...base, ["min", "1"]]), "min"],
     ["min not decimal", make([...base, ["min", "-1", "sat"]]), "min"],

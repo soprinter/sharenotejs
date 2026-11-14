@@ -40,8 +40,8 @@ describe("snp08 vectors", () => {
       let got: Status[];
       if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
       else if (i.kind === "tick") got = rig.tick(i.now);
-      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight));
-      else got = rig.stop(i.owner, i.d);
+      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
+      else got = rig.stop(i.owner, i.d, i.now);
       expect(got, s.case).toEqual(s.expect);
       for (const st of got) {
         if (st.state === "refused") continue;
@@ -126,6 +126,18 @@ describe("snp08 rig", () => {
     rig.ask(ask(A, NOW, D("b"), [], NOW + 600), NOW);
     rig.ask(ask(A, NOW, D("c"), [], NOW + 600), NOW);
     expect(rig.ask(ask(B, NOW, D("d"), [], NOW + 600), NOW)).toMatchObject([{ state: "refused", reason: "queue-full" }]);
+    expect(rig.get(B, D("d"))).toBeUndefined(); // queue-full is not kept: the owner may send it again
+    rig.stop(A, D("b"), NOW);
+    expect(rig.ask(ask(B, NOW + 1, D("d"), [], NOW + 600), NOW + 1)).toMatchObject([{ d: D("d"), state: "queued" }]);
+  });
+
+  it("expired asks end before any message is handled", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a"), [], NOW + 10), NOW);
+    expect(rig.ask(ask(M, NOW + 20, D("x")), NOW + 20)).toMatchObject([{ d: D("a"), state: "done" }]);
+    const rig2 = mk();
+    rig2.ask(ask(A, NOW, D("a"), [["want", "30z00"]], NOW + 10), NOW);
+    expect(rig2.mined(1n, NOW + 10)).toMatchObject([{ d: D("a"), state: "expired" }]);
   });
 
   it("versions: the latest created_at wins, ties to the larger rumor id; a refused later version keeps the ask", () => {
@@ -158,20 +170,20 @@ describe("snp08 rig", () => {
   it("want: done when reached, expired when the expiration comes first; progress is exact", () => {
     const rig = mk();
     rig.ask(ask(A, NOW, D("a"), [["want", "13z00"]], NOW + 100), NOW);
-    expect(rig.mined(weight({ z: 12, cc: 0 }))).toEqual([]);
+    expect(rig.mined(weight({ z: 12, cc: 0 }), NOW)).toEqual([]);
     expect(rig.progress(A, D("a"))).toEqual({ notes: 1, zbit: { z: 12, cc: 0 } });
     expect(rig.tick(NOW + 100)).toMatchObject([{ state: "expired" }]);
-    expect(rig.mined(1n)).toEqual([]); // nothing running
+    expect(rig.mined(1n, NOW + 100)).toEqual([]); // nothing running
     expect(rig.progress(A, D("zz"))).toBeUndefined();
   });
 
   it("failed: unavailable, and the final status again with its reason", () => {
     const rig = mk();
     rig.ask(ask(A, NOW, D("a")), NOW);
-    expect(rig.fail(A, D("a"), "unavailable")).toMatchObject([{ state: "failed", reason: "unavailable" }]);
+    expect(rig.fail(A, D("a"), "unavailable", NOW)).toMatchObject([{ state: "failed", reason: "unavailable" }]);
     expect(rig.ask(ask(A, NOW + 1, D("a")), NOW + 1)).toMatchObject([{ state: "failed", reason: "unavailable" }]);
-    expect(rig.fail(A, D("a"), "stopped")).toEqual([]);
-    expect(rig.stop(A, D("nope"))).toEqual([]);
+    expect(rig.fail(A, D("a"), "stopped", NOW + 1)).toEqual([]);
+    expect(rig.stop(A, D("nope"), NOW + 1)).toEqual([]);
   });
 
   it("forgets final asks once expired", () => {
@@ -193,21 +205,23 @@ describe("snp08 rig", () => {
 
   it("property: invariants under random inputs — one running at most, it heads the queue, finals stay final", () => {
     const step = fc.oneof(
-      fc.record({ k: fc.constant("ask" as const), who: fc.constantFrom(A, B, M), d: fc.constantFrom(D("1"), D("2"), D("3")), dt: fc.integer({ min: -5, max: 5 }), exp: fc.integer({ min: -10, max: 100 }), pr: fc.integer({ min: -2, max: 2 }), want: fc.option(fc.constantFrom("12z00", "13z00")) }),
+      fc.record({ k: fc.constant("ask" as const), who: fc.constantFrom(A, B, M), d: fc.constantFrom(1, 2), dt: fc.integer({ min: -5, max: 5 }), exp: fc.integer({ min: -10, max: 100 }), pr: fc.integer({ min: -2, max: 2 }), want: fc.option(fc.constantFrom("12z00", "13z00")) }),
       fc.record({ k: fc.constant("tick" as const), dt: fc.integer({ min: 0, max: 30 }) }),
       fc.record({ k: fc.constant("mined" as const) }),
-      fc.record({ k: fc.constant("stop" as const), who: fc.constantFrom(A, B), d: fc.constantFrom(D("1"), D("2")) }),
+      fc.record({ k: fc.constant("stop" as const), who: fc.constantFrom(A, B), d: fc.constantFrom(1, 2) }),
     );
+    // ask ids are distinct per owner, so a status's d names one ask
+    const did = (who: string, i: number) => D(String((who === A ? 0 : who === B ? 2 : 4) + i));
     fc.assert(fc.property(fc.array(step, { maxLength: 30 }), (steps) => {
       const rig = mk();
       let now = NOW;
       const final = new Map<string, string>();
       for (const s of steps) {
         let out: Status[] = [];
-        if (s.k === "ask") out = rig.ask(ask(s.who, now + s.dt, s.d, [["priority", String(s.pr)], ...(s.want ? [["want", s.want]] : [])], now + s.exp), now);
+        if (s.k === "ask") out = rig.ask(ask(s.who, now + s.dt, did(s.who, s.d), [["priority", String(s.pr)], ...(s.want ? [["want", s.want]] : [])], now + s.exp), now);
         else if (s.k === "tick") out = rig.tick((now += s.dt));
-        else if (s.k === "mined") out = rig.mined(weight({ z: 12, cc: 0 }));
-        else out = rig.stop(s.who, s.d);
+        else if (s.k === "mined") out = rig.mined(weight({ z: 12, cc: 0 }), now);
+        else out = rig.stop(s.who, did(s.who, s.d), now);
         for (const st of out) {
           const key = st.d!;
           if (final.has(key) && st.state !== "refused") expect(st.state).toBe(final.get(key));

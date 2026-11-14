@@ -144,7 +144,7 @@ describe("snp09 service checks", () => {
     const sc = mineRecord({ algorithm: "scrypt", identity: pkBytes(SK.ALICE), zbit: { z: 2, cc: 0 }, binding: paymentBinding(ORIGIN, 7) });
     const both = { ...list, prices: [...list.prices, { g: "scrypt", z: { z: 2, cc: 0 } }] };
     expect(await checkPayment(ctx([toHex(n12), toHex(sc)], { prices: both }))).toMatchObject({ error: "algorithm", check: 5 });
-    expect(await checkPayment(ctx([]))).toMatchObject({ error: "algorithm", check: 5 });
+    await expect(checkPayment(ctx([]))).rejects.toThrow(TypeError); // unpaid, not a payment
   });
 
   it("a concurrent call that took a note fails the whole payment with spent", async () => {

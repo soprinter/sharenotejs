@@ -54,7 +54,8 @@ interface Held {
 }
 
 /**
- * The rig's ask state machine. Each input returns the statuses the rig sends, in order. Rumors arrive already
+ * The rig's ask state machine. Each input returns the statuses the rig sends, in order; before handling any input
+ * at `now` the rig ends the asks whose expiration has passed (never starting an expired ask). Rumors arrive already
  * unwrapped (NIP-59) with their seal checked.
  */
 export class Rig {
@@ -70,7 +71,7 @@ export class Rig {
 
   /** A `kind:1728` rumor received at `now`. */
   ask(r: UnsignedEvent, now: number): Status[] {
-    const out: Status[] = [];
+    const out = this.tick(now); // expired asks end before any message
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
     const vid = eventId(r);
     const d = tagsNamed(r.tags, "d")[0]?.[0];
@@ -79,17 +80,17 @@ export class Rig {
     const key = `${r.pubkey}:${d}`;
     const a = d === undefined ? undefined : this.asks.get(key);
     if (exp !== undefined && exp <= now && !a) return out; // received expired: dropped
-    if (a && FINAL.includes(a.state)) return [this.status(a, a.version[1], a.state, a.reason)]; // final: answered again
+    if (a && FINAL.includes(a.state)) return [...out, this.status(a, a.version[1], a.state, a.reason)]; // final: answered again, with its reason
     if (a && !newer([r.created_at, vid], a.version)) return out; // older or the same version: ignored
 
     const refuse = (reason: AskReason): Status[] => {
-      if (a) return [{ d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
+      if (a) return [...out, { d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
       const s: Status = { d: d ?? null, e: vid, state: "refused", reason };
-      if (d !== undefined && /^[0-9a-f]{64}$/.test(d)) {
-        // a refused first version is final
+      if (reason !== "queue-full" && d !== undefined && /^[0-9a-f]{64}$/.test(d)) {
+        // a refused first version is final, except queue-full: not kept, so the owner may send it again
         this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, progress: 0n, notes: 0 });
       }
-      return [s];
+      return [...out, s];
     };
 
     const p = parseAsk(r);
@@ -131,8 +132,8 @@ export class Rig {
   }
 
   /** The running ask's notes add their SNP-01 weight (each proof once); it is `done` when the sum reaches `want`. */
-  mined(w: bigint, notes = 1): Status[] {
-    const out: Status[] = [];
+  mined(w: bigint, now: number, notes = 1): Status[] {
+    const out = this.tick(now); // an expired ask never gains work
     const a = this.head;
     if (!a || w < 0n) return out;
     a.progress += w;
@@ -142,13 +143,13 @@ export class Rig {
   }
 
   /** The operator stops an ask: `failed`, `stopped`. */
-  stop(owner: string, d: string): Status[] {
-    return this.fail(owner, d, "stopped");
+  stop(owner: string, d: string, now: number): Status[] {
+    return this.fail(owner, d, "stopped", now);
   }
 
   /** The rig can no longer mine an ask (`unavailable`), or its operator stopped it (`stopped`). */
-  fail(owner: string, d: string, reason: "unavailable" | "stopped"): Status[] {
-    const out: Status[] = [];
+  fail(owner: string, d: string, reason: "unavailable" | "stopped", now: number): Status[] {
+    const out = this.tick(now);
     const a = this.asks.get(`${owner}:${d}`);
     if (a && LIVE.includes(a.state)) this.end(a, "failed", out, reason);
     return out;

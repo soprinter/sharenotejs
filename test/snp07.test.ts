@@ -99,6 +99,7 @@ describe("snp07 client checks", () => {
     ["extra-nonce of 3 bytes", { ...T, extranonceSize: 3 }, 1, "extranonce-size"],
     ["extra-nonce of 17 bytes", { ...T, extranonceSize: 17 }, 1, "extranonce-size"],
     ["coinbase that does not parse", { ...T, coinbaseTail: T.coinbaseTail.subarray(1) }, 1, "coinbase"],
+    ["the extra-nonce outside the first input's script", { ...T, coinbaseMiddle: concatBytes(T.coinbaseMiddle, T.coinbaseTail.subarray(0, 4)), coinbaseTail: T.coinbaseTail.subarray(4) }, 1, "outside-script"],
     ["a marker in an output script", withTail([[5000000000n, concatBytes(MARKER, PAY)]]), 2, "marker"],
     ["tree size 1 with a branch", { ...T, treeSize: 1 }, 2, "tree-size"],
     ["two NSP outputs", withTail([[4900000000n, PAY], [50000000n, NSP], [50000000n, NSP]]), 3, "outputs"],

@@ -288,7 +288,8 @@ export type PaymentResult =
   | { readonly ok: false; readonly error: SharenoteError; readonly check: number; readonly spent: readonly SpentEntry[] };
 
 /**
- * The service checks (SNP-09 §Service checks), in order, stopping at the first failure; checks 1–9 hash no work.
+ * The service checks (SNP-09 §Service checks) of a paid call (at least one note), in order, stopping at the first
+ * failure; checks 1–9 hash no work.
  * Records every note as spent atomically when all pass (a note taken by a concurrent call fails the payment with
  * `spent`); when check 10 fails, records the notes whose work already passed. Nothing is recorded otherwise.
  */
@@ -296,6 +297,7 @@ export async function checkPayment(ctx: PaymentContext): Promise<PaymentResult> 
   const reg = ctx.registry ?? REGISTRY;
   const s = ctx.prices.service;
   const no = (error: SharenoteError, check: number, spent: SpentEntry[] = []): PaymentResult => ({ ok: false, error, check, spent });
+  if (ctx.notes.length === 0) throw new TypeError("a call without notes is unpaid: answer 402 with the price and no Sharenote-Error");
   if (ctx.notes.length > s.max) return no("count", 1);
   if (ctx.notes.some((h) => h.length > 2 * sizeOf(s))) return no("size", 2);
   const recs: { bytes: Uint8Array; algorithm: string; identity: string; zbit: ZBit; binding: Uint8Array }[] = [];
