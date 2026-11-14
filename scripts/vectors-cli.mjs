@@ -1,0 +1,520 @@
+#!/usr/bin/env node
+// Runs this SDK over one SNP vector file (or the parity harness's extra.json) and prints the canonical JSON of what
+// it computes, for the cross-SDK parity check (go-sharenote scripts/parity; see its README for each file's output).
+// Every outcome is computed with the package's public API, from the built package (npm run build); no expected value
+// of a vector file is read.
+//
+//   node scripts/vectors-cli.mjs /abs/path/to/snp01.json
+import { readFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { bytes, nostr, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
+
+const { fromHex, toHex } = bytes;
+const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
+const hex64 = (n) => n.toString(16).padStart(64, "0");
+// A Go nil slice prints null: the lists the reference CLI builds by appending print null when empty.
+const list = (a) => (a.length > 0 ? a : null);
+
+// ------------------------------------------------------------------------------------------------ canonical JSON
+
+/** Keys sorted (by UTF-8 bytes), no whitespace, non-ASCII as is (U+2028/U+2029 escaped, as Go does), newline. */
+export function canonical(v) {
+  return `${enc(v)}\n`;
+}
+
+function enc(v) {
+  if (v === null) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") {
+    if (!Number.isSafeInteger(v)) throw new TypeError(`not an integer: ${v}`);
+    return String(v);
+  }
+  if (typeof v === "string") return JSON.stringify(v).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  if (Array.isArray(v)) return `[${v.map(enc).join(",")}]`;
+  if (typeof v === "object") {
+    const keys = Object.keys(v).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    return `{${keys.map((k) => `${enc(k)}:${enc(v[k])}`).join(",")}}`;
+  }
+  throw new TypeError(`cannot encode ${typeof v}`);
+}
+
+// ------------------------------------------------------------------------------------------------ snp01
+
+/** SNP-01 checks 1–5: the verdict, the deciding check (null when ATTRIBUTED) and H (hex when ATTRIBUTED). */
+function verdict(raw) {
+  const v = snp01.verifyRecord(raw, REG);
+  if (v.verdict === "ATTRIBUTED") return { verdict: v.verdict, check: null, H: toHex(v.hash) };
+  return { verdict: v.verdict, check: v.check ?? null, H: null };
+}
+
+function eventVerdict(ev) {
+  const v = snp01.relayAccept(ev, REG);
+  return { verdict: v.verdict, check: v.verdict === "ATTRIBUTED" ? null : (v.check ?? null) };
+}
+
+function snp01File(v) {
+  const zbits = v.zbits.map((c) => {
+    const z = mustZ(c.zbit);
+    return { zbit: snp01.formatZBit(z), target: hex64(snp01.target(z)), weight: snp01.weight(z).toString() };
+  });
+  const readback = v.readback.map((c) => ({ zbit: snp01.formatZBit(snp01.zbitOfTarget(BigInt(`0x${c.target}`))) }));
+  const adding = v.adding.map((c) => {
+    const sum = snp01.sumWeights(c.notes.map((s) => snp01.weight(mustZ(s))));
+    return { weight: sum.toString(), zbit: snp01.formatZBit(snp01.zbitOfWeight(sum)) };
+  });
+  const records = v.records.map((c) => ({ case: c.case, ...verdict(fromHex(c.record)) }));
+  const w = verdict(fromHex(v.worked_example.record));
+  const events = v.events.map((c) => ({ case: c.case, ...eventVerdict(c.event) }));
+  const split = v.split.map((c) => {
+    // recipient i has the weight of notes[i] and smallest H the integer i
+    const rs = c.notes.map((s, i) => ({ key: i, weight: snp01.weight(mustZ(s)), minH: BigInt(i) }));
+    return { shares: snp01.split(BigInt(c.reward), rs).map(Number) };
+  });
+  return {
+    zbits: list(zbits),
+    readback: list(readback),
+    adding: list(adding),
+    records: list(records),
+    worked_example: { verdict: w.verdict, H: w.H },
+    events: list(events),
+    split: list(split),
+  };
+}
+
+function mustZ(s) {
+  const z = snp01.parseZBit(s);
+  if (!z) throw new TypeError(`not a Z-bit: ${s}`);
+  return z;
+}
+
+// ------------------------------------------------------------------------------------------------ snp02
+
+function snp02File(v) {
+  const vectors = v.vectors.map((c) => {
+    const n = snp01.verifyRecord(fromHex(c.record), REG);
+    if (n.verdict !== "ATTRIBUTED") throw new Error(`vector does not verify: ${n.reason}`);
+    const zh = snp02.zchainHash(n.fields);
+    const p = snp02.unpackProof(n.fields.nonce);
+    const rejects = c.rejects.map((r) => {
+      const x = snp01.verifyRecord(fromHex(r.record), REG);
+      return { case: r.case, verdict: x.verdict, check: x.check === 5 ? x.reason : "5.0" };
+    });
+    return {
+      algorithm: n.fields.algorithm,
+      verdict: n.verdict,
+      H: toHex(n.hash),
+      zchain_hash: toHex(zh),
+      slot: p.auxMask,
+      aux_root: toHex(snp02.branchRoot(zh, p.auxBranch, p.auxMask)),
+      rejects: list(rejects),
+    };
+  });
+  return { vectors: list(vectors), skip: { verdict: verdict(fromHex(v.skip.record)).verdict } };
+}
+
+// ------------------------------------------------------------------------------------------------ snp03
+
+function providerOut(ev) {
+  const p = snp03.parseProvider(ev);
+  if (!p.ok) return { valid: false };
+  const x = p.value;
+  return {
+    valid: true,
+    address: snp03.address(ev),
+    url: x.url,
+    max: x.max,
+    g: x.algorithms.map((a) => [a.algorithm, snp01.formatZBit(a.max)]),
+    price: x.prices.map((q) => [q.amount.toString(), q.unit, q.algorithm, snp01.formatZBit(q.zbit)]),
+  };
+}
+
+function nspOut(ev) {
+  const n = snp03.parseNsp(ev);
+  if (!n.ok) return { valid: false };
+  const x = n.value;
+  return { valid: true, address: snp03.address(ev), chains: [...x.chains], g: [...x.algorithms], url: x.url, fee: x.fee ?? null };
+}
+
+function payOut(ev) {
+  const p = snp03.parsePay(ev);
+  if (!p.ok) return { valid: false };
+  const x = p.value;
+  return {
+    valid: true,
+    address: snp03.address(ev),
+    d: x.d,
+    pay: x.pay.map((d) => [d.method, d.destination]),
+    min: x.min ? [x.min.amount.toString(), x.min.unit] : null,
+    relays: [...x.relays],
+    content: x.content,
+  };
+}
+
+function snp03File(v) {
+  return { provider: providerOut(v.provider), nsp: nspOut(v.nsp), pay: payOut(v.pay), pay_lightning: payOut(v.pay_lightning) };
+}
+
+// ------------------------------------------------------------------------------------------------ snp04
+
+function mustOffer(ev) {
+  const r = snp04.validateOffer(ev, REG);
+  if (!r.ok) throw new Error(`invalid offer: ${r.rule}`);
+  return r.offer;
+}
+
+/** The answering checks: whether it answers, the failing check in the spec's words, and H. */
+function answer(o, record, event) {
+  const a = snp04.answers(o, fromHex(record), event ?? undefined, REG);
+  if (a.ok) return { answers: true, fails: null, H: toHex(a.note.hash) };
+  return { answers: false, fails: snp04.answerFailureText(o, a.failure), H: null };
+}
+
+function snp04File(v) {
+  const o = mustOffer(v.offer);
+  const offer = {
+    valid: true,
+    mode: snp04.rewardMode(o),
+    algorithm: o.algorithm,
+    z: snp01.formatZBit(o.zbit),
+    reward: o.reward ? [o.reward.amount.toString(), o.reward.unit] : null,
+  };
+  const invalid = v.invalid_offers.map((c) => {
+    const r = snp04.validateOffer(c.offer, REG);
+    return { case: c.case, rule: r.ok ? "" : snp04.OFFER_RULE_TEXT[r.rule] };
+  });
+  const notes = v.notes.map((c) => {
+    const a = answer(o, c.record);
+    return { worker: c.worker, answers: a.answers, H: a.H };
+  });
+  const notAnswering = v.not_answering.map((c) => {
+    const a = answer(o, c.record);
+    return { case: c.case, answers: a.answers, fails: a.fails };
+  });
+  const recs = v.notes.map((c) => fromHex(c.record));
+  const before = snp04.contributions(o, recs, [], REG);
+  const after = snp04.contributions(o, [...recs, fromHex(v.duplicate.record)], [], REG);
+  const keys = (cs) => [...cs.values()].reduce((n, c) => n + c.keys.length, 0);
+  const contributions = {};
+  for (const c of after.values())
+    contributions[c.identity] = { weight: c.weight.toString(), zbit: snp01.formatZBit(snp01.zbitOfWeight(c.weight)), count: c.keys.length };
+  const split = {};
+  for (const [id, amount] of snp04.splitReward(o, after) ?? []) split[id] = Number(amount);
+  const cases = (offer, cs, named) =>
+    list(
+      cs.map((c) => {
+        const a = answer(offer, c.record, c.event);
+        return named ? { case: c.case, answers: a.answers, fails: a.fails } : { answers: a.answers };
+      }),
+    );
+  const ot = mustOffer(v.on_target.offer);
+  const ov = mustOffer(v.via_events.offer);
+  return {
+    offer,
+    invalid_offers: list(invalid),
+    notes: list(notes),
+    not_answering: list(notAnswering),
+    duplicate: { counted: keys(after) > keys(before) },
+    contributions,
+    split,
+    on_target: { mode: snp04.rewardMode(ot), answering: cases(ot, v.on_target.answering, false) },
+    via_events: { mode: snp04.rewardMode(ov), answering: cases(ov, v.via_events.answering, false), not_answering: cases(ov, v.via_events.not_answering, true) },
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ snp05
+
+function snp05File(v) {
+  const o = mustOffer(v.offer);
+  const relay = v.relay_notes.map(fromHex);
+  const receipt = (ev, name) => {
+    const r = snp05.parseReceipt(ev, o);
+    if (!r.ok) throw new Error(`${name}: malformed receipt: ${r.reason}`);
+    return r.receipt;
+  };
+  const kinds = (r) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records: relay, registry: REG }));
+  const receipts = v.receipts.map((c) => ({ case: c.case, findings: kinds(receipt(c.receipt, c.case)) }));
+  const [a, b] = v.equivocation.receipts.map((e, i) => receipt(e, `equivocation ${i}`));
+  const dr = v.destination_request;
+  const req = snp05.parseDestinationRequest(nostr.makeRumor(dr.request, dr.request.pubkey));
+  if (!req) throw new Error("malformed destination request");
+  const owed = snp05.owedMsat(req.amount, req.unit);
+  const invoices = dr.invoices.map((c) => ({ case: c.case, pay: snp05.hrpAmountMsat(c.hrp, "bc") === owed }));
+  return {
+    receipts: list(receipts),
+    equivocation: { equivocated: snp05.equivocates(a, b), second_receipt_alone: kinds(b) },
+    destination_request: { owed_msat: Number(owed), invoices: list(invoices) },
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ snp06
+
+/** A delivery outcome: the failing check, "filled" for a passing note after count passing ones, or null. */
+function deliveryCheck(d) {
+  if (d.failed !== undefined) return d.failed;
+  return d.surplus ? "filled" : null;
+}
+
+function snp06File(v) {
+  const p = snp03.parseProvider(v.announcement, REG);
+  if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
+  const provider = p.value;
+  const order = { valid: snp06.validateOrder(v.order, provider).ok, cost: null, unit: null };
+  const price = provider.prices.find((x) => x.algorithm === v.order.g);
+  const z = snp01.parseZBit(v.order.z);
+  if (price && z) Object.assign(order, { cost: Number(snp06.orderCost(price, z, v.order.count)), unit: price.unit });
+  const ledger = new snp06.DeliveryLedger(REG); // one received store for every checker
+  const delivered = ledger.receive("order", v.order, v.delivered.map((d) => d.record)).map((d) => {
+    const check = deliveryCheck(d);
+    return { passes: check === null, H: check === null ? toHex(d.note.hash) : null };
+  });
+  const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...v.order, count: 10 }, [r.record])[0]) }));
+  return { order, delivered: list(delivered), rejected: list(rejected) };
+}
+
+// ------------------------------------------------------------------------------------------------ snp07
+
+/** The vector's template, hex as bytes. */
+function template(j) {
+  return {
+    id: j.id,
+    announcement: j.announcement,
+    height: BigInt(j.height),
+    version: j.version,
+    prevBlock: fromHex(j.prev_block),
+    time: j.time,
+    bits: j.bits,
+    versionMask: j.version_mask,
+    clean: j.clean,
+    coinbaseHead: fromHex(j.coinbase_head),
+    coinbaseMiddle: fromHex(j.coinbase_middle),
+    coinbaseTail: fromHex(j.coinbase_tail),
+    extranonceSize: j.extranonce_size,
+    coinbaseBranch: j.coinbase_branch.map(fromHex),
+    treeSize: j.tree_size,
+    merkleNonce: j.merkle_nonce,
+    slot: j.slot,
+    auxBranch: j.aux_branch.map(fromHex),
+  };
+}
+
+function snp07File(v) {
+  // the tip as ChainEvents gives it (display order); the NSP's announcement with the vector's fee
+  const ctx = { payoutScript: fromHex(v.payout_script), announcement: () => ({ fee: v.announcement_fee_ppm }), tip: v.tip };
+  const check = (j) => snp07.checkTemplate(template(j), ctx)?.check ?? null;
+  const dropped = v.dropped.map((d) => ({ case: d.case, check: check(d.template) }));
+  const t = template(v.template);
+  const j = v.job;
+  const job = snp07.buildJob(t, { algorithm: j.algorithm, identity: fromHex(j.identity), zbit: mustZ(j.zbit), binding: fromHex(j.binding) }, fromHex(j.extranonce));
+  const nonce = bytes.readU32le(fromHex(j.header), 76); // the miner's input
+  const header = job.header(nonce);
+  const note = job.note(header);
+  const n = verdict(note);
+  return {
+    template: { check: check(v.template) },
+    dropped: list(dropped),
+    job: {
+      zchain_hash: toHex(job.zchainHash),
+      aux_root: toHex(job.auxRoot),
+      commitment: toHex(job.commitment),
+      coinbase: toHex(job.coinbase),
+      merkle_root: toHex(job.merkleRoot),
+      header: toHex(header),
+      note: toHex(note),
+      verdict: n.verdict,
+      H: n.H,
+      is_block: n.H !== null && snp07.isBlock(fromHex(n.H), t.bits),
+    },
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ snp08
+
+function statusOut(s) {
+  const m = { d: s.d, e: s.e, state: s.state };
+  if (s.g !== undefined) m.g = s.g;
+  if (s.z !== undefined) m.z = s.z;
+  if (s.queue !== undefined) m.queue = s.queue;
+  if (s.progress !== undefined) m.progress = [s.progress.notes, snp01.formatZBit(s.progress.zbit)];
+  if (s.rate !== undefined) m.rate = s.rate.toString();
+  if (s.reason !== undefined) m.reason = s.reason;
+  return m;
+}
+
+function runRig(cfg, steps) {
+  // an absent max_queue is unbounded
+  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue ?? Number.POSITIVE_INFINITY });
+  return list(
+    steps.map((s) => {
+      const i = s.input;
+      let got;
+      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
+      else if (i.kind === "tick") got = rig.tick(i.now);
+      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
+      else if (i.kind === "stop") got = rig.stop(i.owner, i.d, i.now);
+      else if (i.kind === "progress") {
+        const st = rig.progressStatus();
+        got = st ? [st] : [];
+      } else throw new Error(`${s.case}: input kind ${i.kind}`);
+      return { case: s.case, statuses: got.map(statusOut) };
+    }),
+  );
+}
+
+function snp08File(v) {
+  return { steps: runRig(v.rig, v.steps) };
+}
+
+// ------------------------------------------------------------------------------------------------ snp09
+
+function priceOut(l) {
+  const s = l.service;
+  return {
+    valid: true,
+    prices: l.prices.map((p) => [p.g, snp01.formatZBit(p.z)]),
+    epoch: s.epoch,
+    until: s.until,
+    period: s.period,
+    max: s.max,
+    size: snp09.sizeOf(s),
+    keyed: !!s.keyed,
+    session: s.session ?? 0,
+  };
+}
+
+function mustPrice(header) {
+  const r = snp09.parsePriceHeader(header);
+  if (!r.ok) throw new Error(`price header: ${r.reason}`);
+  return r.value;
+}
+
+/** One call's answer: status, Sharenote-Error and the check that answered. */
+async function payOutcome(prices, origin, epoch, notes, spent) {
+  const epochs = epoch > 0 ? [epoch, epoch - 1] : [epoch];
+  const a = await snp09.answerCall({ prices, origin, epochs, spent, notes, now: 1731000000 });
+  return { status: a.status, error: a.error ?? null, check: a.payment && !a.payment.ok ? a.payment.check : null };
+}
+
+async function snp09File(v) {
+  const l = mustPrice(v.price_header);
+  const price = { ...priceOut(l), header: snp09.formatPriceHeader(l) };
+  const spent = new snp09.MemorySpentSet();
+  const payments = [];
+  for (const c of v.payments) {
+    const prices = { prices: l.prices, service: { ...l.service, size: c.size, epoch: c.now_epoch } };
+    payments.push({ case: c.case, ...(await payOutcome(prices, v.origin, c.now_epoch, c.notes, spent)) });
+  }
+  return {
+    price,
+    binding: toHex(snp09.paymentBinding(v.binding.origin, v.binding.epoch)),
+    origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
+    payments: list(payments),
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ extra.json
+
+async function extraCase(c) {
+  switch (c.kind) {
+    case "record": {
+      const r = verdict(fromHex(c.hex));
+      return { verdict: r.verdict, check: r.check };
+    }
+    case "note_event":
+      return eventVerdict(c.event);
+    case "readback":
+      try {
+        return { zbit: snp01.formatZBit(snp01.zbitOfTarget(BigInt(`0x${c.target}`))) };
+      } catch {
+        return { zbit: null };
+      }
+    case "origin":
+      try {
+        return { origin: snp09.serializeOrigin(c.url) };
+      } catch {
+        return { origin: null };
+      }
+    case "price": {
+      const r = snp09.parsePriceHeader(c.header);
+      if (!r.ok) return { valid: false };
+      return { ...priceOut(r.value), mcp: snp09.mcpPaymentError("https://api.example", r.value).data.prices };
+    }
+    case "provider":
+      return { valid: snp03.parseProvider(c.event, REG).ok };
+    case "nsp":
+      return { valid: snp03.parseNsp(c.event).ok };
+    case "pay":
+      return { valid: snp03.parsePay(c.event).ok };
+    case "counts_for_reward":
+      return { counts: snp04.countsForReward(c.closes === null ? {} : { closes: c.closes }, c.first_seen, c.published) };
+    case "delivery": {
+      const ledger = new snp06.DeliveryLedger(REG); // one checker per order, one received store for all
+      return { checks: c.deliveries.map((d) => deliveryCheck(ledger.receive(String(d.order), c.orders[d.order], [d.record])[0])) };
+    }
+    case "status":
+      return { valid: snp08.parseStatus(c.rumor) !== undefined };
+    case "rig":
+      return { steps: runRig(c.rig, c.steps) };
+    case "invoice": {
+      // the network is given as its BOLT11 prefix (lnbc); the SDK takes what follows ln
+      if (!c.network.startsWith("ln")) throw new Error(`network ${c.network}`);
+      return { pay: snp05.hrpAmountMsat(c.hrp, c.network.slice(2)) === BigInt(c.owed_msat) };
+    }
+    case "unpaid": {
+      const l = mustPrice(c.price_header);
+      const r = await payOutcome(l, c.origin, l.service.epoch, [], new snp09.MemorySpentSet());
+      return { status: r.status, error: r.error };
+    }
+  }
+  throw new Error(`unknown kind ${c.kind}`);
+}
+
+async function extraFile(v) {
+  const out = [];
+  for (const c of v.cases) {
+    let r;
+    try {
+      r = await extraCase(c);
+    } catch (e) {
+      throw new Error(`${c.case}: ${e.message}`);
+    }
+    out.push({ ...r, case: c.case, kind: c.kind });
+  }
+  return { cases: list(out) };
+}
+
+// ------------------------------------------------------------------------------------------------ main
+
+const FILES = {
+  snp01: snp01File,
+  "snp02-merged": snp02File,
+  snp03: snp03File,
+  snp04: snp04File,
+  snp05: snp05File,
+  snp06: snp06File,
+  snp07: snp07File,
+  snp08: snp08File,
+  snp09: snp09File,
+  extra: extraFile,
+};
+
+/** The outcomes of one file, dispatched on its base name. */
+export async function run(path) {
+  const name = basename(path, ".json");
+  const f = FILES[name];
+  if (!f) throw new Error(`no outcomes defined for ${basename(path)}`);
+  return f(JSON.parse(readFileSync(path, "utf8")));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  if (process.argv.length !== 3) {
+    console.error("usage: vectors-cli.mjs <vector file>");
+    process.exit(2);
+  }
+  try {
+    process.stdout.write(canonical(await run(process.argv[2])));
+  } catch (e) {
+    console.error(`vectors-cli: ${e.message}`);
+    process.exit(1);
+  }
+}
