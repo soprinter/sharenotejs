@@ -6,7 +6,7 @@
  */
 import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
-import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
+import { type Ask, type AskReason, type AskState, type Status, type StatusExtras, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
 
 /** A rig's configuration, set by its operator. */
 export interface RigConfig {
@@ -85,7 +85,7 @@ export class Rig {
 
     const refuse = (reason: AskReason): Status[] => {
       if (a) return [...out, { d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
-      const s: Status = { d: d ?? null, e: vid, state: "refused", reason };
+      const s: Status = { d: d ?? "", e: vid, state: "refused", reason }; // names the refused rumor
       if (reason !== "queue-full" && d !== undefined && /^[0-9a-f]{64}$/.test(d)) {
         // a refused first version is final, except queue-full: not kept, so the owner may send it again
         this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, progress: 0n, notes: 0 });
@@ -175,6 +175,18 @@ export class Rig {
   progress(owner: string, d: string): { notes: number; zbit: ZBit } | undefined {
     const a = this.asks.get(`${owner}:${d}`);
     return a && a.progress > 0n ? { notes: a.notes, zbit: zbitOfWeight(a.progress) } : undefined;
+  }
+
+  /**
+   * The periodic status of the running ask (SNP-08 §Status): `running` with its `g` and `z`, and `progress` once it
+   * has notes; `undefined` when nothing runs. The caller adds `rate`, its own measure. State changes never carry
+   * `progress`.
+   */
+  progressStatus(): (Status & StatusExtras) | undefined {
+    const a = this.head;
+    if (!a) return undefined;
+    const s = this.status(a, a.version[1], "running");
+    return a.notes > 0 && a.progress > 0n ? { ...s, progress: { notes: a.notes, zbit: zbitOfWeight(a.progress) } } : s;
   }
 
   /** Forgets final asks whose expiration has passed: the rig keeps each ask's state until its expiration. */

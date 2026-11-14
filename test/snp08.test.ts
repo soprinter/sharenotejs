@@ -117,7 +117,47 @@ describe("snp08 rig", () => {
   });
 
   it("a rumor without d is refused with no ask id", () => {
-    expect(mk().ask(rumor(A, NOW, [["expiration", String(NOW + 9)], ["b", BIND]]), NOW)).toMatchObject([{ d: null, state: "refused", reason: "invalid-tag" }]);
+    expect(mk().ask(rumor(A, NOW, [["expiration", String(NOW + 9)], ["b", BIND]]), NOW)).toMatchObject([{ d: "", state: "refused", reason: "invalid-tag" }]);
+  });
+
+  it("a refused first version names the refused rumor; any later rumor, even older, gets the final status again", () => {
+    const rig = mk();
+    const r1 = ask(A, NOW, D("a"), [["g", "sha256d"]]);
+    expect(rig.ask(r1, NOW)).toEqual([{ d: D("a"), e: makeRumor(r1, A).id, state: "refused", reason: "unsupported-algorithm" }]);
+    expect(rig.ask(ask(A, NOW - 5, D("a")), NOW + 1)).toEqual([{ d: D("a"), e: makeRumor(r1, A).id, state: "refused", reason: "unsupported-algorithm" }]);
+    const done = rig.ask(ask(A, NOW, D("b"), [], NOW + 10), NOW);
+    expect(done.at(-1)).toMatchObject({ state: "running" });
+    const ended = rig.tick(NOW + 10);
+    expect(ended).toMatchObject([{ d: D("b"), state: "done" }]);
+    expect(rig.ask(ask(A, NOW - 100, D("b"), [], NOW + 50), NOW + 11)).toEqual(ended); // an older version: done again
+  });
+
+  it("queue-full is not final: re-sent it is refused again with the new rumor id", () => {
+    const rig = mk({ maxQueue: 1 });
+    rig.ask(ask(A, NOW, D("a"), [], NOW + 100), NOW);
+    const b1 = ask(B, NOW + 1, D("b"));
+    const b2 = ask(B, NOW + 2, D("b"));
+    expect(rig.ask(b1, NOW + 1)).toEqual([{ d: D("b"), e: makeRumor(b1, B).id, state: "refused", reason: "queue-full" }]);
+    expect(rig.ask(b2, NOW + 2)).toEqual([{ d: D("b"), e: makeRumor(b2, B).id, state: "refused", reason: "queue-full" }]);
+    const b3 = ask(B, NOW + 100, D("b"));
+    expect(rig.ask(b3, NOW + 100)).toMatchObject([{ d: D("a"), state: "done" }, { d: D("b"), e: makeRumor(b3, B).id, state: "queued", queue: 1 }, { d: D("b"), state: "running" }]);
+  });
+
+  it("the running ask's progress status: progress once it has notes, never on a state change", () => {
+    const rig = mk();
+    expect(rig.progressStatus()).toBeUndefined();
+    const out = rig.ask(ask(A, NOW, D("a"), [["want", "14z00"]]), NOW);
+    for (const st of out) expect(st).not.toHaveProperty("progress");
+    const e = out[0]!.e;
+    expect(rig.progressStatus()).toEqual({ d: D("a"), e, state: "running", g: "scrypt-aux", z: "12z00" });
+    rig.mined(weight({ z: 12, cc: 0 }), NOW);
+    rig.mined(weight({ z: 12, cc: 0 }), NOW);
+    const ps = rig.progressStatus()!;
+    expect(ps).toEqual({ d: D("a"), e, state: "running", g: "scrypt-aux", z: "12z00", progress: { notes: 2, zbit: { z: 13, cc: 0 } } });
+    expect(parseStatus(statusTemplate(ps, NOW, { ...ps, rate: 5n }))).toEqual({ ...ps, rate: 5n });
+    const ended = rig.mined(weight({ z: 13, cc: 0 }), NOW);
+    expect(ended).toEqual([{ d: D("a"), e, state: "done" }]);
+    expect(rig.progressStatus()).toBeUndefined();
   });
 
   it("over-limit and queue-full", () => {
@@ -241,16 +281,70 @@ describe("snp08 status and report rumors", () => {
     const t = statusTemplate(s, NOW, { progress: { notes: 7, zbit: { z: 14, cc: 80 } }, rate: 123n });
     expect(t.tags).toEqual([["d", D("a")], ["e", "ab".repeat(32)], ["state", "running"], ["g", "scrypt-aux"], ["z", "12z00"], ["progress", "7", "14z80"], ["rate", "123"]]);
     expect(parseStatus(t)).toEqual({ ...s, progress: { notes: 7, zbit: { z: 14, cc: 80 } }, rate: 123n });
-    const r: Status = { d: null, e: "ab".repeat(32), state: "refused", reason: "invalid-tag" };
+    const r: Status = { d: "", e: "ab".repeat(32), state: "refused", reason: "invalid-tag" };
     expect(parseStatus(statusTemplate(r, NOW))).toEqual(r);
     const q: Status = { d: D("a"), e: "ab".repeat(32), state: "queued", g: "g", z: "1z00", queue: 2 };
     expect(parseStatus(statusTemplate(q, NOW))).toEqual(q);
-    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "lost"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1729, tags: [["d", D("a")], ["e", "ab".repeat(32)], ["state", "lost"]] })).toBeUndefined();
     expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "failed"], ["reason", "bored"]] })).toBeUndefined();
     expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "queued"], ["queue", "0"]] })).toBeUndefined();
     expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "running"], ["progress", "x", "1z00"]] })).toBeUndefined();
     expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "running"], ["rate", "-1"]] })).toBeUndefined();
     expect(parseStatus({ kind: 1, tags: [] })).toBeUndefined();
+  });
+
+  const E = "ab".repeat(32);
+  const st = (state: string, ...more: string[][]) => ({ kind: 1729, tags: [["d", D("a")], ["e", E], ["state", state], ...more] });
+  const GZ = [["g", "scrypt-aux"], ["z", "12z00"]];
+  it.each<[string, { kind: number; tags: string[][] }, boolean]>([
+    ["queued", st("queued", ...GZ, ["queue", "2"]), true],
+    ["queued without queue", st("queued", ...GZ), false],
+    ["queued with queue 0", st("queued", ...GZ, ["queue", "0"]), false],
+    ["queued with queue 01", st("queued", ...GZ, ["queue", "01"]), false],
+    ["running", st("running", ...GZ), true],
+    ["running with progress and rate", st("running", ...GZ, ["progress", "2", "13z00"], ["rate", "1000"]), true],
+    ["running without g", st("running", ["z", "12z00"]), false],
+    ["running with a bad z", st("running", ["g", "scrypt-aux"], ["z", "12z0"]), false],
+    ["running with a queue", st("running", ...GZ, ["queue", "1"]), false],
+    ["queued with a rate", st("queued", ...GZ, ["queue", "1"], ["rate", "5"]), false],
+    ["running with two rates", st("running", ...GZ, ["rate", "5"], ["rate", "6"]), false],
+    ["done", st("done"), true],
+    ["done with progress", st("done", ["progress", "1", "12z00"]), true],
+    ["done with progress of 0 notes", st("done", ["progress", "0", "12z00"]), false],
+    ["done with a progress without Z-bit", st("done", ["progress", "1"]), false],
+    ["done with g and z", st("done", ...GZ), false],
+    ["done with a rate", st("done", ["rate", "5"]), false],
+    ["expired with a reason", st("expired", ["reason", "stopped"]), false],
+    ["failed, stopped", st("failed", ["reason", "stopped"]), true],
+    ["failed, unavailable", st("failed", ["reason", "unavailable"]), true],
+    ["failed without a reason", st("failed"), false],
+    ["failed with a refusal code", st("failed", ["reason", "queue-full"]), false],
+    ["refused, queue-full", st("refused", ["reason", "queue-full"]), true],
+    ["refused, over-limit", st("refused", ["reason", "over-limit"]), true],
+    ["refused with a failure code", st("refused", ["reason", "stopped"]), false],
+    ["refused with g", st("refused", ["g", "scrypt-aux"], ["reason", "invalid-tag"]), false],
+    ["refused without a reason", st("refused"), false],
+    ["no d", { kind: 1729, tags: [["e", E], ["state", "done"]] }, false],
+    ["two d", st("done", ["d", D("b")]), false],
+    ["e not 64 hex", { kind: 1729, tags: [["d", D("a")], ["e", "ab"], ["state", "done"]] }, false],
+  ])("status shape: %s → %s", (_n, r, valid) => {
+    expect(parseStatus(r) !== undefined).toBe(valid);
+  });
+
+  it("statusTemplate refuses tags that do not fit the state", () => {
+    expect(() => statusTemplate({ d: D("a"), e: E, state: "done", g: "scrypt-aux", z: "12z00" }, NOW)).toThrow(TypeError);
+    expect(() => statusTemplate({ d: D("a"), e: E, state: "queued", g: "scrypt-aux", z: "12z00" }, NOW)).toThrow(TypeError);
+    expect(() => statusTemplate({ d: D("a"), e: E, state: "done" }, NOW, { rate: 1n })).toThrow(TypeError);
+    expect(() => statusTemplate({ d: D("a"), e: E, state: "failed", reason: "invalid-tag" }, NOW)).toThrow(TypeError);
+    expect(() => statusTemplate({ d: D("a"), e: E, state: "done" }, NOW, { progress: { notes: 0, zbit: { z: 1, cc: 0 } } })).toThrow(TypeError);
+  });
+
+  it("report parts are 1-based: 1 ≤ i ≤ n", () => {
+    const rep = (part: string[]) => ({ kind: 1730, tags: [["e", E], ["mining", "usual"], ["queue", "0"], ["part", ...part]] });
+    expect(parseReport(rep(["1", "2"]))).toMatchObject({ part: { i: 1, n: 2 } });
+    expect(parseReport(rep(["2", "2"]))).toMatchObject({ part: { i: 2, n: 2 } });
+    for (const p of [["0", "2"], ["3", "2"], ["1", "0"], ["x", "2"], ["1"], ["01", "2"]]) expect(parseReport(rep(p)), p.join()).toBeUndefined();
+    expect(parseReport({ ...rep(["1", "2"]), tags: [...rep(["1", "2"]).tags, ["part", "2", "2"]] })).toBeUndefined();
   });
 
   it("report requests: expiration, every at least 60", () => {

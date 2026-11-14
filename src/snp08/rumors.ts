@@ -116,72 +116,103 @@ export type AskReason =
   | "unavailable"
   | "stopped";
 
-/** A status, as the rig decides it: the core of a `kind:1729` rumor. */
+/**
+ * A status, as the rig decides it: the core of a `kind:1729` rumor. `g` and `z` are set exactly while queued or
+ * running, `queue` exactly while queued, `reason` exactly when refused or failed (SNP-08 §Status).
+ */
 export interface Status {
-  /** The ask id; `null` when the refused rumor had none. */
-  readonly d: string | null;
-  /** Rumor id of the version applied. */
+  /** The ask id; empty when the refused rumor had none. */
+  readonly d: string;
+  /** Rumor id of the version applied; for a refused version, the refused rumor. */
   readonly e: string;
   readonly state: AskState;
   /** Resolved algorithm, when queued or running. */
   readonly g?: string;
   /** Resolved Z-bit, when queued or running. */
   readonly z?: string;
-  /** Position when queued, 1 = first in the queue order. */
+  /** Place in the queue order when queued, the running ask being 1. */
   readonly queue?: number;
   readonly reason?: AskReason;
 }
 
 /** What a status adds beyond the rig's decision. */
 export interface StatusExtras {
-  /** Notes mined so far, each proof once, and their total read back as a Z-bit. */
+  /** Notes mined so far (at least one), each proof once, and their total read back as a Z-bit. */
   readonly progress?: { readonly notes: number; readonly zbit: ZBit };
-  /** Hashes per second, when running. */
+  /** Hashes per second, only while running. */
   readonly rate?: bigint;
 }
 
-/** The status rumor template. */
+/** The status rumor template. Throws when the tags do not fit the state ({@link parseStatus}). */
 export function statusTemplate(s: Status, createdAt: number, extras: StatusExtras = {}): EventTemplate {
-  const tags: Tag[] = [];
-  if (s.d !== null) tags.push(["d", s.d]);
-  tags.push(["e", s.e], ["state", s.state]);
+  const tags: Tag[] = [["d", s.d], ["e", s.e], ["state", s.state]];
   if (s.g !== undefined) tags.push(["g", s.g]);
   if (s.z !== undefined) tags.push(["z", s.z]);
   if (s.queue !== undefined) tags.push(["queue", String(s.queue)]);
   if (extras.progress) tags.push(["progress", String(extras.progress.notes), formatZBit(extras.progress.zbit)]);
   if (extras.rate !== undefined) tags.push(["rate", extras.rate.toString()]);
   if (s.reason !== undefined) tags.push(["reason", s.reason]);
-  return { kind: KIND_STATUS, created_at: createdAt, tags, content: "" };
+  const t = { kind: KIND_STATUS, created_at: createdAt, tags, content: "" };
+  if (!parseStatus(t)) throw new TypeError("invalid status");
+  return t;
 }
 
 const STATES: readonly string[] = ["queued", "running", "done", "expired", "failed", "refused"];
-const REASONS: readonly string[] = ["unsupported-algorithm", "ambiguous-algorithm", "immutable", "invalid-tag", "queue-full", "over-limit", "unavailable", "stopped"];
+const REFUSED_REASONS: readonly string[] = ["unsupported-algorithm", "ambiguous-algorithm", "immutable", "invalid-tag", "queue-full", "over-limit"];
+const FAILED_REASONS: readonly string[] = ["unavailable", "stopped"];
 
-/** Reads a status rumor; `undefined` when it is not one. */
+/** Whether `reason` is a code of `state`: a refusal code for `refused`, `unavailable` or `stopped` for `failed`. */
+export function isReasonOf(reason: string, state: AskState): reason is AskReason {
+  return (state === "refused" && REFUSED_REASONS.includes(reason)) || (state === "failed" && FAILED_REASONS.includes(reason));
+}
+
+/**
+ * Reads a status rumor; `undefined` when it is not one. `d`, `e` (64 hex) and `state` are required; `g` and `z`
+ * present exactly while queued or running; `queue` (at least 1) exactly while queued; `progress` in any state, with at
+ * least one note and a Z-bit; `rate` only while running; `reason` exactly when refused or failed, a code of that
+ * state. No tag of these appears twice.
+ */
 export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusExtras) | undefined {
   if (r.kind !== KIND_STATUS) return undefined;
-  const v = (n: string) => tagsNamed(r.tags, n)[0];
-  const e = v("e")?.[0];
-  const state = v("state")?.[0];
-  if (!e || !isLowerHexOf(e, 32) || !state || !STATES.includes(state)) return undefined;
-  const reason = v("reason")?.[0];
-  if (reason !== undefined && !REASONS.includes(reason)) return undefined;
-  const queue = v("queue")?.[0];
-  const progress = v("progress");
-  const rate = v("rate")?.[0];
-  const pz = progress ? parseZBit(progress[1] ?? "") : undefined;
-  if (queue !== undefined && !/^[1-9][0-9]*$/.test(queue)) return undefined;
-  if (progress && (!isDecimal(progress[0] ?? "") || !pz)) return undefined;
-  if (rate !== undefined && !isDecimal(rate)) return undefined;
+  const all = (n: string) => tagsNamed(r.tags, n);
+  for (const n of ["d", "e", "state", "g", "z", "queue", "progress", "rate", "reason"]) if (all(n).length > 1) return undefined;
+  const one = (n: string): string | undefined => all(n)[0]?.[0];
+  const d = one("d");
+  const e = one("e");
+  const state = one("state");
+  if (d === undefined || e === undefined || !isLowerHexOf(e, 32) || state === undefined || !STATES.includes(state)) return undefined;
+  const live = state === "queued" || state === "running";
+  const g = one("g");
+  const z = one("z");
+  if ((g !== undefined) !== live || (z !== undefined) !== live) return undefined;
+  if (live && (!isAlgorithmId(g!) || !parseZBit(z!))) return undefined;
+  const queue = one("queue");
+  if ((queue !== undefined) !== (state === "queued")) return undefined;
+  if (queue !== undefined && (!/^[1-9][0-9]*$/.test(queue) || Number(queue) > 2 ** 31)) return undefined;
+  const progress = all("progress")[0];
+  let p: StatusExtras["progress"];
+  if (progress) {
+    const [notes, zs] = progress;
+    const pz = parseZBit(zs ?? "");
+    if (notes === undefined || !/^[1-9][0-9]*$/.test(notes) || !Number.isSafeInteger(Number(notes)) || !pz) return undefined;
+    p = { notes: Number(notes), zbit: pz };
+  }
+  const rateTags = all("rate");
+  if (rateTags.length > 0 && state !== "running") return undefined;
+  const rate = one("rate");
+  if (rateTags.length > 0 && (rate === undefined || !isDecimal(rate))) return undefined;
+  const reasonTags = all("reason");
+  const reason = one("reason");
+  if ((reasonTags.length > 0) !== (state === "refused" || state === "failed")) return undefined;
+  if (reasonTags.length > 0 && (reason === undefined || !isReasonOf(reason, state as AskState))) return undefined;
   return {
-    d: v("d")?.[0] ?? null,
+    d,
     e,
     state: state as AskState,
-    ...(v("g") ? { g: v("g")![0]! } : {}),
-    ...(v("z") ? { z: v("z")![0]! } : {}),
+    ...(live ? { g: g!, z: z! } : {}),
     ...(queue !== undefined ? { queue: Number(queue) } : {}),
     ...(reason !== undefined ? { reason: reason as AskReason } : {}),
-    ...(progress && pz ? { progress: { notes: Number(progress[0]), zbit: pz } } : {}),
+    ...(p ? { progress: p } : {}),
     ...(rate !== undefined ? { rate: BigInt(rate) } : {}),
   };
 }
@@ -257,7 +288,7 @@ export function reportTemplates(r: Report, createdAt: number, maxWorkersPerPart?
   });
 }
 
-/** Reads one report rumor (or part); `undefined` when it is not one. */
+/** Reads one report rumor (or part `["part", i, n]`, 1 ≤ i ≤ n); `undefined` when it is not one. */
 export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { part?: { i: number; n: number } }) | undefined {
   if (r.kind !== KIND_REPORT) return undefined;
   const e = tagsNamed(r.tags, "e");
@@ -271,7 +302,11 @@ export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { part?
   if (!rates.every((x) => isAlgorithmId(x.algorithm) && isDecimal(x.rate))) return undefined;
   if (!workers.every((w) => w.name && isAlgorithmId(w.algorithm) && isDecimal(w.rate) && isDecimal(w.last))) return undefined;
   const d = tagsNamed(r.tags, "d")[0]?.[0];
-  const part = tagsNamed(r.tags, "part")[0];
+  const parts = tagsNamed(r.tags, "part");
+  const part = parts[0];
+  if (parts.length > 1) return undefined;
+  if (part && !(/^[1-9][0-9]*$/.test(part[0] ?? "") && /^[1-9][0-9]*$/.test(part[1] ?? "") && Number(part[0]) <= Number(part[1]) && Number(part[1]) <= 2 ** 20))
+    return undefined; // 1 ≤ i ≤ n
   return {
     e: e[0]![0]!,
     rates: rates.map((x) => ({ algorithm: x.algorithm, rate: BigInt(x.rate) })),
