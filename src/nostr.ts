@@ -1,0 +1,143 @@
+/**
+ * The NIP-01 pieces every SNP uses: event shapes, the event id, BIP-340 signing and verification, and x-only key
+ * validation.
+ *
+ * @module
+ */
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { bytesToBigInt, fromHex, isLowerHexOf, sha256Hex, toHex } from "./bytes.js";
+
+/** A tag: a name followed by its values. */
+export type Tag = string[];
+
+/** An event as built, before its id and signature. */
+export interface EventTemplate {
+  kind: number;
+  created_at: number;
+  tags: Tag[];
+  content: string;
+}
+
+/** An event with an author but no signature — a rumor (NIP-59) or an SNP-01 note. */
+export interface UnsignedEvent extends EventTemplate {
+  pubkey: string;
+}
+
+/** An unsigned event with its id. */
+export interface Rumor extends UnsignedEvent {
+  id: string;
+}
+
+/** A signed NIP-01 event. */
+export interface NostrEvent extends Rumor {
+  sig: string;
+}
+
+/** The NIP-01 event id: SHA-256 of `[0, pubkey, created_at, kind, tags, content]`, lowercase hex. */
+export function eventId(e: UnsignedEvent): string {
+  return sha256Hex(JSON.stringify([0, e.pubkey, e.created_at, e.kind, e.tags, e.content]));
+}
+
+/** The x-only public key of a 32-byte secret key, lowercase hex. */
+export function getPublicKey(secretKey: Uint8Array): string {
+  return toHex(schnorr.getPublicKey(secretKey));
+}
+
+/** Signs a template with `secretKey` (BIP-340). `aux` fixes the signing randomness, for reproducible output. */
+export function signEvent(template: EventTemplate, secretKey: Uint8Array, aux?: Uint8Array): NostrEvent {
+  const pubkey = getPublicKey(secretKey);
+  const unsigned: UnsignedEvent = { ...template, tags: template.tags.map((t) => [...t]), pubkey };
+  const id = eventId(unsigned);
+  const sig = toHex(schnorr.sign(fromHex(id), secretKey, aux));
+  return { ...unsigned, id, sig };
+}
+
+/** An unsigned event with its id (a NIP-59 rumor). */
+export function makeRumor(template: EventTemplate, pubkey: string): Rumor {
+  const unsigned: UnsignedEvent = { ...template, tags: template.tags.map((t) => [...t]), pubkey };
+  return { ...unsigned, id: eventId(unsigned) };
+}
+
+/** Whether `e` is a well-shaped signed event whose id is its NIP-01 hash and whose signature verifies. */
+export function verifyEvent(e: unknown): e is NostrEvent {
+  if (!isEventShape(e)) return false;
+  const ev = e as NostrEvent;
+  if (typeof ev.sig !== "string" || !isLowerHexOf(ev.sig, 64) || !isLowerHexOf(ev.id, 32)) return false;
+  if (!isXOnlyHex(ev.pubkey) || ev.id !== eventId(ev)) return false;
+  try {
+    return schnorr.verify(fromHex(ev.sig), fromHex(ev.id), fromHex(ev.pubkey));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `e` has the NIP-01 field types (kind, created_at, tags, content, pubkey, id). */
+export function isEventShape(e: unknown): boolean {
+  if (typeof e !== "object" || e === null) return false;
+  const ev = e as Record<string, unknown>;
+  return (
+    Number.isSafeInteger(ev.kind) &&
+    Number.isSafeInteger(ev.created_at) &&
+    typeof ev.content === "string" &&
+    typeof ev.pubkey === "string" &&
+    typeof ev.id === "string" &&
+    Array.isArray(ev.tags) &&
+    ev.tags.every((t) => Array.isArray(t) && t.length >= 1 && t.every((x) => typeof x === "string"))
+  );
+}
+
+const P = 2n ** 256n - 2n ** 32n - 977n;
+
+/** Whether 32 bytes are a valid BIP-340 x-only public key: an x below p that lies on the curve. */
+export function isXOnly(b: Uint8Array): boolean {
+  if (b.length !== 32) return false;
+  const x = bytesToBigInt(b);
+  if (x >= P) return false;
+  try {
+    schnorr.utils.lift_x(x);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `s` is 64 lowercase hex characters naming a valid BIP-340 x-only public key. */
+export function isXOnlyHex(s: string): boolean {
+  return isLowerHexOf(s, 32) && isXOnly(fromHex(s));
+}
+
+/** Values of every tag named `name`, each without the name. */
+export function tagsNamed(tags: Tag[], name: string): string[][] {
+  return tags.filter((t) => t[0] === name).map((t) => t.slice(1));
+}
+
+/** Number of tags named `name`. */
+export function countTags(tags: Tag[], name: string): number {
+  return tags.reduce((n, t) => n + (t[0] === name ? 1 : 0), 0);
+}
+
+/** The first value of the only tag named `name`, or `undefined` when there is none or more than one. */
+export function single(tags: Tag[], name: string): string | undefined {
+  const found = tagsNamed(tags, name);
+  return found.length === 1 ? found[0]![0] : undefined;
+}
+
+/** Whether `s` is a `wss://` URL. */
+export function isWssUrl(s: string): boolean {
+  return isUrlOf(s, "wss:");
+}
+
+/** Whether `s` is an `https` URL with no trailing slash (SNP-03 §Common rules). */
+export function isHttpsUrl(s: string): boolean {
+  return isUrlOf(s, "https:") && !s.endsWith("/");
+}
+
+function isUrlOf(s: string, protocol: string): boolean {
+  if (!s.toLowerCase().startsWith(`${protocol}//`)) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === protocol && u.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
