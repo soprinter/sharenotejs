@@ -1,0 +1,194 @@
+import fc from "fast-check";
+import { concatBytes, fromHex, reversed, sha256Hex, toHex } from "../src/bytes.js";
+import { verifyRecord } from "../src/snp01/index.js";
+import { MARKER, REGISTRY, decodeHeader, encodeCompactSize } from "../src/snp02/index.js";
+import {
+  type ClientContext,
+  type Template,
+  ChainEventType,
+  ChainTip,
+  assembleCoinbase,
+  bitsToTarget,
+  buildJob,
+  callAuthTemplate,
+  callUrl,
+  checkTemplate,
+  headerHash,
+  isBlock,
+} from "../src/snp07/index.js";
+import { NOW, vector } from "./helpers.js";
+
+const V = vector("snp07.json");
+
+// the vectors carry bytes as hex; the SDK's Template carries Uint8Array (protobuf bytes)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function template(j: any): Template {
+  return {
+    id: j.id,
+    announcement: j.announcement,
+    height: BigInt(j.height),
+    version: j.version,
+    prevBlock: fromHex(j.prev_block),
+    time: j.time,
+    bits: j.bits,
+    versionMask: j.version_mask,
+    clean: j.clean,
+    coinbaseHead: fromHex(j.coinbase_head),
+    coinbaseMiddle: fromHex(j.coinbase_middle),
+    coinbaseTail: fromHex(j.coinbase_tail),
+    extranonceSize: j.extranonce_size,
+    coinbaseBranch: j.coinbase_branch.map(fromHex),
+    treeSize: j.tree_size,
+    merkleNonce: j.merkle_nonce,
+    slot: j.slot,
+    auxBranch: j.aux_branch.map(fromHex),
+  };
+}
+
+const T = template(V.template);
+const ctx: ClientContext = {
+  payoutScript: fromHex(V.payout_script),
+  announcement: (id) => (id === V.template.announcement ? { fee: V.announcement_fee_ppm } : undefined),
+  tip: toHex(reversed(fromHex(V.tip))),
+};
+const J = V.job;
+
+describe("snp07 vectors", () => {
+  it("the template passes the client checks", () => {
+    expect(checkTemplate(T, ctx)).toBeUndefined();
+  });
+
+  it.each<{ case: string; check: number; template: unknown }>(V.dropped)("dropped: $case (check $check)", (c) => {
+    expect(checkTemplate(template(c.template), ctx)?.check).toBe(c.check);
+  });
+
+  it("the job rebuilds from the template", () => {
+    const job = buildJob(T, { algorithm: J.algorithm, identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) }, fromHex(J.extranonce));
+    expect(toHex(job.zchainHash)).toBe(J.zchain_hash);
+    expect(toHex(job.auxRoot)).toBe(J.aux_root);
+    expect(toHex(job.commitment)).toBe(J.commitment);
+    expect(toHex(job.coinbase)).toBe(J.coinbase);
+    expect(toHex(job.merkleRoot)).toBe(J.merkle_root);
+    const header = job.header(decodeHeader(fromHex(J.header)).nonce);
+    expect(toHex(header)).toBe(J.header);
+    const note = job.note(header);
+    expect(toHex(note)).toBe(V.note.record);
+    const v = verifyRecord(note, REGISTRY);
+    expect(v.verdict).toBe(V.note.verdict);
+    expect(toHex(v.hash!)).toBe(V.note.H);
+    expect(isBlock(v.hash!, T.bits)).toBe(V.note.is_block);
+    expect(toHex(headerHash(J.algorithm, header))).toBe(V.note.H);
+  });
+});
+
+describe("snp07 client checks", () => {
+  const withTail = (outputs: [bigint, Uint8Array][]) => {
+    const enc = outputs.map(([v, s]) => {
+      const b = new Uint8Array(8);
+      for (let i = 0, x = v; i < 8; i++, x >>= 8n) b[i] = Number(x & 0xffn);
+      return concatBytes(b, encodeCompactSize(s.length), s);
+    });
+    return { ...T, coinbaseTail: concatBytes(fromHex("ffffffff"), encodeCompactSize(outputs.length), ...enc, new Uint8Array(4)) };
+  };
+  const PAY = fromHex(V.payout_script);
+  const NSP = fromHex(V.nsp_script);
+
+  it.each<[string, Template, number, string]>([
+    ["a branch hash of 31 bytes", { ...T, auxBranch: [new Uint8Array(31)] }, 1, "hash-size"],
+    ["31 coinbase branch hashes", { ...T, coinbaseBranch: Array.from({ length: 31 }, () => new Uint8Array(32)) }, 1, "branch-length"],
+    ["extra-nonce of 3 bytes", { ...T, extranonceSize: 3 }, 1, "extranonce-size"],
+    ["extra-nonce of 17 bytes", { ...T, extranonceSize: 17 }, 1, "extranonce-size"],
+    ["coinbase that does not parse", { ...T, coinbaseTail: T.coinbaseTail.subarray(1) }, 1, "coinbase"],
+    ["a marker in an output script", withTail([[5000000000n, concatBytes(MARKER, PAY)]]), 2, "marker"],
+    ["tree size 1 with a branch", { ...T, treeSize: 1 }, 2, "tree-size"],
+    ["two NSP outputs", withTail([[4900000000n, PAY], [50000000n, NSP], [50000000n, NSP]]), 3, "outputs"],
+    ["an unknown announcement version", { ...T, announcement: "ff".repeat(32) }, 3, "announcement"],
+    ["a stale previous block", { ...T, prevBlock: new Uint8Array(32) }, 4, "stale"],
+  ])("drops %s (check %d, %s)", (_n, t, check, reason) => {
+    expect(checkTemplate(t, ctx)).toEqual({ check, reason });
+  });
+
+  it("zero-value outputs to anyone, an NSP output at exactly the fee, and no NSP output at all are fine", () => {
+    expect(checkTemplate(withTail([[4950000000n, PAY], [50000000n, NSP], [0n, fromHex("6a00")]]), ctx)).toBeUndefined();
+    expect(checkTemplate(withTail([[5000000000n, PAY]]), ctx)).toBeUndefined();
+    expect(checkTemplate(withTail([[4950000000n, PAY], [50000001n, NSP]]), ctx)).toEqual({ check: 3, reason: "fee" });
+  });
+
+  it("without a fee the NSP gets nothing", () => {
+    const noFee = { ...ctx, announcement: () => ({}) };
+    expect(checkTemplate(T, noFee)).toEqual({ check: 3, reason: "fee" });
+    expect(checkTemplate(withTail([[5000000000n, PAY]]), noFee)).toBeUndefined();
+  });
+
+  it("the tip is compared in display order", () => {
+    const prev = Uint8Array.from({ length: 32 }, (_, i) => i);
+    const t = { ...T, prevBlock: prev };
+    expect(checkTemplate(t, { ...ctx, tip: toHex(reversed(prev)) })).toBeUndefined();
+    expect(checkTemplate(t, { ...ctx, tip: toHex(prev) })).toEqual({ check: 4, reason: "stale" });
+  });
+
+  it("jobs: version rolling only within the mask, extra-nonce size, -aux only, no extra marker", () => {
+    const f = { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) };
+    const job = buildJob(T, f, fromHex(J.extranonce));
+    expect(decodeHeader(job.header(1, { version: T.version | 0x2000 })).version).toBe(T.version | 0x2000);
+    expect(() => job.header(1, { version: T.version | 1 })).toThrow(RangeError);
+    expect(decodeHeader(job.header(1, { time: 5 })).time).toBe(5);
+    expect(() => buildJob(T, f, new Uint8Array(7))).toThrow(TypeError);
+    expect(() => buildJob(T, { ...f, algorithm: "sha256d" }, fromHex(J.extranonce))).toThrow(TypeError);
+    expect(() => buildJob(T, f, concatBytes(MARKER, new Uint8Array(4)))).toThrow(TypeError);
+    expect(() => assembleCoinbase(T, new Uint8Array(43), fromHex(J.extranonce))).toThrow(TypeError);
+  });
+
+  it("property: a job on a checked template mines notes whose proof verifies up to the work", () => {
+    fc.assert(fc.property(fc.uint8Array({ minLength: 8, maxLength: 8 }), fc.uint8Array({ maxLength: 40 }), fc.nat(), (en, binding, nonce) => {
+      let job;
+      try {
+        job = buildJob(T, { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 1, cc: 0 }, binding }, en);
+      } catch {
+        return; // an extra-nonce that forms a marker is refused
+      }
+      const v = verifyRecord(job.note(job.header(nonce)), REGISTRY);
+      expect(v.verdict === "ATTRIBUTED" || v.reason === "5.4").toBe(true);
+    }), { numRuns: 60 });
+  });
+});
+
+describe("snp07 transport, blocks, tips", () => {
+  it("call URLs and auth", () => {
+    expect(callUrl("https://nsp.example", "WorkStream")).toBe("https://nsp.example/snp07.v1.Templates/WorkStream");
+    const msg = Uint8Array.of(1, 2, 3);
+    expect(callAuthTemplate("https://nsp.example", "SubmitBlock", NOW, msg).tags).toEqual([
+      ["u", "https://nsp.example/snp07.v1.Templates/SubmitBlock"],
+      ["method", "POST"],
+      ["payload", sha256Hex(msg)],
+    ]);
+    expect(callAuthTemplate("https://nsp.example", "ChainEvents", NOW).tags.length).toBe(2);
+    expect(() => callAuthTemplate("https://nsp.example", "WorkStream", NOW)).toThrow(TypeError);
+  });
+
+  it("compact bits", () => {
+    expect(bitsToTarget(0x1e0fffff)).toBe(0x0fffffn << (8n * 27n));
+    expect(bitsToTarget(0x207fffff)).toBe(0x7fffffn << (8n * 29n));
+    expect(bitsToTarget(0x03123456)).toBe(0x123456n);
+    expect(bitsToTarget(0x02123456)).toBe(0x1234n);
+    expect(() => bitsToTarget(0x1e800000)).toThrow(RangeError);
+    expect(() => bitsToTarget(0x22010000)).toThrow(RangeError);
+    expect(isBlock(new Uint8Array(32), 0x1d00ffff)).toBe(true);
+    expect(isBlock(new Uint8Array(32).fill(0xff), 0x207fffff)).toBe(false);
+    expect(() => headerHash("sha256d", new Uint8Array(80))).toThrow(TypeError);
+  });
+
+  it("tracks the tip through connects and disconnects", () => {
+    const tip = new ChainTip();
+    expect(tip.tip).toBeUndefined();
+    tip.apply({ type: ChainEventType.CONNECTED, height: 1n, block: "b1", prevBlock: "b0" });
+    tip.apply({ type: ChainEventType.CONNECTED, height: 2n, block: "b2", prevBlock: "b1" });
+    expect(tip.tip).toBe("b2");
+    tip.apply({ type: ChainEventType.DISCONNECTED, height: 2n, block: "b2", prevBlock: "b1" });
+    expect(tip.tip).toBe("b1");
+    tip.apply({ type: ChainEventType.DISCONNECTED, height: 9n, block: "zz", prevBlock: "yy" });
+    expect(tip.tip).toBe("b1");
+    tip.apply({ type: ChainEventType.TYPE_UNSPECIFIED, height: 0n, block: "x", prevBlock: "y" });
+    expect(tip.tip).toBe("b1");
+  });
+});

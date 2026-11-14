@@ -11,6 +11,7 @@
  * | `snp04` | Work Offer — offers, answering checks, contributions, the reward split |
  * | `snp05` | Payout Receipts — receipts, audit, equivocation, destination requests |
  * | `snp06` | Mining Providers — orders, cost, quotes, delivery checks |
+ * | `snp07` | Node Service Providers — template types, jobs, client checks |
  *
  * plus the shared `nostr` (NIP-01 events), `nip98` (HTTP Auth) and `bytes` helpers.
  *
@@ -25,3 +26,4 @@ export * as snp03 from "./snp03/index.js";
 export * as snp04 from "./snp04/index.js";
 export * as snp05 from "./snp05/index.js";
 export * as snp06 from "./snp06/index.js";
+export * as snp07 from "./snp07/index.js";
