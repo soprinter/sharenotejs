@@ -56,8 +56,8 @@ export function relayAccept(event: unknown, reg: Registry = SNP01_REGISTRY, poli
   if (v.verdict !== "ATTRIBUTED") return v;
   if (typeof ev.pubkey !== "string" || ev.pubkey !== toHex(v.fields!.identity)) return { ...v, ...reject("pubkey") };
   if (!Array.isArray(ev.tags) || !sameTags(ev.tags, noteTags(rec))) return { ...v, ...reject("tags") };
-  if (!Number.isSafeInteger(ev.created_at) || typeof ev.id !== "string") return { ...v, ...reject("shape") };
-  if (ev.id !== eventId(ev as Rumor)) return { ...v, ...reject("id") };
+  if (!Number.isSafeInteger(ev.created_at)) return { ...v, ...reject("shape") };
+  if (typeof ev.id !== "string" || ev.id !== eventId(ev as Rumor)) return { ...v, ...reject("id") };
   return v;
 }
 

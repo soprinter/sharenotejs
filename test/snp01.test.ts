@@ -252,10 +252,16 @@ describe("snp01 record", () => {
 
   it.each([
     ["empty input", new Uint8Array(), "REJECT", 1, "tag"],
-    ["tag only", fromHex("534e3455"), "REJECT", 4, "truncated"],
+    ["tag without a version byte", fromHex("534e3455"), "REJECT", 1, "tag"],
+    ["tag cut short", fromHex("534e34"), "REJECT", 1, "tag"],
+    ["tag and version only", fromHex("534e345501"), "REJECT", 4, "truncated"],
     ["version 0", concatBytes(fromHex("534e345500"), WORKED.subarray(5)), "SKIP", 2, "version"],
     ["algorithm length overruns", fromHex("534e345501ffff00"), "REJECT", 4, "truncated"],
     ["control character in the algorithm", raw("sha\u0001", 1, 0), "REJECT", 3, "algorithm-case"],
+    ["DEL in the algorithm", raw("sha256d\x7f", 1, 0), "REJECT", 3, "algorithm-case"],
+    ["space in the algorithm", raw("sha 256d", 1, 0), "REJECT", 3, "algorithm-case"],
+    ["uppercase algorithm", raw("SHA256D", 1, 0), "REJECT", 3, "algorithm-case"],
+    ["unknown id with ~ and !", raw("x~y!", 1, 0), "SKIP", 3, "algorithm"],
     ["non-ASCII algorithm byte", concatBytes(fromHex("534e3455010001"), Uint8Array.of(0xc3)), "REJECT", 3, "algorithm-case"],
     ["empty algorithm", raw("", 1, 0), "SKIP", 3, "algorithm"],
     ["unknown algorithm, even with a broken tail", concatBytes(fromHex("534e3455010006"), new TextEncoder().encode("blake3")), "SKIP", 3, "algorithm"],
@@ -383,6 +389,7 @@ describe("snp01 event", () => {
     ["b on an unbound note", (() => { const e = noteEvent(WORKED, NOW); return withId({ ...e, tags: [...e.tags, ["b", "00"]] }); })(), "tags"],
     ["an expiration tag", withId({ ...good, tags: [...good.tags, ["expiration", "1"]] }), "tags"],
     ["wrong id", { ...good, id: "00".repeat(32) }, "id"],
+    ["missing id", { ...good, id: undefined }, "id"],
     ["no created_at", { ...good, created_at: undefined }, "shape"],
   ])("rejects %s (check 6, %s)", (_n, ev, reason) => {
     expect(relayAccept(ev)).toMatchObject({ verdict: "REJECT", check: 6, reason });

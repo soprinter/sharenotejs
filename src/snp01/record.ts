@@ -140,8 +140,8 @@ export type ParseResult =
 const fail = (verdict: "REJECT" | "SKIP", check: number, reason: string): ParseResult => ({ ok: false, verdict, check, reason });
 
 /**
- * Record checks 1–4 (SNP-01 §Verification), in order; the first failure decides. A record cut short before its
- * version or algorithm can be read is `REJECT` (check 4: bytes missing).
+ * Record checks 1–4 (SNP-01 §Verification), in order; the first failure decides. Check 1 needs `SN4U` and a version
+ * byte; a record cut short after that is `REJECT` at check 4 (bytes missing).
  */
 export function parseRecord(rec: Uint8Array, reg: Registry = SNP01_REGISTRY): ParseResult {
   return parseWith(rec, (id) => reg.has(id));
@@ -153,8 +153,7 @@ export function decodeRecord(rec: Uint8Array): ParseResult {
 }
 
 function parseWith(rec: Uint8Array, known: (id: string) => boolean): ParseResult {
-  for (let i = 0; i < 4; i++) if (rec[i] !== RECORD_TAG[i]) return fail("REJECT", 1, "tag");
-  if (rec.length < 5) return fail("REJECT", 4, "truncated");
+  if (rec.length < 5 || RECORD_TAG.some((b, i) => rec[i] !== b)) return fail("REJECT", 1, "tag");
   if (rec[4] !== RECORD_VERSION) return fail("SKIP", 2, "version");
   let i = 5;
   const take = (): Uint8Array | undefined => {
