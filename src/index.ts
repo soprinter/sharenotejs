@@ -8,6 +8,7 @@
  * | `snp01` | Proof of Energy — SN4U record, verdicts, Z-arithmetic, `kind:1723` |
  * | `snp02` | Z-Chain — `-aux` algorithms, commitment, slot, proofs, merged notes, hashrate |
  * | `snp03` | Announcement — provider, NSP and pay announcements |
+ * | `snp04` | Work Offer — offers, answering checks, contributions, the reward split |
  *
  * plus the shared `nostr` (NIP-01 events), `nip98` (HTTP Auth) and `bytes` helpers.
  *
@@ -19,3 +20,4 @@ export * as nip98 from "./nip98.js";
 export * as snp01 from "./snp01/index.js";
 export * as snp02 from "./snp02/index.js";
 export * as snp03 from "./snp03/index.js";
+export * as snp04 from "./snp04/index.js";
