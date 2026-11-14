@@ -16,6 +16,16 @@ export const KIND_REPORT = 1730;
 /** Shortest report interval, in seconds. */
 export const MIN_EVERY = 60;
 
+/** The largest valid `expiration`, of an ask or a report request: 2^53 − 1, which every common integer type holds exactly (SNP-08 §Expiration). */
+export const MAX_EXPIRATION = Number.MAX_SAFE_INTEGER;
+
+/** An `expiration` tag value: unix seconds as a decimal without leading zeros, at most {@link MAX_EXPIRATION}; else undefined. */
+export function parseExpiration(s: string | undefined): number | undefined {
+  if (s === undefined || !isDecimal(s)) return undefined;
+  const n = Number(s);
+  return n <= MAX_EXPIRATION ? n : undefined; // a decimal above 2^53 − 1 reads as at least 2^53
+}
+
 /** An ask's tags (SNP-08 §The ask). */
 export interface Ask {
   /** Ask id: 64 lowercase hex. */
@@ -73,7 +83,8 @@ export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask
   const exp = one("expiration");
   const b = one("b");
   if (typeof d !== "string" || !isLowerHexOf(d, 32)) return bad;
-  if (typeof exp !== "string" || !isDecimal(exp) || !Number.isSafeInteger(Number(exp))) return bad;
+  const expiration = parseExpiration(exp ?? undefined);
+  if (expiration === undefined) return bad;
   if (typeof b !== "string" || !isLowerHex(b)) return bad;
   const relays = tagsNamed(r.tags, "relay").map((t) => t[0] ?? "");
   if (!relays.every(isWssUrl)) return bad;
@@ -90,7 +101,7 @@ export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask
     ok: true,
     ask: {
       d,
-      expiration: Number(exp),
+      expiration,
       b,
       relays,
       ...(wantZ ? { want: wantZ } : {}),
@@ -238,14 +249,15 @@ export function reportRequestTemplate(r: ReportRequest, createdAt: number): Even
   return t;
 }
 
-/** Reads a report request: one `expiration`, an optional `every` of at least 60, and no `e` (which marks a report). */
+/** Reads a report request: one valid `expiration` ({@link parseExpiration}), an optional `every` of at least 60, and no `e` (which marks a report). */
 export function parseReportRequest(r: { kind: number; tags: Tag[] }): ReportRequest | undefined {
   if (r.kind !== KIND_REPORT || tagsNamed(r.tags, "e").length > 0) return undefined;
   const exp = tagsNamed(r.tags, "expiration");
   const every = tagsNamed(r.tags, "every");
-  if (exp.length !== 1 || !isDecimal(exp[0]![0] ?? "") || every.length > 1) return undefined;
+  const expiration = exp.length === 1 ? parseExpiration(exp[0]![0]) : undefined;
+  if (expiration === undefined || every.length > 1) return undefined;
   if (every.length === 1 && (!isDecimal(every[0]![0] ?? "") || Number(every[0]![0]) < MIN_EVERY)) return undefined;
-  return { expiration: Number(exp[0]![0]), ...(every.length === 1 ? { every: Number(every[0]![0]) } : {}) };
+  return { expiration, ...(every.length === 1 ? { every: Number(every[0]![0]) } : {}) };
 }
 
 /** One worker in a report. */

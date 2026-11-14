@@ -7,7 +7,7 @@
 import { isLowerHexOf } from "../bytes.js";
 import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
-import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
+import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseExpiration, parseReportRequest } from "./rumors.js";
 
 /** A rig's configuration, set by its operator. */
 export interface RigConfig {
@@ -82,9 +82,8 @@ export class Rig {
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
     const d = tagsNamed(r.tags, "d")[0]?.[0];
     if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
-    const expRaw = tagsNamed(r.tags, "expiration")[0]?.[0];
-    const exp = expRaw !== undefined && /^(?:0|[1-9][0-9]*)$/.test(expRaw) ? Number(expRaw) : undefined;
-    if (exp === undefined || !Number.isSafeInteger(exp)) return out; // no valid expiration: nothing would bound keeping it, dropped
+    const exp = parseExpiration(tagsNamed(r.tags, "expiration")[0]?.[0]);
+    if (exp === undefined) return out; // no valid expiration: nothing would bound keeping it, dropped
     const vid = eventId(r);
     const key = `${r.pubkey}:${d}`;
     const a = this.asks.get(key);
@@ -207,9 +206,9 @@ export class Rig {
     return a ? this.status(a, a.version[1], "running") : undefined;
   }
 
-  /** Forgets final asks whose expiration has passed: the rig keeps each ask's state until its expiration. */
+  /** Forgets final asks whose expiration has come (at or before `now`): the rig keeps each ask's state until its expiration and may forget it from then on. */
   forget(now: number): void {
-    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && a.expiration < now) this.asks.delete(k);
+    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && a.expiration <= now) this.asks.delete(k);
   }
 
   private rank(a: Held): number {

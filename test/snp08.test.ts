@@ -17,8 +17,12 @@ import {
   reportRequestTemplate,
   reportTemplates,
   statusTemplate,
+  type Sealer,
+  secretKeySealer,
   unwrap,
+  unwrapWith,
   wrap,
+  wrapWith,
 } from "../src/snp08/index.js";
 import { NOW, SK, pk, sk, vector } from "./helpers.js";
 
@@ -41,7 +45,10 @@ describe("snp08 vectors", () => {
       if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
       else if (i.kind === "tick") got = rig.tick(i.now);
       else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
-      else got = rig.stop(i.owner, i.d, i.now);
+      else if (i.kind === "forget") {
+        rig.forget(i.now);
+        got = [];
+      } else got = rig.stop(i.owner, i.d, i.now);
       // the vectors write progress as [notes, Z-bit]
       const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
       expect(got.map(asVector), s.case).toEqual(s.expect);
@@ -73,6 +80,7 @@ describe("snp08 ask rumors", () => {
     ["two d", [...base, ["d", D("b")]]],
     ["no expiration", [base[0]!, base[2]!]],
     ["expiration not decimal", [base[0]!, ["expiration", "soon"], base[2]!]],
+    ["expiration 2^53", [base[0]!, ["expiration", "9007199254740992"], base[2]!]],
     ["no b", base.slice(0, 2)],
     ["b uppercase", [...base.slice(0, 2), ["b", "AB"]]],
     ["relay not wss", [...base, ["relay", "http://r.example"]]],
@@ -227,7 +235,7 @@ describe("snp08 rig", () => {
     rig.forget(NOW + 49);
     expect(rig.get(A, D("a"))).toMatchObject({ state: "refused", expiration: NOW + 50 });
     expect(rig.ask(ask(A, NOW + 1, D("a")), NOW + 1)).toEqual(first);
-    rig.forget(NOW + 51);
+    rig.forget(NOW + 50);
     expect(rig.get(A, D("a"))).toBeUndefined();
   });
 
@@ -318,7 +326,7 @@ describe("snp08 rig", () => {
     rig.tick(NOW + 10);
     rig.forget(NOW + 9);
     expect(rig.get(A, D("a"))).toBeDefined();
-    rig.forget(NOW + 11);
+    rig.forget(NOW + 10);
     expect(rig.get(A, D("a"))).toBeUndefined();
     expect(() => new Rig({ owners: new Map(), algorithms: [], defaultZ: "x" })).toThrow(TypeError);
   });
@@ -439,6 +447,8 @@ describe("snp08 status and report rumors", () => {
     expect(parseReportRequest(reportRequestTemplate({ expiration: NOW }, NOW))).toEqual({ expiration: NOW });
     expect(() => reportRequestTemplate({ expiration: NOW, every: 59 }, NOW)).toThrow(TypeError);
     expect(parseReportRequest({ kind: 1730, tags: [] })).toBeUndefined();
+    expect(parseReportRequest({ kind: 1730, tags: [["expiration", "9007199254740991"]] })).toEqual({ expiration: 9007199254740991 });
+    expect(parseReportRequest({ kind: 1730, tags: [["expiration", "9007199254740992"]] })).toBeUndefined();
     expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["e", "x"]] })).toBeUndefined();
     expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["every", "60"], ["every", "61"]] })).toBeUndefined();
   });
@@ -503,7 +513,8 @@ describe("snp08 gift wraps", () => {
 
   it("drops a wrap for someone else, a bad wrap, and a seal whose author differs from the rumor's", () => {
     const w = wrap(tpl, sk(SK.ALICE), B, { now: NOW });
-    expect(unwrap(w, sk(SK.CAROL))).toEqual({ ok: false, reason: "decrypt" });
+    expect(unwrap(w, sk(SK.CAROL))).toEqual({ ok: false, reason: "wrap" }); // its p tag names Bob
+    expect(unwrap({ ...signEvent({ ...w, tags: [["p", pk(SK.CAROL)]] }, sk(0x99n)) }, sk(SK.CAROL))).toMatchObject({ ok: false, reason: "decrypt" });
     expect(unwrap({ ...w, sig: "00".repeat(64) }, sk(SK.BOB))).toEqual({ ok: false, reason: "wrap" });
     // Mallory seals a rumor claiming Alice as its author
     const rumorA = makeRumor(tpl, A);
@@ -520,6 +531,31 @@ describe("snp08 gift wraps", () => {
     const seal3 = signEvent({ kind: 13, created_at: NOW, tags: [], content: encrypt(JSON.stringify(badRumor), getConversationKey(sk(SK.ALICE), B)) }, sk(SK.ALICE));
     const w3 = signEvent({ kind: 1059, created_at: NOW, tags: [["p", B]], content: encrypt(JSON.stringify(seal3), getConversationKey(eph, B)) }, eph);
     expect(unwrap(w3, sk(SK.BOB))).toEqual({ ok: false, reason: "rumor" });
+  });
+
+  it("wraps and unwraps with a Sealer that never shows its secret, both ways with the secret-key functions", async () => {
+    let locked = false;
+    const keyring = (secret: Uint8Array): Sealer => {
+      const inner = secretKeySealer(secret);
+      const gate = <T>(f: () => Promise<T>) => (locked ? Promise.reject(new Error("key locked")) : f());
+      return {
+        getPublicKey: () => inner.getPublicKey(),
+        signEvent: (t) => gate(() => inner.signEvent(t)),
+        nip44Encrypt: (p, x) => gate(() => inner.nip44Encrypt(p, x)),
+        nip44Decrypt: (p, x) => gate(() => inner.nip44Decrypt(p, x)),
+      };
+    };
+    const alice = keyring(sk(SK.ALICE));
+    const bob = keyring(sk(SK.BOB));
+    const w = await wrapWith(tpl, alice, B, { expiration: NOW + 60, now: NOW });
+    expect(w.tags).toEqual([["p", B], ["expiration", String(NOW + 60)]]);
+    expect(unwrap(w, sk(SK.BOB))).toMatchObject({ ok: true, rumor: { pubkey: A, tags: tpl.tags } });
+    expect(await unwrapWith(wrap(tpl, sk(SK.ALICE), B), bob)).toMatchObject({ ok: true, rumor: { pubkey: A, tags: tpl.tags } });
+    expect(await unwrapWith(w, alice)).toEqual({ ok: false, reason: "wrap" });
+    await expect(wrapWith(tpl, alice, "zz")).rejects.toThrow(TypeError);
+    locked = true;
+    expect(await unwrapWith(w, bob)).toMatchObject({ ok: false, reason: "decrypt", cause: new Error("key locked") });
+    await expect(wrapWith(tpl, alice, B)).rejects.toThrow("key locked");
   });
 
   it("inbox relays", () => {

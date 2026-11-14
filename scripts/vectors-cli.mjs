@@ -352,7 +352,10 @@ function runRig(cfg, steps) {
       else if (i.kind === "tick") got = rig.tick(i.now);
       else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
       else if (i.kind === "stop") got = rig.stop(i.owner, i.d, i.now);
-      else if (i.kind === "progress") {
+      else if (i.kind === "forget") {
+        rig.forget(i.now);
+        got = [];
+      } else if (i.kind === "progress") {
         const st = rig.progressStatus();
         got = st ? [st] : [];
       } else throw new Error(`${s.case}: input kind ${i.kind}`);
@@ -453,6 +456,8 @@ async function extraCase(c) {
     }
     case "status":
       return { valid: snp08.parseStatus(c.rumor) !== undefined };
+    case "report_request":
+      return { valid: snp08.parseReportRequest(c.rumor) !== undefined };
     case "rig":
       return { steps: runRig(c.rig, c.steps) };
     case "invoice": {

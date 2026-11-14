@@ -7,7 +7,7 @@
 import { randomBytes } from "@noble/hashes/utils.js";
 import { decrypt, encrypt, getConversationKey } from "nostr-tools/nip44";
 import { isLowerHexOf } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isEventShape, isWssUrl, makeRumor, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isEventShape, isWssUrl, isXOnlyHex, makeRumor, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
 import type { Filter } from "../snp01/index.js";
 
 /** The seal kind. */
@@ -19,6 +19,33 @@ export const KIND_INBOX_RELAYS = 10050;
 /** How far NIP-59 timestamps are moved into the past, at most, in seconds (two days). */
 export const TWEAK = 2 * 24 * 60 * 60;
 
+/**
+ * A key that signs and holds NIP-44 v2 conversations: what a gift wrap needs of its sender (to seal) and of its
+ * recipient (to open). The shape of nostr-tools' `Signer` with NIP-46's `nip44Encrypt` / `nip44Decrypt`, so a
+ * NIP-46 `BunkerSigner` is one and the secret never has to leave it; {@link secretKeySealer} is one for a plain key.
+ */
+export interface Sealer {
+  /** The key's x-only public key, 64 lowercase hex. */
+  getPublicKey(): Promise<string>;
+  /** Signs a template with the key. */
+  signEvent(template: EventTemplate): Promise<NostrEvent>;
+  /** Encrypts `plaintext` for `peer` under the NIP-44 v2 conversation key of this key and `peer`'s. */
+  nip44Encrypt(peer: string, plaintext: string): Promise<string>;
+  /** Opens a NIP-44 v2 payload `peer` sent to this key. */
+  nip44Decrypt(peer: string, ciphertext: string): Promise<string>;
+}
+
+/** The {@link Sealer} of a 32-byte secret key, for tests and simple callers. */
+export function secretKeySealer(secretKey: Uint8Array): Sealer {
+  const pubkey = getPublicKey(secretKey);
+  return {
+    getPublicKey: async () => pubkey,
+    signEvent: async (t) => signEvent(t, secretKey),
+    nip44Encrypt: async (peer, plaintext) => encrypt(plaintext, getConversationKey(secretKey, peer)),
+    nip44Decrypt: async (peer, ciphertext) => decrypt(ciphertext, getConversationKey(secretKey, peer)),
+  };
+}
+
 /** Options of a wrap. */
 export interface WrapOptions {
   /** NIP-40 expiration put on the wrap, so relays drop it once expired. */
@@ -29,52 +56,128 @@ export interface WrapOptions {
   readonly random?: (n: number) => Uint8Array;
 }
 
-/** Seals a rumor from `senderKey` to `recipient` and gift-wraps it under a one-time key. */
-export function wrap(template: EventTemplate, senderKey: Uint8Array, recipient: string, opts: WrapOptions = {}): NostrEvent {
+/** A NIP-59 timestamp source: up to {@link TWEAK} seconds before `opts.now`. */
+function pastTimes(opts: WrapOptions): { random: (n: number) => Uint8Array; past: () => number } {
   const random = opts.random ?? randomBytes;
   const now = opts.now ?? Math.floor(Date.now() / 1000);
-  const past = () => {
+  return { random, past: () => {
     const r = random(3);
     return now - (((r[0]! << 16) | (r[1]! << 8) | r[2]!) % TWEAK);
-  };
-  const rumor = makeRumor(template, getPublicKey(senderKey));
-  const seal = signEvent(
-    { kind: KIND_SEAL, created_at: past(), tags: [], content: encrypt(JSON.stringify(rumor), getConversationKey(senderKey, recipient), random(32)) },
-    senderKey,
-  );
+  } };
+}
+
+/** Gift-wraps a signed seal for `recipient` under a one-time key. */
+function giftWrap(seal: NostrEvent, recipient: string, opts: WrapOptions, random: (n: number) => Uint8Array, past: () => number): NostrEvent {
   const ephemeral = random(32);
   const tags = [["p", recipient]];
   if (opts.expiration !== undefined) tags.push(["expiration", String(opts.expiration)]);
   return signEvent({ kind: KIND_GIFT_WRAP, created_at: past(), tags, content: encrypt(JSON.stringify(seal), getConversationKey(ephemeral, recipient), random(32)) }, ephemeral);
 }
 
+/** Seals a rumor from `senderKey` to `recipient` and gift-wraps it under a one-time key. */
+export function wrap(template: EventTemplate, senderKey: Uint8Array, recipient: string, opts: WrapOptions = {}): NostrEvent {
+  if (!isXOnlyHex(recipient)) throw new TypeError("recipient is not an x-only key");
+  const { random, past } = pastTimes(opts);
+  const rumor = makeRumor(template, getPublicKey(senderKey));
+  const seal = signEvent(
+    { kind: KIND_SEAL, created_at: past(), tags: [], content: encrypt(JSON.stringify(rumor), getConversationKey(senderKey, recipient), random(32)) },
+    senderKey,
+  );
+  return giftWrap(seal, recipient, opts, random, past);
+}
+
+/** {@link wrap} with a {@link Sealer}: the rumor is the sender's, sealed and signed by it. A sender's failure rejects. */
+export async function wrapWith(template: EventTemplate, sender: Sealer, recipient: string, opts: WrapOptions = {}): Promise<NostrEvent> {
+  if (!isXOnlyHex(recipient)) throw new TypeError("recipient is not an x-only key");
+  const { random, past } = pastTimes(opts);
+  const rumor = makeRumor(template, await sender.getPublicKey());
+  const seal = await sender.signEvent({ kind: KIND_SEAL, created_at: past(), tags: [], content: await sender.nip44Encrypt(recipient, JSON.stringify(rumor)) });
+  return giftWrap(seal, recipient, opts, random, past);
+}
+
 /** Why a wrap is dropped. */
 export type UnwrapFailure = "wrap" | "decrypt" | "seal" | "rumor" | "author";
 
-/**
- * Opens a gift wrap with the recipient's key: the wrap and the seal must verify, the rumor must be well-shaped with
- * its id, and the seal's `pubkey` must equal the rumor's — otherwise the message is dropped.
- */
-export function unwrap(w: unknown, recipientKey: Uint8Array): { ok: true; rumor: Rumor } | { ok: false; reason: UnwrapFailure } {
-  if (!verifyEvent(w) || w.kind !== KIND_GIFT_WRAP) return { ok: false, reason: "wrap" };
+/** The outcome of opening a wrap; a `decrypt` failure carries what the decryption threw. */
+export type Unwrapped = { ok: true; rumor: Rumor } | { ok: false; reason: UnwrapFailure; cause?: unknown };
+
+/** A wrap is a verified `kind:1059` naming `recipient` in a `p` tag. */
+function isWrapFor(w: unknown, recipient: string): w is NostrEvent {
+  return verifyEvent(w) && w.kind === KIND_GIFT_WRAP && tagsNamed(w.tags, "p").some((t) => t[0] === recipient);
+}
+
+/** Reads the seal out of the decrypted wrap content. */
+function readSeal(json: string): NostrEvent | undefined {
   let seal: unknown;
+  try {
+    seal = JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+  return verifyEvent(seal) && seal.kind === KIND_SEAL ? seal : undefined;
+}
+
+/** Checks the decrypted rumor against its seal: well-shaped with its id, and authored by the seal's key. */
+function readRumor(json: string, seal: NostrEvent): Unwrapped {
   let rumor: unknown;
   try {
-    seal = JSON.parse(decrypt(w.content, getConversationKey(recipientKey, w.pubkey)));
+    rumor = JSON.parse(json);
   } catch {
-    return { ok: false, reason: "decrypt" };
-  }
-  if (!verifyEvent(seal) || seal.kind !== KIND_SEAL) return { ok: false, reason: "seal" };
-  try {
-    rumor = JSON.parse(decrypt(seal.content, getConversationKey(recipientKey, seal.pubkey)));
-  } catch {
-    return { ok: false, reason: "decrypt" };
+    return { ok: false, reason: "rumor" };
   }
   if (!isEventShape(rumor)) return { ok: false, reason: "rumor" };
   const r = rumor as Rumor;
   if (!isLowerHexOf(r.pubkey, 32) || r.id !== eventId(r)) return { ok: false, reason: "rumor" };
   if (r.pubkey !== seal.pubkey) return { ok: false, reason: "author" };
   return { ok: true, rumor: { kind: r.kind, created_at: r.created_at, tags: r.tags, content: r.content, pubkey: r.pubkey, id: r.id } };
+}
+
+/** The synchronous {@link unwrap} over a decryption with the recipient's key. */
+function openWith(w: unknown, pubkey: string, open: (peer: string, ciphertext: string) => string): Unwrapped {
+  if (!isWrapFor(w, pubkey)) return { ok: false, reason: "wrap" };
+  let sealJson: string;
+  try {
+    sealJson = open(w.pubkey, w.content);
+  } catch (cause) {
+    return { ok: false, reason: "decrypt", cause };
+  }
+  const seal = readSeal(sealJson);
+  if (!seal) return { ok: false, reason: "seal" };
+  let rumorJson: string;
+  try {
+    rumorJson = open(seal.pubkey, seal.content);
+  } catch (cause) {
+    return { ok: false, reason: "decrypt", cause };
+  }
+  return readRumor(rumorJson, seal);
+}
+
+/**
+ * Opens a gift wrap with the recipient's key: the wrap must verify and name the recipient in a `p` tag, the seal
+ * must verify, the rumor must be well-shaped with its id, and the seal's `pubkey` must equal the rumor's —
+ * otherwise the message is dropped.
+ */
+export function unwrap(w: unknown, recipientKey: Uint8Array): Unwrapped {
+  return openWith(w, getPublicKey(recipientKey), (peer, c) => decrypt(c, getConversationKey(recipientKey, peer)));
+}
+
+/** {@link unwrap} with a {@link Sealer}; a failure of the recipient's decryption (such as a locked key) is a `decrypt` failure with its cause. */
+export async function unwrapWith(w: unknown, recipient: Sealer): Promise<Unwrapped> {
+  const pubkey = await recipient.getPublicKey();
+  if (!isWrapFor(w, pubkey)) return { ok: false, reason: "wrap" };
+  let sealJson: string;
+  try {
+    sealJson = await recipient.nip44Decrypt(w.pubkey, w.content);
+  } catch (cause) {
+    return { ok: false, reason: "decrypt", cause };
+  }
+  const seal = readSeal(sealJson);
+  if (!seal) return { ok: false, reason: "seal" };
+  try {
+    return readRumor(await recipient.nip44Decrypt(seal.pubkey, seal.content), seal);
+  } catch (cause) {
+    return { ok: false, reason: "decrypt", cause };
+  }
 }
 
 /** The query for a key's inbox relay list. */

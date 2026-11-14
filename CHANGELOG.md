@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-11-14
+
+Follows snps SNP-08 expiration bound and forgetting (M6.4; `vectors/snp08.json` updated), and gift wraps over a key
+that keeps its secret (M6.5). Byte-identical outcomes with go-sharenote on every vector file and its
+`scripts/parity/extra.json`.
+
+### Added
+
+- `snp08.Sealer` — nostr-tools' `Signer` shape with NIP-46's `nip44Encrypt` / `nip44Decrypt`, so a `BunkerSigner`
+  is one; `snp08.wrapWith(template, sender, recipient, opts)` and `snp08.unwrapWith(wrap, recipient)` (async);
+  `snp08.secretKeySealer(secretKey)`. `snp08.Unwrapped`: a `decrypt` failure carries its `cause` (such as a locked
+  key).
+- `snp08.MAX_EXPIRATION` (2^53 − 1) and `snp08.parseExpiration`.
+- `scripts/vectors-cli.mjs`: the `forget` rig step and the `report_request` case kind.
+
+### Changed
+
+- `snp08.parseReportRequest` rejects an `expiration` above 2^53 − 1, as `parseAsk` and `Rig.ask` already did
+  (SNP-08 §Expiration).
+- `snp08.Rig.forget` forgets a final ask once its expiration has come (expiration ≤ now); it waited one second more.
+- `snp08.unwrap` requires the wrap's `p` tag to name the recipient (`reason: "wrap"`; a wrap for someone else was a
+  `decrypt` failure), and `wrap` throws a `TypeError` for a recipient that is not an x-only key.
+
 ## [3.3.0] - 2026-11-14
 
 Follows snps SNP-08 progress and expiration (M6.3, from hashub's asks engine; `vectors/snp08.json` updated).
