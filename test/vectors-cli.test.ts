@@ -120,6 +120,12 @@ describe("parity CLI over the vectors", () => {
       ),
     );
     expect(got.binding).toBe(want.binding.hex);
+    expect(want.no_price.calls.length).toBeGreaterThan(0);
+    expect(got.no_price).toEqual({
+      status: want.no_price.status,
+      mcp: want.no_price.mcp,
+      calls: want.no_price.calls.map((c: { case: string; status: number; price_header: string | null }) => ({ case: c.case, status: c.status, price_header: c.price_header })),
+    });
   });
 
   it("an extra.json of each kind", () => {
@@ -138,6 +144,7 @@ describe("parity CLI over the vectors", () => {
           { case: "price", kind: "price", header: ["g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16;size=256"] },
           { case: "epochs", kind: "epochs", e0: 0, period: 1, steps: [{ now: 2 ** 32 - 2 }, { now: 2 ** 32 }, { recover: 2 ** 32 - 2 }, { recover: 1 }] },
           { case: "no schedule", kind: "epochs", e0: -1, period: 1, steps: [{ now: 0 }] },
+          { case: "no price", kind: "mcp_error", error: { code: 503, message: "Service Unavailable" } },
         ],
       }),
     );
@@ -177,6 +184,7 @@ describe("parity CLI over the vectors", () => {
         ],
       },
       { case: "no schedule", kind: "epochs", valid: false, steps: [] },
+      { case: "no price", kind: "mcp_error", no_price: true, valid: false },
     ]);
   });
 

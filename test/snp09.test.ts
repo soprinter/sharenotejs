@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { fromHex, toHex } from "../src/bytes.js";
 import { signEvent } from "../src/nostr.js";
-import { decodeRecord, encodeRecord, mineRecord } from "../src/snp01/index.js";
+import { decodeRecord, encodeRecord, mineRecord, parseZBit } from "../src/snp01/index.js";
 import {
   type PriceList,
   type SessionStore,
@@ -11,14 +11,17 @@ import {
   MAX_NUMBER,
   MAX_SESSION,
   MemorySpentSet,
+  NO_PRICE_STATUS,
   answerCall,
   callerProofHeader,
   callerProofTemplate,
   checkPayment,
   formatPaymentHeader,
   formatPriceHeader,
+  isMcpNoPriceError,
   isSessionToken,
   listElements,
+  mcpNoPriceError,
   mcpPaymentError,
   mcpPaymentMeta,
   mcpPaymentNotes,
@@ -448,6 +451,56 @@ describe("snp09 sessions", () => {
     expect(isSessionToken("abc~!")).toBe(true);
     expect(isSessionToken("a b")).toBe(false);
     expect(isSessionToken("")).toBe(false);
+  });
+});
+
+describe("snp09 no price", () => {
+  it("past the last epoch every call a session does not cover gets 503, paid or not; nothing is spent", async () => {
+    const clock = new EpochClock({ e0: 0, period: 1 });
+    expect(() => clock.advertised(EPOCH_LIMIT)).toThrow(EpochRangeError);
+    const spent = new MemorySpentSet();
+    const tokens = new Map([["live", NOW + 60], ["old", NOW]]);
+    const sessions: SessionStore = { issue: () => "x", valid: (t, now) => (tokens.get(t) ?? 0) > now };
+    const base = { prices: null, origin: ORIGIN, epochs: [], spent, sessions, now: NOW };
+    const n = toHex(mine(12, 7, 13n * 10n ** 6n));
+    expect(await answerCall({ ...base, notes: [] })).toEqual({ status: NO_PRICE_STATUS });
+    expect(await answerCall({ ...base, notes: [n] })).toEqual({ status: 503 });
+    expect(await answerCall({ ...base, notes: [n], session: "old" })).toEqual({ status: 503 });
+    expect(await answerCall({ ...base, notes: [], session: "nope" })).toEqual({ status: 503 });
+    expect(await answerCall({ ...base, notes: [n], session: "live" })).toEqual({ status: 200 });
+    expect(await answerCall({ ...base, notes: [], session: "live", sessions: undefined })).toEqual({ status: 503 });
+    expect(spent.size).toBe(0);
+    expect(await answerCall({ ...base, prices: list, epochs: [7, 6], notes: [n] })).toMatchObject({ status: 200 });
+  });
+
+  it("no_price vectors: calls on one clock", async () => {
+    const np = V.no_price;
+    expect(np.status).toBe(NO_PRICE_STATUS);
+    expect(mcpNoPriceError()).toEqual(np.mcp);
+    const clock = new EpochClock({ e0: np.e0, period: np.period });
+    const spent = new MemorySpentSet();
+    for (const c of np.calls) {
+      let prices: PriceList | null = null;
+      let epochs: number[] = [];
+      try {
+        const { epoch, until } = clock.advertised(c.now);
+        epochs = clock.accepted(c.now);
+        prices = { prices: [{ g: np.price.g, z: parseZBit(np.price.z)! }], service: { epoch, until, period: np.period, max: np.price.max } };
+      } catch (e) {
+        if (!(e instanceof EpochRangeError)) throw e;
+      }
+      const a = await answerCall({ prices, origin: ORIGIN, epochs, spent, notes: c.notes, now: c.now });
+      expect(a.status, c.case).toBe(c.status);
+      expect(a.status === 402 && prices ? formatPriceHeader(prices) : null, c.case).toBe(c.price_header);
+    }
+  });
+
+  it("the MCP 503 error, recognised by its code", () => {
+    expect(mcpNoPriceError()).toEqual({ code: 503, message: "Service Unavailable" });
+    expect(isMcpNoPriceError(JSON.parse(JSON.stringify(mcpNoPriceError())))).toBe(true);
+    expect(isMcpNoPriceError({ code: 503, message: "x", data: {} })).toBe(true);
+    for (const e of [{ code: "503" }, { code: 402 }, {}, null, 503, "x"]) expect(isMcpNoPriceError(e)).toBe(false);
+    expect(parseMcpPaymentError(mcpNoPriceError())).toBeUndefined();
   });
 });
 

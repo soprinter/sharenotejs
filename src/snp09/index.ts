@@ -538,33 +538,48 @@ export interface SessionStore {
 }
 
 /** A charged call as the service sees it. */
-export interface ChargedCall extends Omit<PaymentContext, "notes"> {
+export interface ChargedCall extends Omit<PaymentContext, "notes" | "prices"> {
   readonly notes: readonly string[];
+  /**
+   * The prices to quote; `null` when the service has no price — no epoch left to advertise ({@link EpochClock} threw
+   * {@link EpochRangeError}; `epochs` is then `[]`).
+   */
+  readonly prices: PriceList | null;
   /** The `Sharenote-Session` token the call carries. */
   readonly session?: string;
   readonly sessions?: SessionStore;
   readonly now: number;
 }
 
-/** The answer to a charged call: serve (with a new session token, when one was bought), or `402`. */
+/** HTTP status of a service with no price: `503 Service Unavailable`, without `Sharenote-Price` (SNP-09 §Epochs). */
+export const NO_PRICE_STATUS = 503;
+
+/**
+ * The answer to a charged call: serve (with a new session token, when one was bought), `402`, or `503` — the service
+ * has no price, so the answer carries no `Sharenote-Price` and nothing is spent.
+ */
 export type CallAnswer =
   | { readonly status: 200; readonly session?: string; readonly payment?: PaymentResult }
-  | { readonly status: 402; readonly error?: SharenoteError; readonly payment?: PaymentResult };
+  | { readonly status: 402; readonly error?: SharenoteError; readonly payment?: PaymentResult }
+  | { readonly status: typeof NO_PRICE_STATUS };
 
 /**
  * Answers a charged call (SNP-09 §Sessions, §Service checks): a valid token is served and its notes are ignored,
  * not spent; otherwise notes go through the service checks, and a successful payment buys a session when the
  * service sells them; with no notes, an expired or unknown token gets `session`, and no token gets the price.
+ * Without a price (`prices` null, SNP-09 §Epochs), a call a valid token does not cover gets `503`, paid or not.
  * Throws a `RangeError` for a `session` that is not an integer from 1 to {@link MAX_SESSION}.
  */
 export async function answerCall(c: ChargedCall): Promise<CallAnswer> {
-  const sessionTerms = c.prices.service.session;
+  const sessionTerms = c.prices?.service.session;
   if (sessionTerms !== undefined && !(Number.isInteger(sessionTerms) && sessionTerms >= 1 && sessionTerms <= MAX_SESSION))
     throw new RangeError(`session is an integer from 1 to ${MAX_SESSION}: ${sessionTerms}`);
-  if (c.session !== undefined && sessionTerms !== undefined && c.sessions && isSessionToken(c.session) && (await c.sessions.valid(c.session, c.now)))
+  const sells = sessionTerms !== undefined || c.prices === null;
+  if (c.session !== undefined && sells && c.sessions && isSessionToken(c.session) && (await c.sessions.valid(c.session, c.now)))
     return { status: 200 };
+  if (c.prices === null) return { status: NO_PRICE_STATUS };
   if (c.notes.length === 0) return c.session !== undefined ? { status: 402, error: "session" } : { status: 402 };
-  const payment = await checkPayment(c);
+  const payment = await checkPayment({ ...c, prices: c.prices });
   if (!payment.ok) return { status: 402, error: payment.error, payment };
   if (sessionTerms !== undefined && c.sessions) return { status: 200, session: await c.sessions.issue(c.now + sessionTerms), payment };
   return { status: 200, payment };
@@ -603,6 +618,22 @@ export function mcpPaymentError(origin: string, list: PriceList, error?: Shareno
     ...(sizeOf(s) !== MIN_SIZE ? { size: sizeOf(s) } : {}),
   }));
   return { code: 402, message: "Payment Required", data: { origin, prices, ...(error ? { error } : {}) } };
+}
+
+/** The JSON-RPC error of a service with no price (SNP-09 §Epochs): code and message, without `data`. */
+export interface McpNoPriceError {
+  readonly code: 503;
+  readonly message: "Service Unavailable";
+}
+
+/** The MCP `503` error of a service with no price. */
+export function mcpNoPriceError(): McpNoPriceError {
+  return { code: 503, message: "Service Unavailable" };
+}
+
+/** Whether a JSON-RPC error is the `503` of a service with no price (by its code): the client does not pay. */
+export function isMcpNoPriceError(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === 503;
 }
 
 /** Reads an MCP `402` error's prices back into a price list, through the same rules as the header. */

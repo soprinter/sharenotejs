@@ -443,6 +443,27 @@ function scheduleEdge(c) {
   return { case: c.case, valid, advertised };
 }
 
+/** A service past its last epoch: calls in order on one clock and spent-set; no epoch to advertise gives prices null, so 503. */
+async function noPrice(np, origin) {
+  const clock = new snp09.EpochClock({ e0: np.e0, period: np.period });
+  const spent = new snp09.MemorySpentSet();
+  const calls = [];
+  for (const c of np.calls) {
+    let prices = null;
+    let epochs = [];
+    try {
+      const { epoch, until } = clock.advertised(c.now);
+      epochs = clock.accepted(c.now);
+      prices = { prices: [{ g: np.price.g, z: mustZ(np.price.z) }], service: { epoch, until, period: np.period, max: np.price.max } };
+    } catch (e) {
+      if (!(e instanceof snp09.EpochRangeError)) throw e;
+    }
+    const a = await snp09.answerCall({ prices, origin, epochs, spent, notes: c.notes, now: c.now });
+    calls.push({ case: c.case, status: a.status, price_header: a.status === 402 ? snp09.formatPriceHeader(prices) : null });
+  }
+  return { status: snp09.NO_PRICE_STATUS, mcp: snp09.mcpNoPriceError(), calls: list(calls) };
+}
+
 async function snp09File(v) {
   const l = mustPrice(v.price_header);
   const price = { ...priceOut(l), header: snp09.formatPriceHeader(l) };
@@ -460,6 +481,7 @@ async function snp09File(v) {
     binding: toHex(snp09.paymentBinding(v.binding.origin, v.binding.epoch)),
     origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
     payments: list(payments),
+    no_price: await noPrice(v.no_price, v.origin),
   };
 }
 
@@ -525,6 +547,8 @@ async function extraCase(c) {
       const clock = new snp09.EpochClock({ e0: c.e0, period: c.period });
       return { valid: true, steps: c.steps.map((st) => epochStep(clock, st)) };
     }
+    case "mcp_error":
+      return { no_price: snp09.isMcpNoPriceError(c.error), valid: snp09.parseMcpPaymentError(c.error) !== undefined };
     case "unpaid": {
       const l = mustPrice(c.price_header);
       const r = await payOutcome(l, c.origin, l.service.epoch, [], new snp09.MemorySpentSet());
