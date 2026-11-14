@@ -6,6 +6,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-11-14
+
+Follows snps SNP-05's receipt `closed` and late notes (M10.6; `vectors/snp05.json` gains `relay_shown_at`, `cutoffs`
+and `malformed`): a receipt of an offer without `closes` may say when the issuer stopped counting, and a note left
+out is an omission only when shown on the offer's relays before the receipt's cutoff. Byte-identical outcomes with
+go-sharenote 3.1.0 and sharenotelib 6.1.0 on every vector file and go-sharenote's `scripts/parity/extra.json`.
+
+### Added
+
+- `snp05.Receipt.closed` (`closed`, Unix seconds) and `MAX_CLOSED` ($2^{53}-1$); `receiptTemplate(offer, counted,
+  createdAt, closed?)` writes it as the last tag, and throws for an offer with `closes` or a value out of range.
+  `parseReceipt` reads it and refuses (reason `"closed"`) a `closed` repeated, without a value, not a decimal
+  without leading zeros of at most `MAX_CLOSED`, or on an offer with `closes`.
+- `snp05.cutoff(offer, receipt)`: the offer's `closes`, else the receipt's `closed`, never later than its
+  `created_at`.
+- `snp05.FoundNote` (`record`, `shown`): `AuditInput.records` takes a record or a `FoundNote` — `shown` the earliest
+  time the auditor knows the note was on one of the offer's relays; a note found several times counts by its
+  earliest.
+- The `late` finding (`FINDING_KIND.late` = `"late"`) and `Audit.late`.
+- `scripts/vectors-cli.mjs`: the `cutoffs` and `malformed` outcomes of `snp05.json`; `receipts` audited with
+  `relay_shown_at`.
+
+### Changed
+
+- `snp05.audit`: an unlisted note that answers the offer is an `omission` only when its `shown` is before the
+  receipt's `cutoff`; otherwise — at or after it, or unknown (a bare record) — it is `late`. Before, every such note
+  was an omission; callers that passed bare records now get `late`.
+
 ## [5.0.0] - 2026-11-14
 
 Follows snps SNP-06 over relays only and SNP-03 §Provider without `url` (M13.1; `vectors/snp06.json` rebuilt,

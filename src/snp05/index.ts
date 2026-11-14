@@ -14,6 +14,8 @@ import { type Contribution, type OfferEvent, answers, splitReward } from "../snp
 export const KIND_RECEIPT = 1727;
 /** The NIP-17 direct message kind a destination request and its answer use. */
 export const KIND_DM = 14;
+/** The largest `closed` value: a decimal without leading zeros, at most 2^53 − 1. */
+export const MAX_CLOSED = Number.MAX_SAFE_INTEGER;
 
 /** One `pay` tag: an identity's amount, its weight and its tie-breaker. */
 export interface PayLine {
@@ -32,26 +34,42 @@ export interface Receipt {
   readonly pay: readonly PayLine[];
   /** The `n` keys `<algorithm>:<H>`, in tag order, repeats kept. */
   readonly notes: readonly string[];
+  /** When the issuer stopped counting (`closed`), Unix seconds, for an offer without `closes`; absent when none. */
+  readonly closed?: number;
+}
+
+/**
+ * When the issuer stopped counting for a receipt (SNP-05 §The receipt): the offer's `closes`, else the receipt's
+ * `closed`, never later than its `created_at`, which is the cutoff when there is neither.
+ */
+export function cutoff(offer: OfferEvent, r: Receipt): number {
+  const at = offer.closes ?? r.closed;
+  return at === undefined ? r.event.created_at : Math.min(at, r.event.created_at);
 }
 
 /**
  * The unsigned receipt for an offer and the contributions the issuer counted: `reward` equal to the offer's, one
- * `pay` per identity with its share of the split, one `n` per counted note.
+ * `pay` per identity with its share of the split, one `n` per counted note, and — for an offer without `closes`,
+ * when given — `closed`, when counting stopped (the issuer SHOULD give it).
  */
-export function receiptTemplate(offer: OfferEvent, counted: ReadonlyMap<string, Contribution>, createdAt: number): EventTemplate {
+export function receiptTemplate(offer: OfferEvent, counted: ReadonlyMap<string, Contribution>, createdAt: number, closed?: number): EventTemplate {
   const shares = splitReward(offer, counted);
   if (!shares) throw new TypeError("a receipt needs an offer with a reward and at least one counted note");
+  if (closed !== undefined && (offer.closes !== undefined || !Number.isSafeInteger(closed) || closed < 0)) {
+    throw new TypeError("closed is a Unix time of at most 2^53 - 1, for an offer without closes only");
+  }
   const tags: Tag[] = [
     ["e", offer.event.id],
     ["reward", offer.reward!.amount.toString(), offer.reward!.unit],
   ];
   for (const c of counted.values()) tags.push(["pay", c.identity, shares.get(c.identity)!.toString(), c.weight.toString(), c.minH]);
   for (const c of counted.values()) for (const k of c.keys) tags.push(["n", k]);
+  if (closed !== undefined) tags.push(["closed", String(closed)]);
   return { kind: KIND_RECEIPT, created_at: createdAt, tags, content: "" };
 }
 
 /** Why a receipt is malformed (ignored by auditors). */
-export type MalformedReason = "signature" | "kind" | "issuer" | "content" | "offer" | "e" | "reward" | "pay" | "n";
+export type MalformedReason = "signature" | "kind" | "issuer" | "content" | "offer" | "e" | "reward" | "pay" | "n" | "closed";
 
 /** Whether `s` is a note key `<algorithm>:<H>`, `H` in 64 lowercase hex. */
 export function isNoteKey(s: string): boolean {
@@ -61,7 +79,9 @@ export function isNoteKey(s: string): boolean {
 
 /**
  * Parses a receipt for an offer (SNP-05 §The receipt). Malformed: not signed by the offer's issuer, non-empty
- * `content`, `e` not this valid offer with a `reward`, or a tag missing, repeated where unique, or not in form.
+ * `content`, `e` not this valid offer with a `reward`, a `closed` while the offer has `closes`, or a tag missing,
+ * repeated where unique, or not in form (`closed`: at most one, a decimal without leading zeros of at most
+ * {@link MAX_CLOSED}).
  */
 export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt: Receipt } | { ok: false; reason: MalformedReason } {
   const bad = (reason: MalformedReason) => ({ ok: false as const, reason });
@@ -88,7 +108,15 @@ export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt
   if (pay.length === 0) return bad("pay");
   const notes = tagsNamed(e.tags, "n").map((n) => n[0] ?? "");
   if (notes.length === 0 || !notes.every(isNoteKey)) return bad("n");
-  return { ok: true, receipt: { event: e, offerId: offer.event.id, reward: { amount: BigInt(ra), unit: ru }, pay, notes } };
+  const cl = tagsNamed(e.tags, "closed");
+  let closed: number | undefined;
+  if (cl.length > 0) {
+    const v = cl[0]![0];
+    if (offer.closes !== undefined || cl.length > 1 || v === undefined || !isDecimal(v) || v.length > 16 || Number(v) > MAX_CLOSED) return bad("closed");
+    closed = Number(v);
+  }
+  const receipt: Receipt = { event: e, offerId: offer.event.id, reward: { amount: BigInt(ra), unit: ru }, pay, notes };
+  return { ok: true, receipt: closed === undefined ? receipt : { ...receipt, closed } };
 }
 
 /** The query for an issuer's receipts on an offer. */
@@ -98,7 +126,7 @@ export function receiptsFilter(issuer: string, offerId: string): Filter {
 
 // ---------------------------------------------------------------------------------------------- audit
 
-/** An audit finding (SNP-05 §Auditing). All but `unverified` and `omission` make the receipt provably false. */
+/** An audit finding (SNP-05 §Auditing). All but `unverified`, `omission` and `late` make the receipt provably false. */
 export type Finding =
   /** `pay` amounts do not follow from the receipt's own weights (needs no notes) */
   | "amounts"
@@ -112,8 +140,10 @@ export type Finding =
   | "pay"
   /** a listed note is found nowhere: its weight cannot be checked */
   | "unverified"
-  /** a note that answers the offer is not listed */
-  | "omission";
+  /** a note that answers the offer, on its relays before the cutoff, is not listed */
+  | "omission"
+  /** a note that answers the offer, not known on its relays before the cutoff, is not listed */
+  | "late";
 
 /** Each finding as the spec names its kind (SNP-05 §Auditing); a duplicate key and a non-answering note both make the notes false. */
 export const FINDING_KIND: Readonly<Record<Finding, string>> = Object.freeze({
@@ -124,6 +154,7 @@ export const FINDING_KIND: Readonly<Record<Finding, string>> = Object.freeze({
   pay: "provably false: pay",
   unverified: "unverified",
   omission: "omission",
+  late: "late",
 });
 
 /** The distinct finding kinds of an audit, sorted; `["consistent"]` when it has none. */
@@ -138,21 +169,35 @@ export const PROVABLY_FALSE: ReadonlySet<Finding> = new Set(["amounts", "reward"
 /** The outcome of an audit. */
 export interface Audit {
   readonly findings: ReadonlySet<Finding>;
-  /** `consistent` with no findings; `false` with any provably false finding; else `unverified` or `omission`. */
+  /** Whether any finding proves the receipt false. */
   readonly provablyFalse: boolean;
-  /** Keys of answering notes the receipt leaves out. */
+  /** Keys of answering notes the receipt leaves out that were on the offer's relays before its cutoff. */
   readonly omitted: readonly string[];
+  /** Keys of answering notes the receipt leaves out that are not known on the offer's relays before its cutoff. */
+  readonly late: readonly string[];
   /** Listed keys found nowhere. */
   readonly missing: readonly string[];
   /** Listed keys whose note does not answer the offer. */
   readonly notAnswering: readonly string[];
 }
 
-/** What an auditor has: the notes from the offer's relays and those workers hold, and for `via` offers the events. */
+/**
+ * A note an auditor holds, with `shown`: the earliest time, Unix seconds, it knows the note was on one of the offer's
+ * relays (a relay's `OK` when it was published there, or a fetch from there); absent when it does not know.
+ */
+export interface FoundNote {
+  readonly record: Uint8Array;
+  readonly shown?: number;
+}
+
+/**
+ * What an auditor has: the notes from the offer's relays and those workers hold — a bare record is one shown at a
+ * time the auditor does not know — and for `via` offers the events.
+ */
 export interface AuditInput {
   readonly offer: OfferEvent;
   readonly receipt: Receipt;
-  readonly records: Iterable<Uint8Array>;
+  readonly records: Iterable<Uint8Array | FoundNote>;
   readonly events?: Iterable<NostrEvent>;
   readonly registry?: Registry;
 }
@@ -175,18 +220,25 @@ export function audit(input: AuditInput): Audit {
 
   const byId = new Map<string, NostrEvent>();
   for (const e of input.events ?? []) byId.set(e.id, e);
-  const pool = new Map<string, { answers: boolean; identity: string; weight: bigint; H: string }>();
-  for (const rec of input.records) {
+  const pool = new Map<string, { answers: boolean; identity: string; weight: bigint; H: string; shown?: number }>();
+  for (const found of input.records) {
+    const { record: rec, shown } = found instanceof Uint8Array ? { record: found, shown: undefined } : found;
     const v = verifyRecord(rec, reg);
     if (!v.hash || !v.fields) continue;
     const key = noteKey(v.fields.algorithm, v.hash);
-    if (pool.has(key)) continue;
+    const prev = pool.get(key);
+    const earliest = prev?.shown === undefined || (shown !== undefined && shown < prev.shown) ? shown : prev.shown;
+    if (prev) {
+      prev.shown = earliest;
+      continue;
+    }
     const a = answers(offer, rec, byId.get(toHex(v.fields.binding)), reg);
     pool.set(key, {
       answers: a.ok,
       identity: toHex(v.fields.identity),
       weight: weight(v.fields.zbit),
       H: key.slice(key.lastIndexOf(":") + 1),
+      shown: earliest,
     });
   }
 
@@ -209,9 +261,13 @@ export function audit(input: AuditInput): Audit {
       });
     if (!matches) findings.add("pay");
   }
-  const omitted = [...pool].filter(([k, n]) => n.answers && !listed.has(k)).map(([k]) => k);
+  const cut = cutoff(offer, receipt);
+  const left = [...pool].filter(([k, n]) => n.answers && !listed.has(k));
+  const omitted = left.filter(([, n]) => n.shown !== undefined && n.shown < cut).map(([k]) => k);
+  const late = left.filter(([, n]) => n.shown === undefined || n.shown >= cut).map(([k]) => k);
   if (omitted.length > 0) findings.add("omission");
-  return { findings, provablyFalse: [...findings].some((f) => PROVABLY_FALSE.has(f)), omitted, missing, notAnswering };
+  if (late.length > 0) findings.add("late");
+  return { findings, provablyFalse: [...findings].some((f) => PROVABLY_FALSE.has(f)), omitted, late, missing, notAnswering };
 }
 
 /**

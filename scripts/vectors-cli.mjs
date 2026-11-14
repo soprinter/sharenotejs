@@ -248,14 +248,24 @@ function snp04File(v) {
 
 function snp05File(v) {
   const o = mustOffer(v.offer);
-  const relay = v.relay_notes.map(fromHex);
-  const receipt = (ev, name) => {
-    const r = snp05.parseReceipt(ev, o);
+  const foundAt = (shown) => {
+    if (shown.length !== v.relay_notes.length) throw new Error(`${shown.length} shown times for ${v.relay_notes.length} relay notes`);
+    return v.relay_notes.map((h, i) => (shown[i] === null ? fromHex(h) : { record: fromHex(h), shown: shown[i] }));
+  };
+  const relay = foundAt(v.relay_shown_at);
+  const receipt = (ev, name, of = o) => {
+    const r = snp05.parseReceipt(ev, of);
     if (!r.ok) throw new Error(`${name}: malformed receipt: ${r.reason}`);
     return r.receipt;
   };
-  const kinds = (r) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records: relay, registry: REG }));
+  const audit = (r, records) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records, registry: REG }));
+  const kinds = (r) => audit(r, relay);
   const receipts = v.receipts.map((c) => ({ case: c.case, findings: kinds(receipt(c.receipt, c.case)) }));
+  const cutoffs = v.cutoffs.map((c) => {
+    const r = receipt(c.receipt, c.case);
+    return { case: c.case, cutoff: snp05.cutoff(o, r), findings: audit(r, foundAt(c.shown_at)) };
+  });
+  const malformed = v.malformed.map((c) => ({ case: c.case, malformed: !snp05.parseReceipt(c.receipt, c.offer ? mustOffer(c.offer) : o).ok }));
   const [a, b] = v.equivocation.receipts.map((e, i) => receipt(e, `equivocation ${i}`));
   const dr = v.destination_request;
   const req = snp05.parseDestinationRequest(nostr.makeRumor(dr.request, dr.request.pubkey));
@@ -264,6 +274,8 @@ function snp05File(v) {
   const invoices = dr.invoices.map((c) => ({ case: c.case, pay: snp05.hrpAmountMsat(c.hrp, "bc") === owed }));
   return {
     receipts: list(receipts),
+    cutoffs: list(cutoffs),
+    malformed: list(malformed),
     equivocation: { equivocated: snp05.equivocates(a, b), second_receipt_alone: kinds(b) },
     destination_request: { owed_msat: Number(owed), invoices: list(invoices) },
   };

@@ -8,6 +8,8 @@ import {
   type Receipt,
   FINDING_KIND,
   KIND_RECEIPT,
+  MAX_CLOSED,
+  cutoff,
   findingKinds,
   parseDestinationRequest,
   audit,
@@ -31,7 +33,10 @@ const offer = (() => {
   if (!r.ok) throw new Error(r.rule);
   return r.offer;
 })();
-const relay = V.relay_notes.map((h: string) => fromHex(h));
+const records: Uint8Array[] = V.relay_notes.map((h: string) => fromHex(h));
+/** The relay notes, each shown on the offer's relays at shown[i] (null: unknown). */
+const foundAt = (shown: (number | null)[]) => records.map((record, i) => (shown[i] === null ? record : { record, shown: shown[i]! }));
+const relay = foundAt(V.relay_shown_at);
 const receipt = (e: unknown, o: OfferEvent = offer): Receipt => {
   const r = parseReceipt(e, o);
   if (!r.ok) throw new Error(r.reason);
@@ -47,6 +52,24 @@ describe("snp05 vectors", () => {
     if (c.omitted) expect(a.omitted).toEqual(c.omitted);
     expect(findingKinds(a)).toEqual([...c.expect].sort());
     expect(a.provablyFalse).toBe(c.expect.some((x) => x.startsWith("provably false")));
+  });
+
+  it.each<{ case: string; receipt: NostrEvent; shown_at: (number | null)[]; cutoff: number; expect: string[] }>(V.cutoffs)("cutoff: $case → $expect", (c) => {
+    const r = receipt(c.receipt);
+    expect(cutoff(offer, r)).toBe(c.cutoff);
+    const a = audit({ offer, receipt: r, records: foundAt(c.shown_at) });
+    expect(findingKinds(a)).toEqual([...c.expect].sort());
+    expect(a.late.length === 1).toBe(c.expect.includes("late"));
+    expect(a.omitted.length === 1).toBe(c.expect.includes("omission"));
+    expect(a.provablyFalse).toBe(false);
+  });
+
+  it.each<{ case: string; offer?: NostrEvent; receipt: NostrEvent; malformed: boolean }>(V.malformed)("closed: $case → malformed $malformed", (c) => {
+    const o = c.offer ? validateOffer(c.offer) : { ok: true as const, offer };
+    if (!o.ok) throw new Error(o.rule);
+    const r = parseReceipt(c.receipt, o.offer);
+    expect(r.ok ? undefined : r.reason).toBe(c.malformed ? "closed" : undefined);
+    if (r.ok) expect(r.receipt.closed).toBeDefined();
   });
 
   it("the equivocating pair", () => {
@@ -84,8 +107,12 @@ describe("snp05 vectors", () => {
 
   it("the receipt template reproduces the issuer's counted-all receipt", () => {
     const full = V.receipts[0].receipt;
-    const t = receiptTemplate(offer, contributions(offer, relay), full.created_at);
+    const t = receiptTemplate(offer, contributions(offer, records), full.created_at);
     expect(signEvent(t, sk(SK.ISSUER)).id).toBe(full.id);
+    const closed = V.cutoffs[0].receipt;
+    const tc = receiptTemplate(offer, contributions(offer, records), closed.created_at, V.cutoffs[0].cutoff);
+    expect(signEvent(tc, sk(SK.ISSUER)).id).toBe(closed.id); // closed is the last tag
+    expect(receipt(closed).closed).toBe(V.cutoffs[0].cutoff);
     expect(receiptsFilter(offer.event.pubkey, offer.event.id)).toEqual({ kinds: [1727], authors: [offer.event.pubkey], "#e": [offer.event.id] });
   });
 });
@@ -129,6 +156,27 @@ describe("snp05 receipts", () => {
     if (!noReward.ok) throw new Error();
     expect(parseReceipt(full, noReward.offer)).toEqual({ ok: false, reason: "offer" });
     expect(() => receiptTemplate(noReward.offer, new Map(), NOW)).toThrow(TypeError);
+  });
+
+  it("closed only for an offer without closes, within 2^53 - 1", () => {
+    const c = contributions(offer, records);
+    expect(() => receiptTemplate(offer, c, NOW, MAX_CLOSED + 1)).toThrow(TypeError);
+    expect(() => receiptTemplate(offer, c, NOW, -1)).toThrow(TypeError);
+    expect(receiptTemplate(offer, c, NOW, MAX_CLOSED).tags.at(-1)).toEqual(["closed", "9007199254740991"]);
+    const withCloses = { ...offer, closes: NOW };
+    expect(() => receiptTemplate(withCloses, c, NOW, NOW)).toThrow(TypeError);
+    // With closes, the cutoff is closes, never later than created_at.
+    const r = receipt(full);
+    expect(cutoff(withCloses, r)).toBe(Math.min(NOW, r.event.created_at));
+    expect(cutoff({ ...offer, closes: r.event.created_at + 10 }, r)).toBe(r.event.created_at);
+  });
+
+  it("a note known at several times counts by its earliest", () => {
+    const c = V.cutoffs[2]; // closed; Carol's note shown at it
+    const r = receipt(c.receipt);
+    expect(findingKinds(audit({ offer, receipt: r, records: foundAt(c.shown_at) }))).toEqual(["late"]);
+    const again = [...foundAt(c.shown_at), { record: records[3]!, shown: c.cutoff - 1 }, records[3]!];
+    expect(findingKinds(audit({ offer, receipt: r, records: again }))).toEqual(["omission"]);
   });
 
   it("note keys", () => {
