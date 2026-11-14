@@ -6,6 +6,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-11-14
+
+Follows snps SNP-06 over relays only and SNP-03 §Provider without `url` (M13.1; `vectors/snp06.json` rebuilt,
+`vectors/snp03.json` gains `provider_url`): a customer orders notes with a gift-wrapped `kind:1724` rumor to the
+provider's `kind:10050` inbox, the provider answers with a `kind:1725` quote (a BOLT11 invoice) and `kind:1731`
+statuses carrying the notes. Byte-identical outcomes with go-sharenote and sharenotelib on every vector file and
+go-sharenote's `scripts/parity/extra.json`.
+
+### Removed (breaking)
+
+- The SNP-06 HTTP transport: `orderRequest`, `ordersUrl`, `orderUrl`, `orderStatusAuth`, `parseOrderResponse`,
+  `OrderResponse`, `parseOrderStatus`, `OrderStatus`, `OrderStatusName`, `isOrderId`, `OrderErrorCode`, the JSON
+  `validateOrder(body, provider)` and the `402` `checkQuote(due, …)`. `nip98` stays (SNP-07 and SNP-09 use it).
+- `snp03.Provider.url`: a provider announcement has no `url`. `parseProvider` refuses one with a `url` tag (reason
+  `"url"`), and `providerTemplate` writes none.
+
+### Added
+
+- `snp06` rumors: `KIND_ORDER`, `KIND_QUOTE`, `KIND_STATUS`; `orderTemplate` / `orderRumor` / `parseOrder` (check 1
+  and the expiration), `validateOrder(order, provider, services)` and `validateOrderTerms` (checks 2–8), `Order`
+  (`binding` absent for unbound notes; an empty `b` is read and refused `invalid-binding`), `parseService`,
+  `orderProvider`; `quoteTemplate` / `parseQuote`; `statusTemplate` / `parseStatus` / `statusRumors` (split into
+  `part`s for a size limit); `REFUSALS`, `REASONS`, `isReason`, `STATES`, `isFinal`, `parseNumber`,
+  `rumorExpiration`, `MAX_NUMBER`.
+- `snp06.termsOf(provider)`, `Terms` and `orderCap(terms, order)`: an announcement's terms and an order's cost cap.
+- `snp06.checkQuote({quote, order, orderId, terms, now, network, margin, paidBefore})`: the customer's checks before
+  paying, reasons `not-for-order`, `invalid`, `paid-before`, `expiring`, `invoice`, `unit`, `over-cap`;
+  `invoiceMsat(invoice, network)` reads the amount from the human-readable part on a BOLT11 prefix (`lnbc`, `lntb`,
+  `lntbs`, `lnbcrt`).
+- `snp06.decide(cfg, held, rumor, now, open)`: the provider's pure decision — `drop`, `repeat`, `refuse` (with the
+  reason), `quote` or `take`.
+- `snp06.OrderBook`: the provider's order book — `receive` (async, issuing the invoice through a callback),
+  `paid`, `start`, `mined`, `stop`, `expire`, `forget`, `get`, `open` — returning `ProviderMessage`s
+  (`messageTemplate`); quotes expiring unpaid end their orders `failed`, `unpaid` before any input; `KEEP`.
+- `snp06.Customer`: one order's phases (`placed`, `quoted`, `paid`, then the provider's state, never moving back),
+  its one paid quote, and the statuses of its provider, every listed note checked once through a shared
+  `DeliveryLedger`.
+
+### Changed
+
+- `snp06.DeliveryLedger` keeps received keys per identity (`has(identity, key)` replaces `hasReceived`) and marks a
+  passing note past `count` `filled` (was `surplus`); `checkDeliveredNote` takes the new `Order` and a `ReceivedKeys`
+  of `has(identity, key)`.
+- `nostr.isWssUrl` and `nostr.isHttpsUrl` take the scheme as written: `WSS://…` is not a `wss://` URL, as in
+  go-sharenote and the snps reference.
+- `scripts/vectors-cli.mjs`: the new `snp06.json` outcomes, `provider_url` of `snp03.json`, no `url` in a provider's
+  outcome, and the `order_decision`, `order_quote` and `order_status` case kinds; `delivery` cases take order rumors.
+
 ## [4.1.0] - 2026-11-14
 
 Follows snps SNP-03 §Withdrawal (M5.3a; `vectors/snp03.json` gains `withdrawal` and `expiration_edges`): an author

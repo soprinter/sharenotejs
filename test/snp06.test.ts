@@ -1,230 +1,397 @@
 import fc from "fast-check";
-import { fromHex, sha256Hex } from "../src/bytes.js";
+import { fromHex, utf8ToBytes } from "../src/bytes.js";
+import { type Rumor, eventId, makeRumor } from "../src/nostr.js";
 import { mineRecord, parseZBit, weight } from "../src/snp01/index.js";
-import { type ProviderAnnouncement, parseProvider } from "../src/snp03/index.js";
+import { parseProvider } from "../src/snp03/index.js";
 import {
   type Order,
+  type ProviderMessage,
+  type Terms,
+  Customer,
   DeliveryLedger,
+  IssueError,
+  KEEP,
+  KIND_ORDER,
+  KIND_QUOTE,
+  KIND_STATUS,
+  OrderBook,
   checkDeliveredNote,
   checkQuote,
-  isOrderId,
+  decide,
+  invoiceMsat,
+  messageTemplate,
+  orderCap,
   orderCost,
-  orderRequest,
-  orderStatusAuth,
-  orderUrl,
-  parseOrderResponse,
-  parseOrderStatus,
+  orderRumor,
+  orderTemplate,
+  parseNumber,
+  parseOrder,
+  parseQuote,
+  parseStatus,
+  quoteTemplate,
+  statusRumors,
+  statusTemplate,
+  termsOf,
   validateOrder,
 } from "../src/snp06/index.js";
 import { NOW, SK, pk, pkBytes, vector } from "./helpers.js";
 
 const V = vector("snp06.json");
-const provider: ProviderAnnouncement = (() => {
-  const r = parseProvider(V.announcement);
+const terms = (ev: unknown): Terms => {
+  const r = parseProvider(ev);
   if (!r.ok) throw new Error(r.reason);
-  return r.value;
+  return termsOf(r.value);
+};
+const MAIN = terms(V.announcement);
+const FREE = terms(V.announcement_free);
+const SERVICES = new Map([["main", MAIN], ["free", FREE]]);
+const P: string = V.provider;
+const O: Rumor = V.order;
+const order: Order = (() => {
+  const r = parseOrder(O);
+  if (!r.ok) throw new Error(r.error);
+  return r.order;
 })();
-const order: Order = V.order;
+
+/** A provider message as the vectors write it. */
+function compact(m: ProviderMessage): Record<string, unknown> {
+  if (m.type === "quote") return { kind: KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
+  return { kind: KIND_STATUS, e: m.status.order, state: m.status.state, notes: [...m.status.notes], ...(m.status.reason ? { reason: m.status.reason } : {}) };
+}
+
+/** A delivery outcome as the vectors write it. */
+const checkOf = (d: { failed?: number; filled?: boolean }) => d.failed ?? (d.filled ? "filled" : null);
 
 describe("snp06 vectors", () => {
-  it("the announcement and the order's cost", () => {
-    expect(V.announcement_signature_valid).toBe(true);
-    expect(validateOrder(JSON.stringify(order), provider)).toMatchObject({ ok: true });
-    expect(orderCost(provider.prices[0]!, parseZBit(order.z)!, order.count)).toBe(BigInt(V.cost.amount));
+  it("the order: its id, valid, its cost", () => {
+    expect(eventId(O)).toBe(V.order_id);
+    expect(validateOrder(order, P, new Map([["main", MAIN]]))).toBeUndefined();
+    expect(orderCap(MAIN, order)).toEqual({ amount: BigInt(V.cost.amount), unit: V.cost.unit });
+    expect(signedRebuild()).toBe(V.order_id);
   });
 
-  it("three delivered notes pass and count", () => {
+  it.each<{ case: string; rumor: Rumor; now: number; expect: { action: string; reason: string | null } }>(V.decisions)("decision: $case", (c) => {
+    const d = decide({ pubkey: P, services: SERVICES, quoteTtl: 600 }, false, c.rumor, c.now, 0);
+    expect({ action: d.action, reason: d.reason ?? null }).toEqual(c.expect);
+  });
+
+  it("provider_script: every step's messages", async () => {
+    const s = V.provider_script;
+    const book = new OrderBook({ pubkey: P, services: SERVICES, maxOpen: s.max_open, quoteTtl: s.quote_ttl });
+    for (const st of s.steps) {
+      const i = st.input;
+      let got: ProviderMessage[] = [];
+      if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
+      else if (i.kind === "paid") got = book.paid(i.order, i.now);
+      else if (i.kind === "start") got = book.start(i.order, i.now);
+      else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
+      else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
+      else if (i.kind === "tick") got = book.expire(i.now);
+      else book.forget(i.now);
+      expect(got.map(compact), st.case).toEqual(st.expect);
+      for (const m of got) expect(makeRumor(messageTemplate(m), P).kind).toBe(m.type === "quote" ? KIND_QUOTE : KIND_STATUS);
+    }
+  });
+
+  it.each<{ case: string; quote: Rumor; announcement: unknown; now: number; network: string; margin: number; paid_before: boolean; expect: { pay: boolean; reason: string | null } }>(V.quotes)(
+    "quote: $case",
+    (c) => {
+      const r = checkQuote({ quote: c.quote, order, orderId: V.order_id, terms: terms(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before });
+      expect({ pay: r.pay, reason: r.pay ? null : r.reason }).toEqual(c.expect);
+    },
+  );
+
+  it.each<{ case: string; rumor: Rumor; valid: boolean }>(V.statuses)("status: $case", (c) => {
+    expect(parseStatus(c.rumor) !== undefined).toBe(c.valid);
+  });
+
+  it("customer_script: every step's result", () => {
+    const s = V.customer_script;
     const ledger = new DeliveryLedger();
-    const out = ledger.receive("o1", order, V.delivered.map((d: { record: string }) => d.record));
-    expect(out.map((d) => d.counted)).toEqual([true, true, true]);
+    const customers = new Map<string, Customer>();
+    for (const [name, r] of Object.entries(s.orders as Record<string, Rumor>)) {
+      const p = parseOrder(r);
+      if (!p.ok) throw new Error(p.error);
+      customers.set(name, new Customer({ order: p.order, orderId: eventId(r), terms: MAIN, ledger, network: s.network, margin: s.margin }));
+    }
+    for (const st of s.steps) {
+      const c = customers.get(st.order)!;
+      const i = st.input;
+      let got: unknown;
+      if (i.kind === "quote") {
+        const q = c.quote(i.rumor, i.now);
+        got = { pay: q.pay, state: c.phase, ...(q.pay ? {} : { reason: q.reason }) };
+      } else if (i.kind === "paid") {
+        c.paid();
+        got = { state: c.phase };
+      } else {
+        const r = c.status(i.rumor);
+        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}) };
+      }
+      expect(got, st.case).toEqual(st.expect);
+    }
+    expect(customers.get("O")!.counted().length).toBe(3);
+  });
+
+  it("delivered notes pass and count; rejected notes fail their check", () => {
+    const ledger = new DeliveryLedger();
+    const out = ledger.receive("o", order, V.delivered.map((d: { record: string }) => d.record));
+    expect(out.map((d) => d.counted)).toEqual(V.delivered.map(() => true));
     expect(out.map((d) => d.key)).toEqual(V.delivered.map((d: { H: string }) => `sha256d:${d.H}`));
-  });
-
-  it.each<{ case: string; check: number; record: string }>(V.rejected)("fails: $case (check $check)", (c) => {
-    const received = new Set<string>(V.delivered.map((d: { H: string }) => `sha256d:${d.H}`));
-    expect(checkDeliveredNote(order, c.record, received).failed).toBe(c.check);
-  });
-
-  it("the ledger refuses a re-delivery in a later order", () => {
-    const ledger = new DeliveryLedger();
-    ledger.receive("o1", order, V.delivered.map((d: { record: string }) => d.record));
-    const again = ledger.receive("o2", order, [V.delivered[0].record]);
-    expect(again[0]).toMatchObject({ counted: false, failed: 4 });
+    V.rejected.forEach((r: { case: string; check: number; record: string }, i: number) =>
+      expect(checkOf(ledger.receive(`r${i}`, { ...order, count: 10 }, [r.record])[0]!), r.case).toBe(r.check),
+    );
   });
 });
 
+/** The order rebuilt from its parsed tags, under the same key and time, has the same id. */
+function signedRebuild(): string {
+  return orderRumor(order, O.pubkey, O.created_at).id;
+}
+
 describe("snp06 orders", () => {
-  it.each<[string, Record<string, unknown>, string | undefined]>([
-    ["not an object", null as never, undefined],
-    ["unknown algorithm", { g: "scrypt" }, "unknown-algorithm"],
-    ["z not a Z-bit", { z: "12z0" }, undefined],
-    ["z above the announced", { z: "24z01" }, "z-too-large"],
-    ["identity not x-only", { identity: "00".repeat(32) }, "invalid-identity"],
-    ["binding uppercase", { binding: "AB" }, "invalid-binding"],
-    ["binding odd", { binding: "abc" }, "invalid-binding"],
-    ["binding over 1024 bytes", { binding: "00".repeat(1025) }, "invalid-binding"],
-    ["count 0", { count: 0 }, "count-out-of-range"],
-    ["count above max", { count: 101 }, "count-out-of-range"],
-    ["count not an integer", { count: 1.5 }, "count-out-of-range"],
-    ["relays not wss", { relays: ["https://r.example"] }, "invalid-relays"],
-    ["relays not an array", { relays: "wss://r.example" }, "invalid-relays"],
-    ["quote not a quote id", { quote: "a b" }, "unknown-quote"],
-  ])("refuses %s (%s)", (_n, patch, code) => {
-    const r = validateOrder(JSON.stringify(patch === null ? null : { ...order, ...patch }), provider);
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.code).toBe(code);
+  it("templates round-trip and refuse what would not parse", () => {
+    const t = orderTemplate(order, NOW);
+    expect(parseOrder(t)).toEqual({ ok: true, order });
+    const unbound = { ...order, binding: undefined };
+    delete (unbound as { binding?: string }).binding;
+    expect(orderTemplate(unbound, NOW).tags.some((x) => x[0] === "b")).toBe(false);
+    expect(() => orderTemplate({ ...order, version: "AB".repeat(32) }, NOW)).toThrow(TypeError);
+    expect(() => orderTemplate({ ...order, count: 2 ** 53 }, NOW)).toThrow(TypeError);
+    expect(() => orderTemplate({ ...order, z: "12z0" }, NOW)).toThrow(TypeError);
   });
 
-  it("vectors: order bodies as sent", () => {
-    expect(V.order_bodies.length).toBeGreaterThan(0);
-    for (const c of V.order_bodies as { case: string; body: string; valid: boolean }[]) expect(validateOrder(c.body, provider).ok, c.case).toBe(c.valid);
+  it("parse errors: kind, expiration, invalid-tag", () => {
+    expect(parseOrder({ ...O, kind: 1 })).toEqual({ ok: false, error: "kind" });
+    expect(parseOrder({ ...O, tags: O.tags.filter((t) => t[0] !== "expiration") })).toEqual({ ok: false, error: "expiration" });
+    expect(parseOrder({ ...O, tags: O.tags.filter((t) => t[0] !== "identity") })).toEqual({ ok: false, error: "invalid-tag" });
+    expect(parseOrder({ ...O, tags: [...O.tags, ["count"]] })).toEqual({ ok: false, error: "invalid-tag" });
   });
 
-  it("reads count only as a JSON integer as written", () => {
-    const body = (count: string) => JSON.stringify({ ...order, count: 0 }).replace('"count":0', `"count":${count}`);
-    expect(validateOrder(body("3"), provider).ok).toBe(true);
-    expect(validateOrder(body(" 3 "), provider).ok).toBe(true);
-    for (const c of ["3.0", "3e0", "0.3e1", "30e-1", '"3"', "-3"]) {
-      const r = validateOrder(body(c), provider);
-      expect(r.ok, c).toBe(false);
-      if (!r.ok) expect(r.code, c).toBe("count-out-of-range");
-    }
-    expect(validateOrder("not json", provider)).toEqual({ ok: false, error: "the order is not a JSON object" });
-    expect(validateOrder("[]", provider)).toEqual({ ok: false, error: "the order is not a JSON object" });
+  it("an empty b is read, then refused invalid-binding (check 7), not invalid-tag", () => {
+    const p = parseOrder({ ...O, tags: O.tags.map((t) => (t[0] === "b" ? ["b", ""] : t)) });
+    expect(p).toMatchObject({ ok: true, order: { binding: "" } });
+    if (p.ok) expect(validateOrder(p.order, P, SERVICES)).toBe("invalid-binding");
   });
 
-  it("accepts the edges", () => {
-    for (const patch of [{ z: "24z00" }, { count: 100 }, { binding: "" }, { binding: "00".repeat(1024) }, { relays: [] }, { relays: ["wss://r.example"] }, { quote: "q7" }])
-      expect(validateOrder(JSON.stringify({ ...order, ...patch }), provider).ok, JSON.stringify(patch).slice(0, 40)).toBe(true);
+  it("relays: wss:// as written, with a host", () => {
+    for (const [r, ok] of [["wss://r.example/x", true], ["WSS://r.example", false], ["ws://r.example", false], ["wss://", false], ["", false]] as const)
+      expect(validateOrder({ ...order, relays: [r] }, P, SERVICES), r).toBe(ok ? undefined : "invalid-relays");
+  });
+
+  it("numbers: decimals without leading zeros, at most 2^53 − 1", () => {
+    expect(parseNumber("0")).toBe(0);
+    expect(parseNumber(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+    for (const s of ["01", "-1", "1.0", "1e3", "", " 1", "9007199254740992", "9007199254740993", "1".repeat(400), undefined]) expect(parseNumber(s), String(s)).toBeUndefined();
+  });
+
+  it("an order received expired with invalid tags is dropped, not refused", () => {
+    const r = makeRumor({ kind: KIND_ORDER, created_at: NOW, tags: [["count", "x"], ["expiration", String(NOW)]], content: "" }, pk(SK.ALICE));
+    expect(decide({ pubkey: P, services: SERVICES, quoteTtl: 600 }, false, r, NOW, 0)).toEqual({ action: "drop" });
+  });
+
+  it("busy is checked after checks 1–8, and only with a bound", () => {
+    const cfg = { pubkey: P, services: SERVICES, quoteTtl: 600, maxOpen: 1 };
+    expect(decide(cfg, false, O, NOW, 1)).toMatchObject({ action: "refuse", reason: "busy" });
+    const bad = makeRumor({ ...O, tags: O.tags.map((t) => (t[0] === "count" ? ["count", "0"] : t)) }, O.pubkey);
+    expect(decide(cfg, false, bad, NOW, 1)).toMatchObject({ action: "refuse", reason: "count-out-of-range" });
+    expect(decide({ ...cfg, maxOpen: 0 }, false, O, NOW, 99)).toMatchObject({ action: "quote", cap: { amount: 1n, unit: "sat" } });
+    expect(decide(cfg, true, { ...O, kind: 1 }, NOW, 0)).toEqual({ action: "drop" });
   });
 
   it("the worked example's cost, and the cap is a ceiling", () => {
-    const p = provider.prices[0]!;
+    const p = MAIN.prices.get("sha256d")!;
     expect(orderCost(p, parseZBit("12z00")!, 3)).toBe(1n);
     expect(orderCost(p, parseZBit("16z00")!, 3)).toBe(3n);
     expect(orderCost(p, parseZBit("17z00")!, 1)).toBe(2n);
     expect(orderCost({ ...p, amount: 0n }, parseZBit("20z00")!, 5)).toBe(0n);
+    expect(orderCap({ ...MAIN, prices: new Map() }, order)).toBeUndefined();
   });
 
   it("property: the cost is the least integer at or above the exact cost", () => {
-    fc.assert(fc.property(fc.bigInt({ min: 0n, max: 10n ** 9n }), fc.integer({ min: 1, max: 60 }), fc.integer({ min: 0, max: 99 }), fc.integer({ min: 1, max: 1000 }), (amount, z, cc, count) => {
-      const p = { amount, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } };
-      const c = orderCost(p, { z, cc }, count);
-      const num = amount * BigInt(count) * weight({ z, cc });
-      const den = weight(p.zbit);
-      expect(c * den >= num).toBe(true);
-      expect((c - 1n) * den < num || c === 0n).toBe(true);
-    }));
+    fc.assert(
+      fc.property(fc.bigInt({ min: 0n, max: 10n ** 9n }), fc.integer({ min: 1, max: 60 }), fc.integer({ min: 0, max: 99 }), fc.integer({ min: 1, max: 1000 }), (amount, z, cc, count) => {
+        const p = { amount, zbit: { z: 16, cc: 0 } };
+        const c = orderCost(p, { z, cc }, count);
+        const num = amount * BigInt(count) * weight({ z, cc });
+        const den = weight(p.zbit);
+        expect(c * den >= num).toBe(true);
+        expect((c - 1n) * den < num || c === 0n).toBe(true);
+      }),
+    );
   });
 
-  it("order ids", () => {
-    expect(isOrderId("a-B_9")).toBe(true);
-    expect(isOrderId("x".repeat(64))).toBe(true);
-    for (const s of ["", "x".repeat(65), "a b", "a/b", 7]) expect(isOrderId(s)).toBe(false);
-    expect(() => orderUrl("https://prov.example", "../x")).toThrow(TypeError);
-  });
-
-  it("requests carry NIP-98 with payload for POST", () => {
-    const r = orderRequest("https://prov.example", order, NOW);
-    expect(r.url).toBe("https://prov.example/orders");
-    expect(JSON.parse(r.body)).toEqual(order);
-    expect(r.auth.tags).toEqual([["u", r.url], ["method", "POST"], ["payload", sha256Hex(r.body)]]);
-    expect(orderStatusAuth("https://prov.example", "abc", NOW).tags).toEqual([["u", "https://prov.example/orders/abc"], ["method", "GET"]]);
+  it("property: parseOrder and decide never throw", () => {
+    const tag = fc.array(fc.oneof(fc.constantFrom("a", "e", "g", "z", "identity", "b", "count", "relay", "expiration", "12z00", "1", String(NOW + 9)), fc.string({ maxLength: 8 })), { minLength: 1, maxLength: 4 });
+    fc.assert(
+      fc.property(fc.array(tag, { maxLength: 10 }), (tags) => {
+        const r = makeRumor({ kind: KIND_ORDER, created_at: NOW, tags, content: "" }, pk(SK.ALICE));
+        parseOrder(r);
+        decide({ pubkey: P, services: SERVICES, quoteTtl: 600 }, false, r, NOW, 0);
+      }),
+    );
   });
 });
 
-describe("snp06 responses and quotes", () => {
-  it("reads each response", () => {
-    expect(parseOrderResponse(202, JSON.stringify({ order: "o1" }))).toEqual({ kind: "accepted", order: "o1" });
-    expect(parseOrderResponse(202, JSON.stringify({ order: "" }))).toBeUndefined();
-    expect(parseOrderResponse(400, JSON.stringify({ error: "no", code: "z-too-large" }))).toEqual({ kind: "refused", error: "no", code: "z-too-large" });
-    expect(parseOrderResponse(400, JSON.stringify({ error: "no" }))).toEqual({ kind: "refused", error: "no" });
-    expect(parseOrderResponse(400, JSON.stringify({ error: "no", code: "nope" }))).toBeUndefined();
-    expect(parseOrderResponse(400, JSON.stringify({}))).toBeUndefined();
-    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7" }))).toEqual({ kind: "payment", amount: 1n, unit: "sat", quote: "q7" });
-    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7", expires: 99 }))).toMatchObject({ expires: 99 });
-    expect(parseOrderResponse(402, JSON.stringify({ amount: 1, unit: "sat", quote: "q7" }))).toBeUndefined();
-    expect(parseOrderResponse(402, JSON.stringify({ amount: "01", unit: "sat", quote: "q7" }))).toBeUndefined();
-    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7", expires: "99" }))).toBeUndefined();
-    expect(parseOrderResponse(401, JSON.stringify(null))).toEqual({ kind: "unauthorized" });
-    expect(parseOrderResponse(401, "")).toEqual({ kind: "unauthorized" });
-    for (const e of ["99.0", "9.9e1", "990e-1"]) expect(parseOrderResponse(402, `{"amount": "1", "unit": "sat", "quote": "q7", "expires": ${e}}`), e).toBeUndefined();
-    expect(parseOrderResponse(402, '{"amount": "1", "unit": "sat", "quote": "q7", "expires": 99}')).toMatchObject({ expires: 99 });
-    expect(parseOrderResponse(500, JSON.stringify({}))).toBeUndefined();
+describe("snp06 quotes", () => {
+  it("templates round-trip; invoices read from the HRP", () => {
+    const q = { order: V.order_id, invoice: "lnbc10n1qqq", expiration: NOW + 600 };
+    expect(parseQuote(quoteTemplate(q, NOW))).toEqual(q);
+    expect(() => quoteTemplate({ ...q, invoice: "" }, NOW)).toThrow(TypeError);
+    expect(parseQuote({ kind: KIND_STATUS, tags: quoteTemplate(q, NOW).tags })).toBeUndefined();
+    expect(invoiceMsat("lnbc10n1qqq", "lnbc")).toBe(1000n);
+    expect(invoiceMsat("LNTBS25U1QQQ", "lntbs")).toBe(2_500_000n);
+    expect(invoiceMsat("lnbc10n1qqq", "bc")).toBeUndefined();
+    expect(invoiceMsat("lnbc10n", "lnbc")).toBeUndefined();
   });
 
-  it("checks a quote against the announced cap, unit and expiry", () => {
-    const due = { kind: "payment" as const, amount: 1n, unit: "sat", quote: "q7" };
-    expect(checkQuote(due, provider, order, NOW)).toEqual({ ok: true });
-    expect(checkQuote({ ...due, amount: 2n }, provider, order, NOW)).toEqual({ ok: false, reason: "over-cap" });
-    expect(checkQuote({ ...due, unit: "msat" }, provider, order, NOW)).toEqual({ ok: false, reason: "unit" });
-    expect(checkQuote({ ...due, expires: NOW + 30 }, provider, order, NOW)).toEqual({ ok: false, reason: "expiring" });
-    expect(checkQuote({ ...due, expires: NOW - 1 }, provider, order, NOW)).toEqual({ ok: false, reason: "expiring" });
-    expect(checkQuote({ ...due, expires: NOW + 3600 }, provider, order, NOW)).toEqual({ ok: true });
-    expect(checkQuote({ ...due, amount: 10n ** 9n }, { ...provider, prices: [] }, order, NOW)).toEqual({ ok: true });
+  it("the default margin is 60 s", () => {
+    const q = makeRumor(quoteTemplate({ order: V.order_id, invoice: "lnbc10n1qqq", expiration: NOW + 60 }, NOW), P);
+    const c = { quote: q, order, orderId: V.order_id, terms: MAIN, network: "lnbc", paidBefore: false };
+    expect(checkQuote({ ...c, now: NOW })).toEqual({ pay: false, reason: "expiring" });
+    expect(checkQuote({ ...c, now: NOW - 1 })).toMatchObject({ pay: true });
+  });
+});
+
+describe("snp06 statuses", () => {
+  const n0 = V.delivered[0].record as string;
+
+  it("templates round-trip and refuse what would not parse", () => {
+    const s = { order: V.order_id, state: "failed" as const, reason: "stopped" as const, notes: [n0], part: { i: 1, n: 2 } };
+    expect(parseStatus(statusTemplate(s, NOW))).toEqual(s);
+    expect(() => statusTemplate({ order: V.order_id, state: "failed", notes: [] }, NOW)).toThrow(TypeError);
+    expect(() => statusTemplate({ order: V.order_id, state: "done", reason: "stopped", notes: [] }, NOW)).toThrow(TypeError);
   });
 
-  it("reads order statuses", () => {
-    const s = { ...order, status: "done", notes: V.delivered.map((d: { record: string }) => d.record) };
-    expect(parseOrderStatus(JSON.stringify(s))).toEqual(s);
-    expect(parseOrderStatus(JSON.stringify({ ...s, status: "paid" }))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify({ ...s, notes: ["ZZ"] }))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify({ ...s, error: 1 }))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify({ status: "mining", notes: [] }))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify(null))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify(s).replace('"count":3', '"count":3.0'))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify({ ...s, extra: 1 }))).toEqual(s);
-    expect(parseOrderStatus(JSON.stringify({ ...s, relays: "wss://r.example" }))).toBeUndefined();
-    expect(parseOrderStatus(JSON.stringify({ ...s, status: "failed", error: "out of hashrate" }))).toMatchObject({ error: "out of hashrate" });
+  it("split for size: parts in order, each within the limit", () => {
+    const notes = V.delivered.map((d: { record: string }) => d.record) as string[];
+    const s = { order: V.order_id, state: "done" as const, notes };
+    expect(statusRumors(s, P, NOW)).toHaveLength(1);
+    const whole = statusRumors(s, P, NOW)[0]!;
+    const limit = utf8ToBytes(JSON.stringify(whole)).length - 1;
+    const parts = statusRumors(s, P, NOW, limit);
+    expect(parts.length).toBeGreaterThan(1);
+    const read = parts.map((r) => parseStatus(r)!);
+    expect(read.flatMap((x) => x.notes)).toEqual(notes);
+    read.forEach((x, i) => expect(x).toMatchObject({ order: V.order_id, state: "done", part: { i: i + 1, n: parts.length } }));
+    for (const r of parts) expect(utf8ToBytes(JSON.stringify(r)).length).toBeLessThanOrEqual(limit);
+    expect(() => statusRumors(s, P, NOW, 200)).toThrow(RangeError);
+  });
+});
+
+describe("snp06 order book", () => {
+  const cfg = { pubkey: P, services: { main: MAIN, free: FREE }, quoteTtl: 600 };
+
+  it("refuses a bad config", () => {
+    expect(() => new OrderBook({ ...cfg, pubkey: "x" })).toThrow(TypeError);
+    expect(() => new OrderBook({ ...cfg, quoteTtl: -1 })).toThrow(TypeError);
+  });
+
+  it("an issuer without an invoice leaves the order unheld; one that throws carries the messages so far", async () => {
+    const book = new OrderBook(cfg);
+    expect(await book.receive(O, NOW, () => undefined)).toEqual([]);
+    expect(book.get(V.order_id)).toBeUndefined();
+    await book.receive(O, NOW, async () => "lnbc10n1qqq");
+    expect(book.get(V.order_id)).toMatchObject({ taken: true, quote: { invoice: "lnbc10n1qqq", expiration: NOW + 600 }, paid: false });
+    const other = makeRumor({ ...O, created_at: NOW + 1 }, O.pubkey);
+    const err = await book.receive(other, NOW + 600, () => {
+      throw new Error("wallet down");
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(IssueError);
+    expect((err as IssueError).messages.map(compact)).toEqual([{ kind: KIND_STATUS, e: V.order_id, state: "failed", reason: "unpaid", notes: [] }]);
+  });
+
+  it("concurrent receives of one order make one order", async () => {
+    const book = new OrderBook(cfg);
+    let n = 0;
+    const issue = async () => `lnbc10n1q${n++}`;
+    const [a, b] = await Promise.all([book.receive(O, NOW, issue), book.receive(O, NOW, issue)]);
+    expect(a.map(compact)).toEqual(b.map(compact));
+    expect(book.open()).toBe(1);
+  });
+
+  it("a resent quote keeps its rumor; a stop needs a taken order and a stop reason", async () => {
+    const book = new OrderBook(cfg);
+    const [q1] = await book.receive(O, NOW, () => "lnbc10n1qqq");
+    const [q2] = await book.receive(O, NOW + 5, () => "lnbc10n1other");
+    expect(makeRumor(messageTemplate(q2!), P).id).toBe(makeRumor(messageTemplate(q1!), P).id);
+    expect(book.stop(V.order_id, "busy" as never, NOW + 6)).toEqual([]);
+    expect(book.stop("00".repeat(32), "stopped", NOW + 6)).toEqual([]);
+    expect(book.stop(V.order_id, "stopped", NOW + 6).map(compact)).toEqual([{ kind: KIND_STATUS, e: V.order_id, state: "failed", reason: "stopped", notes: [] }]);
+    expect(book.paid(V.order_id, NOW + 7)).toEqual([]);
+    book.forget(NOW + 6 + KEEP - 1);
+    expect(book.get(V.order_id)).toBeDefined();
+    book.forget(Math.max(NOW + 6 + KEEP, order.expiration));
+    expect(book.get(V.order_id)).toBeUndefined();
+  });
+
+  it("mined takes bytes too", async () => {
+    const book = new OrderBook(cfg);
+    const free = orderRumor({ ...order, service: `31724:${P}:free`, version: V.announcement_free.id, count: 1 }, O.pubkey, NOW);
+    await book.receive(free, NOW, () => undefined);
+    book.start(free.id, NOW + 1);
+    const done = book.mined(free.id, fromHex(V.delivered[0].record), NOW + 2);
+    expect(done.map(compact)).toEqual([{ kind: KIND_STATUS, e: free.id, state: "done", notes: [V.delivered[0].record] }]);
+  });
+});
+
+describe("snp06 customer", () => {
+  it("needs the order's id and a provider service", () => {
+    const ledger = new DeliveryLedger();
+    expect(() => new Customer({ order, orderId: "x", terms: MAIN, ledger, network: "lnbc" })).toThrow(TypeError);
+    expect(() => new Customer({ order: { ...order, service: "31725:x:main" }, orderId: V.order_id, terms: MAIN, ledger, network: "lnbc" })).toThrow(TypeError);
+  });
+
+  it("paid only after a quote was accepted; a failed status carries its reason", () => {
+    const c = new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(), network: "lnbc" });
+    c.paid();
+    expect(c.phase).toBe("placed");
+    const st = makeRumor(statusTemplate({ order: V.order_id, state: "failed", reason: "unavailable", notes: [] }, NOW), P);
+    expect(c.status(st)).toEqual({ phase: "failed", reason: "unavailable", notes: [] });
+    expect(c.reason).toBe("unavailable");
+    expect(c.status(makeRumor(statusTemplate({ order: V.order_id, state: "done", notes: [] }, NOW), P))).toMatchObject({ phase: "failed" });
   });
 });
 
 describe("snp06 delivery ledger", () => {
-  const recs = V.delivered.map((d: { record: string }) => d.record);
+  const recs = V.delivered.map((d: { record: string }) => d.record) as string[];
 
-  it("a note listed again by a later read of the same order is checked once", () => {
+  it("a note listed again by a later status of the same order is checked once", () => {
     const l = new DeliveryLedger();
     l.receive("o1", order, recs.slice(0, 1));
-    const second = l.receive("o1", order, recs);
-    expect(second.map((d) => d.counted)).toEqual([true, true, true]);
+    expect(l.receive("o1", order, recs).map((d) => d.counted)).toEqual([true, true, true]);
     expect(l.counted("o1").length).toBe(3);
   });
 
-  it("at most count passing notes count", () => {
+  it("at most count passing notes count; the rest are filled", () => {
     const l = new DeliveryLedger();
     const out = l.receive("o1", { ...order, count: 2 }, recs);
-    expect(out.map((d) => [d.counted, d.surplus ?? false])).toEqual([[true, false], [true, false], [false, true]]);
-    expect(l.hasReceived(order.identity, out[2]!.key!)).toBe(true);
+    expect(out.map((d) => [d.counted, d.filled ?? false])).toEqual([[true, false], [true, false], [false, true]]);
+    expect(l.has(order.identity, out[2]!.key!)).toBe(true);
   });
 
-  it("received keys hold across orders; a note is received once it passes check 1", () => {
+  it("received keys hold across orders, per identity; a note is received once it passes check 1", () => {
     const l = new DeliveryLedger();
     l.receive("o1", order, recs);
     const bob = { ...order, identity: pk(SK.BOB) };
-    expect(l.receive("o2", bob, [recs[0]])[0]).toMatchObject({ failed: 2 });
-    expect(l.hasReceived(pk(SK.BOB), l.counted("o1")[0]!)).toBe(false);
-    expect(l.hasReceived(order.identity, l.counted("o1")[0]!)).toBe(true);
-    const fresh = mineRecord({ algorithm: "sha256d", identity: pkBytes(SK.ALICE), zbit: { z: 12, cc: 0 }, binding: fromHex(order.binding), }, { start: 9n * 10n ** 6n });
-    const hex = Buffer.from(fresh).toString("hex");
-    expect(l.receive("o3", order, [hex])[0]).toMatchObject({ counted: true });
-    expect(checkDeliveredNote(order, "zz", new Set()).failed).toBe(1);
+    expect(l.receive("o2", bob, [recs[0]!])[0]).toMatchObject({ failed: 2 });
+    expect(l.has(pk(SK.BOB), l.counted("o1")[0]!)).toBe(false);
+    expect(l.has(order.identity, l.counted("o1")[0]!)).toBe(true);
+    const fresh = mineRecord({ algorithm: "sha256d", identity: pkBytes(SK.ALICE), zbit: { z: 12, cc: 0 }, binding: fromHex(order.binding!) }, { start: 9n * 10n ** 6n });
+    expect(l.receive("o3", order, [Buffer.from(fresh).toString("hex")])[0]).toMatchObject({ counted: true });
+    expect(checkDeliveredNote(order, "zz", l).failed).toBe(1);
   });
 
   it("a note that failed checks 2 or 3 was still received: delivered again it fails check 4", () => {
     const l = new DeliveryLedger();
-    const big = { ...order, z: "30z00" };
-    expect(l.receive("o1", big, [recs[0]])[0]).toMatchObject({ failed: 3, counted: false });
-    const bob = { ...order, identity: pk(SK.BOB) };
-    expect(l.receive("o2", bob, [recs[1]])[0]).toMatchObject({ failed: 2 });
-    const again = l.receive("o3", order, [recs[0], recs[1], recs[2]]);
+    expect(l.receive("o1", { ...order, z: "30z00" }, [recs[0]!])[0]).toMatchObject({ failed: 3, counted: false });
+    expect(l.receive("o2", { ...order, identity: pk(SK.BOB) }, [recs[1]!])[0]).toMatchObject({ failed: 2 });
+    const again = l.receive("o3", order, recs);
     expect(again.map((d) => [d.failed, d.counted])).toEqual([[4, false], [4, false], [undefined, true]]);
   });
 
-  it("checks run in order: a received note of another order fails check 2, not 4", () => {
-    const l = new DeliveryLedger();
-    l.receive("o1", order, recs);
-    expect(l.receive("o2", { ...order, z: "30z00" }, [recs[0]])[0]).toMatchObject({ failed: 3 });
-    expect(l.receive("o3", { ...order, binding: "00" }, [recs[1]])[0]).toMatchObject({ failed: 2 });
-    expect(checkDeliveredNote(order, "00", new Set()).failed).toBe(1);
+  it("an unbound order wants an empty binding", () => {
+    const { binding: _b, ...unbound } = order;
+    expect(checkDeliveredNote(unbound, recs[0]!, new DeliveryLedger()).failed).toBe(2);
   });
 });

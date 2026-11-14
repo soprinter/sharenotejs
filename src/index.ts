@@ -10,7 +10,7 @@
  * | `snp03` | Announcement — provider, NSP and pay announcements |
  * | `snp04` | Work Offer — offers, answering checks, contributions, the reward split |
  * | `snp05` | Payout Receipts — receipts, audit, equivocation, destination requests |
- * | `snp06` | Mining Providers — orders, cost, quotes, delivery checks |
+ * | `snp06` | Mining Providers — order, quote and status rumors, the provider's order book, the customer, delivery checks |
  * | `snp07` | Node Service Providers — template types, jobs, client checks |
  * | `snp08` | Ask — ask/status/report rumors, the rig state machine, gift wraps |
  * | `snp09` | Access Paid in Work — price header, binding, caller proof, service checks, epochs |

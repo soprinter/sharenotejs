@@ -88,10 +88,12 @@ export interface Price {
   readonly zbit: ZBit;
 }
 
-/** The content of a provider announcement. */
+/**
+ * The content of a provider announcement. It has no URL: the provider is reached at its author's NIP-17
+ * `kind:10050` inbox relays, where SNP-06 orders go as gift wraps.
+ */
 export interface Provider {
   readonly d: string;
-  readonly url: string;
   /** Each algorithm with the largest Z-bit mined in it. */
   readonly algorithms: readonly { readonly algorithm: string; readonly max: ZBit }[];
   /** The most notes in one order. */
@@ -111,7 +113,6 @@ export interface ProviderAnnouncement extends Provider {
 export function providerTemplate(p: Provider, createdAt: number): EventTemplate {
   const tags: Tag[] = [
     ["d", p.d],
-    ["url", p.url],
     ...p.algorithms.map((a) => ["g", a.algorithm, formatZBit(a.max)]),
     ["max", String(p.max)],
     ...p.prices.map((x) => ["price", x.amount.toString(), x.unit, x.algorithm, formatZBit(x.zbit)]),
@@ -122,7 +123,10 @@ export function providerTemplate(p: Provider, createdAt: number): EventTemplate 
   return t;
 }
 
-/** Validates a signed provider announcement (SNP-03 §Provider). */
+/**
+ * Validates a signed provider announcement (SNP-03 §Provider). One with a `url` tag is refused (`url`): it announces
+ * an HTTP transport SNP-06 no longer has.
+ */
 export function parseProvider(e: unknown, reg: Registry = REGISTRY): Parsed<ProviderAnnouncement> {
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
   const r = readProvider(e, reg);
@@ -135,8 +139,7 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
   if (d === undefined) return { ok: false, reason: "d" };
   const exp = announcementExpiration(e);
   if (!exp.ok) return exp;
-  const url = one(e.tags, "url");
-  if (url === undefined || !isHttpsUrl(url)) return { ok: false, reason: "url" };
+  if (tagsNamed(e.tags, "url").length > 0) return { ok: false, reason: "url" };
   const gs = tagsNamed(e.tags, "g");
   const algorithms: { algorithm: string; max: ZBit }[] = [];
   for (const g of gs) {
@@ -156,7 +159,7 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     if (prices.some((x) => x.algorithm === algorithm) || !algorithms.some((a) => a.algorithm === algorithm)) return { ok: false, reason: "price" };
     prices.push({ amount: BigInt(amount), unit, algorithm, zbit });
   }
-  return { ok: true, value: { d, url, algorithms, max: Number(max), prices, content: e.content, ...expirationOf(exp.value) } };
+  return { ok: true, value: { d, algorithms, max: Number(max), prices, content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The query for providers mining `algorithm`. */

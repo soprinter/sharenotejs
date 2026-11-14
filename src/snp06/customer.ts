@@ -1,0 +1,100 @@
+/**
+ * The SNP-06 customer's view of one order it placed (§Paying, §Statuses, §Checking a delivery).
+ *
+ * @module
+ */
+import type { UnsignedEvent } from "../nostr.js";
+import { type DeliveredNote, DeliveryLedger } from "./delivery.js";
+import { type Order, type Reason, type Terms, orderProvider } from "./order.js";
+import { type Quote, type QuoteRefusal, checkQuote } from "./quote.js";
+import { type OrderState, parseStatus } from "./status.js";
+
+/**
+ * Where one order stands for its customer: before any status `placed`, `quoted` (a quote it decided to pay), `paid`
+ * (paid, the payment not yet matched); then the provider's state.
+ */
+export type Phase = "placed" | "quoted" | "paid" | OrderState;
+
+/** A status never moves an order back: placed/quoted/paid 0, queued 1, mining 2, done and failed 3. */
+function rank(p: Phase): number {
+  return p === "queued" ? 1 : p === "mining" ? 2 : p === "done" || p === "failed" ? 3 : 0;
+}
+
+/** What a status did to an order: its phase after it, the reason when failed, and each listed note's outcome (a note listed again keeps its first). */
+export interface StatusResult {
+  readonly phase: Phase;
+  readonly reason?: Reason;
+  readonly notes: readonly DeliveredNote[];
+}
+
+/** A customer's order. */
+export interface CustomerConfig {
+  /** The order placed, and its id (the order rumor's id). */
+  readonly order: Order;
+  readonly orderId: string;
+  /** The terms of the announcement version the order names (`e`). */
+  readonly terms: Terms;
+  /** The ledger of received notes, shared across the customer's orders and ordering keys. */
+  readonly ledger: DeliveryLedger;
+  /** The network the customer pays on, as a BOLT11 prefix: `lnbc`, `lntb`, `lntbs`, `lnbcrt`. */
+  readonly network: string;
+  /** Quotes within this many seconds of their expiration are not paid; default 60. */
+  readonly margin?: number;
+}
+
+/**
+ * The customer's view of one order: it decides whether to pay a quote (at most one per order), records the payment,
+ * and applies statuses — from the order's provider only, naming the order, never moving it back — checking every
+ * listed note once through the shared ledger. Rumors arrive already unwrapped (NIP-59) with their seal author checked.
+ */
+export class Customer {
+  private current: Phase = "placed";
+  private why?: Reason;
+
+  constructor(private readonly cfg: CustomerConfig) {
+    if (!/^[0-9a-f]{64}$/.test(cfg.orderId) || orderProvider(cfg.order) === undefined) throw new TypeError("snp06: an order with its id and a provider service");
+  }
+
+  /** Where the order stands. */
+  get phase(): Phase {
+    return this.current;
+  }
+
+  /** The reason of a failed order. */
+  get reason(): Reason | undefined {
+    return this.why;
+  }
+
+  /**
+   * A quote rumor at `now`: `pay` means pay its invoice, and the order is `quoted`. Only one quote is ever paid per
+   * order: once one is accepted, every later quote, the same one resent included, is `paid-before`.
+   */
+  quote(r: UnsignedEvent, now: number): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
+    const c = this.cfg;
+    const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, network: c.network, margin: c.margin ?? 60, paidBefore: this.current !== "placed" });
+    if (res.pay) this.current = "quoted";
+    return res;
+  }
+
+  /** The wallet paid the accepted quote: `paid`, until a status shows the payment matched. */
+  paid(): void {
+    if (this.current === "quoted") this.current = "paid";
+  }
+
+  /** A status rumor; `undefined` when dropped: not a valid status, not from the order's provider, or naming another order. */
+  status(r: UnsignedEvent): StatusResult | undefined {
+    const s = parseStatus(r);
+    if (!s || r.pubkey !== orderProvider(this.cfg.order) || s.order !== this.cfg.orderId) return undefined;
+    if (rank(this.current) < 3 && rank(s.state) >= rank(this.current)) {
+      this.current = s.state;
+      this.why = s.reason;
+    }
+    const notes = this.cfg.ledger.receive(this.cfg.orderId, this.cfg.order, s.notes);
+    return { phase: this.current, ...(this.why ? { reason: this.why } : {}), notes };
+  }
+
+  /** The keys of the notes counted toward the order, at most `count`, in the order they passed. */
+  counted(): readonly string[] {
+    return this.cfg.ledger.counted(this.cfg.orderId);
+  }
+}

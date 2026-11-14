@@ -122,7 +122,7 @@ export function single(tags: Tag[], name: string): string | undefined {
   return found.length === 1 ? found[0]![0] : undefined;
 }
 
-/** Whether `s` is a `wss://` URL. */
+/** Whether `s` is a `wss://` URL, the scheme written in lowercase as the SNPs write it. */
 export function isWssUrl(s: string): boolean {
   return isUrlOf(s, "wss:");
 }
@@ -133,7 +133,7 @@ export function isHttpsUrl(s: string): boolean {
 }
 
 function isUrlOf(s: string, protocol: string): boolean {
-  if (!s.toLowerCase().startsWith(`${protocol}//`)) return false;
+  if (!s.startsWith(`${protocol}//`)) return false; // the scheme as written: WSS:// is not wss://
   try {
     const u = new URL(s);
     return u.protocol === protocol && u.hostname.length > 0;

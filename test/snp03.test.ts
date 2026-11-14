@@ -40,13 +40,23 @@ const resign = (e: NostrEvent, tags: string[][], content = e.content, kind = e.k
 describe("snp03 vectors", () => {
   it("each announcement parses, with its address", () => {
     const prov = parseProvider(V.provider);
-    expect(prov).toMatchObject({ ok: true, value: { d: "main", url: "https://prov.example", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
+    expect(prov).toMatchObject({ ok: true, value: { d: "main", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
     expect(prov.ok && prov.value.prices).toEqual([{ amount: 1n, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } }]);
     expect(parseNsp(V.nsp)).toMatchObject({ ok: true, value: { d: "main", chains: [GENESIS], algorithms: ["scrypt-aux"], url: "https://nsp.example", fee: 10000 } });
     expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
     expect(parsePay(V.pay_lightning)).toMatchObject({ ok: true, value: { d: "lightning" } });
     for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(address(V[k]), k).toBe(V.addresses[k]);
     expect(nspAddress(V.nsp.pubkey, "main")).toBe(V.addresses.nsp);
+  });
+
+  it("provider_url: a provider with a url tag is not valid (an NSP keeps its url)", () => {
+    expect(V.provider_url.length).toBeGreaterThan(0);
+    for (const c of V.provider_url as { case: string; announcement: NostrEvent; valid: boolean }[]) {
+      const e = c.announcement;
+      const r = e.kind === KIND_PROVIDER ? parseProvider(e) : e.kind === KIND_NSP ? parseNsp(e) : parsePay(e);
+      expect(r.ok, c.case).toBe(c.valid);
+      if (!c.valid && c.announcement.tags.some((t) => t[0] === "url")) expect(r, c.case).toEqual({ ok: false, reason: "url" });
+    }
   });
 
   it("the templates rebuild the vector events", () => {
@@ -65,7 +75,7 @@ describe("snp03 vectors", () => {
 });
 
 describe("snp03 provider", () => {
-  const base = [["d", "main"], ["url", "https://prov.example"], ["g", "sha256d", "24z00"], ["max", "100"]];
+  const base = [["d", "main"], ["g", "sha256d", "24z00"], ["max", "100"]];
   const make = (tags: string[][]) => signEvent({ kind: KIND_PROVIDER, created_at: NOW, tags, content: "" }, sk(SK.PROVIDER));
 
   it("accepts the minimal announcement and -aux algorithms", () => {
@@ -78,17 +88,15 @@ describe("snp03 provider", () => {
     ["wrong kind", signEvent({ kind: 1, created_at: NOW, tags: base, content: "" }, sk(SK.PROVIDER)), "kind"],
     ["no d", make(base.slice(1)), "d"],
     ["two d", make([...base, ["d", "x"]]), "d"],
-    ["no url", make(base.filter((t) => t[0] !== "url")), "url"],
-    ["two urls", make([...base, ["url", "https://b.example"]]), "url"],
-    ["url with trailing slash", make([base[0]!, ["url", "https://prov.example/"], ...base.slice(2)]), "url"],
-    ["http url", make([base[0]!, ["url", "http://prov.example"], ...base.slice(2)]), "url"],
+    ["a url (SNP-06 has no HTTP transport)", make([...base, ["url", "https://prov.example"]]), "url"],
+    ["a url without a value", make([...base, ["url"]]), "url"],
     ["no g", make(base.filter((t) => t[0] !== "g")), "g"],
     ["g without Z-bit", make([...base.filter((t) => t[0] !== "g"), ["g", "sha256d"]]), "g"],
     ["g with unknown algorithm", make([...base, ["g", "blake3", "1z00"]]), "g"],
     ["g twice for one algorithm", make([...base, ["g", "sha256d", "12z00"]]), "g"],
     ["no max", make(base.filter((t) => t[0] !== "max")), "max"],
-    ["max 0", make([...base.slice(0, 3), ["max", "0"]]), "max"],
-    ["max with leading zero", make([...base.slice(0, 3), ["max", "010"]]), "max"],
+    ["max 0", make([...base.slice(0, 2), ["max", "0"]]), "max"],
+    ["max with leading zero", make([...base.slice(0, 2), ["max", "010"]]), "max"],
     ["two max", make([...base, ["max", "5"]]), "max"],
     ["price amount not decimal", make([...base, ["price", "1.5", "sat", "sha256d", "16z00"]]), "price"],
     ["price without unit", make([...base, ["price", "1", "", "sha256d", "16z00"]]), "price"],
@@ -100,7 +108,8 @@ describe("snp03 provider", () => {
   });
 
   it("templates refuse what would not validate", () => {
-    expect(() => providerTemplate({ d: "m", url: "https://x.example/", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 1, prices: [], content: "" }, NOW)).toThrow(TypeError);
+    expect(() => providerTemplate({ d: "m", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 0, prices: [], content: "" }, NOW)).toThrow(TypeError);
+    expect(providerTemplate({ d: "m", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 1, prices: [], content: "" }, NOW).tags.some((t) => t[0] === "url")).toBe(false);
     expect(() => nspTemplate({ d: "m", chains: [GENESIS], algorithms: ["sha256d"], url: "https://x.example", content: "" }, NOW)).toThrow(TypeError);
     expect(() => payTemplate({ d: "lightning", pay: [{ method: "onchain", destination: "bc1q" }], relays: [] }, NOW)).toThrow(TypeError);
     expect(providersFilter("sha256d")).toEqual({ kinds: [31724], "#g": ["sha256d"] });

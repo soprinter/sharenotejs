@@ -122,7 +122,6 @@ function providerOut(ev) {
   return {
     valid: true,
     address: snp03.address(ev),
-    url: x.url,
     max: x.max,
     g: x.algorithms.map((a) => [a.algorithm, snp01.formatZBit(a.max)]),
     price: x.prices.map((q) => [q.amount.toString(), q.unit, q.algorithm, snp01.formatZBit(q.zbit)]),
@@ -174,6 +173,7 @@ function snp03File(v) {
     pay_lightning: payOut(v.pay_lightning),
     withdrawal: v.withdrawal.map((c) => ({ case: c.case, ...withdrawalOut(c.announcement, c.deletions, c.now) })),
     expiration_edges: v.expiration_edges.map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
+    provider_url: (v.provider_url ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
   };
 }
 
@@ -274,25 +274,127 @@ function snp05File(v) {
 /** A delivery outcome: the failing check, "filled" for a passing note after count passing ones, or null. */
 function deliveryCheck(d) {
   if (d.failed !== undefined) return d.failed;
-  return d.surplus ? "filled" : null;
+  return d.filled ? "filled" : null;
 }
 
-function snp06File(v) {
-  const p = snp03.parseProvider(v.announcement, REG);
+function termsOf(ev) {
+  const p = snp03.parseProvider(ev, REG);
   if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
-  const provider = p.value;
-  const order = { valid: snp06.validateOrder(JSON.stringify(v.order), provider).ok, cost: null, unit: null };
-  const price = provider.prices.find((x) => x.algorithm === v.order.g);
-  const z = snp01.parseZBit(v.order.z);
-  if (price && z) Object.assign(order, { cost: Number(snp06.orderCost(price, z, v.order.count)), unit: price.unit });
-  const ledger = new snp06.DeliveryLedger(REG); // one received store for every checker
-  const delivered = ledger.receive("order", v.order, v.delivered.map((d) => d.record)).map((d) => {
-    const check = deliveryCheck(d);
-    return { passes: check === null, H: check === null ? toHex(d.note.hash) : null };
+  return snp06.termsOf(p.value);
+}
+
+function mustOrder(r) {
+  const p = snp06.parseOrder(r);
+  if (!p.ok) throw new Error(`invalid order: ${p.error}`);
+  return p.order;
+}
+
+/** A provider message as the vectors write it. */
+function message(m) {
+  if (m.type === "quote") return { kind: snp06.KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
+  const s = m.status;
+  return { kind: snp06.KIND_STATUS, e: s.order, state: s.state, notes: [...s.notes], ...(s.reason ? { reason: s.reason } : {}) };
+}
+
+function decisionOut(d) {
+  return { action: d.action, reason: d.reason ?? null };
+}
+
+function quoteOut(r) {
+  return { pay: r.pay, reason: r.pay ? null : r.reason };
+}
+
+async function providerStep(book, i) {
+  switch (i.kind) {
+    case "order":
+      return book.receive(i.rumor, i.now, () => i.invoice);
+    case "paid":
+      return book.paid(i.order, i.now);
+    case "start":
+      return book.start(i.order, i.now);
+    case "mined":
+      return book.mined(i.order, fromHex(i.record), i.now);
+    case "stop":
+      return book.stop(i.order, i.reason, i.now);
+    case "tick":
+      return book.expire(i.now);
+    case "forget":
+      book.forget(i.now);
+      return [];
+  }
+  throw new Error(`step kind ${i.kind}`);
+}
+
+function customerStep(c, i) {
+  if (i.kind === "quote") {
+    const r = c.quote(i.rumor, i.now);
+    return { pay: r.pay, state: c.phase, ...(r.pay ? {} : { reason: r.reason }) };
+  }
+  if (i.kind === "paid") {
+    c.paid();
+    return { state: c.phase };
+  }
+  const r = c.status(i.rumor);
+  if (!r) return null;
+  return { state: r.phase, checks: r.notes.map(deliveryCheck), ...(r.reason ? { reason: r.reason } : {}) };
+}
+
+async function snp06File(v) {
+  const main = termsOf(v.announcement);
+  const services = new Map([
+    ["main", main],
+    ["free", termsOf(v.announcement_free)],
+  ]);
+  const o = mustOrder(v.order);
+  const cap = snp06.orderCap(main, o);
+  const order = {
+    id: nostr.eventId(v.order),
+    valid: snp06.validateOrder(o, v.provider, new Map([["main", main]])) === undefined,
+    cost: cap ? Number(cap.amount) : null,
+    unit: cap ? cap.unit : null,
+  };
+  const cfg = { pubkey: v.provider, services, quoteTtl: 0 };
+  const decisions = v.decisions.map((c) => ({ case: c.case, ...decisionOut(snp06.decide(cfg, false, c.rumor, c.now, 0)) }));
+  const ps = v.provider_script;
+  const book = new snp06.OrderBook({ ...cfg, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
+  const providerScript = [];
+  for (const s of ps.steps) providerScript.push({ case: s.case, messages: (await providerStep(book, s.input)).map(message) });
+  const quotes = v.quotes.map((c) => ({
+    case: c.case,
+    ...quoteOut(
+      snp06.checkQuote({ quote: c.quote, order: o, orderId: order.id, terms: termsOf(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before }),
+    ),
+  }));
+  const statuses = v.statuses.map((c) => ({ case: c.case, valid: snp06.parseStatus(c.rumor) !== undefined }));
+  const cs = v.customer_script;
+  const shared = new snp06.DeliveryLedger(REG); // one received store for the customer's orders
+  const customers = new Map(
+    Object.entries(cs.orders).map(([name, r]) => [
+      name,
+      new snp06.Customer({ order: mustOrder(r), orderId: nostr.eventId(r), terms: main, ledger: shared, network: cs.network, margin: cs.margin }),
+    ]),
+  );
+  const customerScript = cs.steps.map((s) => {
+    const c = customers.get(s.order);
+    if (!c) throw new Error(`${s.case}: no order ${s.order}`);
+    return { case: s.case, result: customerStep(c, s.input) };
   });
-  const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...v.order, count: 10 }, [r.record])[0]) }));
-  const orderBodies = (v.order_bodies ?? []).map((c) => ({ case: c.case, valid: snp06.validateOrder(c.body, provider).ok }));
-  return { order, delivered: list(delivered), rejected: list(rejected), order_bodies: orderBodies };
+  const ledger = new snp06.DeliveryLedger(REG); // one received store for every checker
+  const delivered = ledger.receive("order", o, v.delivered.map((d) => d.record)).map((d) => {
+    const check = deliveryCheck(d);
+    return { passes: check === null, H: check === null ? toHex(d.note.hash) : "0".repeat(64) };
+  });
+  const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...o, count: 10 }, [r.record])[0]) }));
+  return {
+    order,
+    decisions,
+    provider_script: providerScript,
+    quotes,
+    statuses,
+    customer_script: customerScript,
+    delivered: list(delivered),
+    rejected: list(rejected),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ snp07
@@ -558,8 +660,30 @@ async function extraCase(c) {
       return { counts: snp04.countsForReward(c.closes === null ? {} : { closes: c.closes }, c.first_seen, c.published) };
     case "delivery": {
       const ledger = new snp06.DeliveryLedger(REG); // one checker per order, one received store for all
-      return { checks: c.deliveries.map((d) => deliveryCheck(ledger.receive(String(d.order), c.orders[d.order], [d.record])[0])) };
+      const orders = c.orders.map(mustOrder);
+      return { checks: c.deliveries.map((d) => deliveryCheck(ledger.receive(String(d.order), orders[d.order], [d.record])[0])) };
     }
+    case "order_decision": {
+      const p = snp03.parseProvider(c.announcement, REG);
+      if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
+      const cfg = { pubkey: c.announcement.pubkey, services: new Map([[p.value.d, snp06.termsOf(p.value)]]), quoteTtl: 0 };
+      return decisionOut(snp06.decide(cfg, false, c.rumor, c.now, 0));
+    }
+    case "order_quote":
+      return quoteOut(
+        snp06.checkQuote({
+          quote: c.quote,
+          order: mustOrder(c.order),
+          orderId: nostr.eventId(c.order),
+          terms: termsOf(c.announcement),
+          now: c.now,
+          network: c.network,
+          margin: c.margin,
+          paidBefore: c.paid_before,
+        }),
+      );
+    case "order_status":
+      return { valid: snp06.parseStatus(c.rumor) !== undefined };
     case "status":
       return { valid: snp08.parseStatus(c.rumor) !== undefined };
     case "report_request":
