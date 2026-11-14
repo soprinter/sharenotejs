@@ -5,7 +5,7 @@
  * @module
  */
 import { bytesToBigInt, fromHex, isDecimal, isLowerHexOf, isPositiveDecimal, toHex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Rumor, type Tag, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Rumor, type Tag, eventId, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, isAlgorithmId, noteKey, split, verifyRecord, weight } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
 import { type Contribution, type OfferEvent, answers, splitReward } from "../snp04/index.js";
@@ -114,6 +114,23 @@ export type Finding =
   | "unverified"
   /** a note that answers the offer is not listed */
   | "omission";
+
+/** Each finding as the spec names its kind (SNP-05 §Auditing); a duplicate key and a non-answering note both make the notes false. */
+export const FINDING_KIND: Readonly<Record<Finding, string>> = Object.freeze({
+  amounts: "provably false: amounts",
+  reward: "provably false: reward",
+  duplicate: "provably false: notes",
+  "not-answering": "provably false: notes",
+  pay: "provably false: pay",
+  unverified: "unverified",
+  omission: "omission",
+});
+
+/** The distinct finding kinds of an audit, sorted; `["consistent"]` when it has none. */
+export function findingKinds(a: Pick<Audit, "findings">): string[] {
+  const k = [...new Set([...a.findings].map((f) => FINDING_KIND[f]))].sort();
+  return k.length > 0 ? k : ["consistent"];
+}
 
 /** Findings that prove the receipt false. */
 export const PROVABLY_FALSE: ReadonlySet<Finding> = new Set(["amounts", "reward", "duplicate", "not-answering", "pay"]);
@@ -244,6 +261,30 @@ export function destinationRequestTemplate(r: DestinationRequest, createdAt: num
     ],
     content: r.content,
   };
+}
+
+/** A destination request as the identity reads it: the request with its rumor id and its issuer. */
+export interface ReceivedDestinationRequest extends DestinationRequest {
+  /** The request rumor's id: the answer's `e`. */
+  readonly id: string;
+  /** The issuer asking. */
+  readonly issuer: string;
+}
+
+/**
+ * Reads a request rumor (SNP-05 §Asking for a destination): `kind:14` with its NIP-01 id, exactly one `p` (the
+ * identity), one `e` (the receipt) and one `amount` (a positive decimal in `sat` or `msat`).
+ */
+export function parseDestinationRequest(r: Rumor): ReceivedDestinationRequest | undefined {
+  if (r.kind !== KIND_DM || !isLowerHexOf(r.pubkey, 32) || r.id !== eventId(r)) return undefined;
+  const [p, e, a] = ["p", "e", "amount"].map((n) => tagsNamed(r.tags, n));
+  if (p!.length !== 1 || e!.length !== 1 || a!.length !== 1) return undefined;
+  const [identity] = p![0]!;
+  const [receiptId] = e![0]!;
+  const [amount, unit] = a![0]!;
+  if (!identity || !isLowerHexOf(identity, 32) || !receiptId || !isLowerHexOf(receiptId, 32) || !amount || !isPositiveDecimal(amount)) return undefined;
+  if (!(DM_UNITS as readonly string[]).includes(unit ?? "")) return undefined;
+  return { id: r.id, issuer: r.pubkey, identity, receiptId, amount: BigInt(amount), unit: unit!, content: r.content };
 }
 
 /** The amount owed in millisatoshi. */

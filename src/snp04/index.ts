@@ -56,7 +56,43 @@ export interface OfferEvent extends Offer {
 }
 
 /** The validity condition an offer breaks (SNP-04 §The offer). */
-export type OfferRule = "signed" | "g" | "z" | "relay" | "reward" | "closes" | "target" | "well-formed" | "method" | "via";
+export type OfferRule =
+  | "signed"
+  | "g"
+  | "z"
+  | "relay"
+  | "reward"
+  | "closes"
+  | "target"
+  | "well-formed"
+  | "method-once"
+  | "via-once"
+  | "method"
+  | "via";
+
+/** Each validity condition in the spec's words, as the vectors name it. */
+export const OFFER_RULE_TEXT: Readonly<Record<OfferRule, string>> = Object.freeze({
+  signed: "a signed kind:1726 event",
+  g: "exactly one g",
+  z: "exactly one z",
+  relay: "at least one relay",
+  reward: "at most one reward",
+  closes: "at most one closes",
+  target: "at most one target",
+  "well-formed": "every listed tag well-formed",
+  "method-once": "one method tag per method",
+  "via-once": "one via tag per kind",
+  method: "method with reward only",
+  via: "via with target only",
+});
+
+/** What an offer rewards (SNP-04 §Answering an offer): work bound to the offer, to its `target`, or to `via` events. */
+export type RewardMode = "offer" | "target" | "via";
+
+/** What an offer rewards: `via` with via kinds, else `target` with a target, else the offer itself. */
+export function rewardMode(offer: Pick<Offer, "target" | "via">): RewardMode {
+  return offer.via.length > 0 ? "via" : offer.target !== undefined ? "target" : "offer";
+}
 
 /** The unsigned offer event. Throws when it would not be valid. */
 export function offerTemplate(o: Offer, createdAt: number): EventTemplate {
@@ -108,7 +144,8 @@ function readOffer(e: EventTemplate, reg: Registry): { ok: true; offer: Offer } 
     reward = { amount: BigInt(amount), unit };
   }
   const methods = t("method").map((m) => m[0] ?? "");
-  if (!methods.every((m) => (METHODS as readonly string[]).includes(m)) || new Set(methods).size !== methods.length) return bad("well-formed");
+  if (!methods.every((m) => (METHODS as readonly string[]).includes(m))) return bad("well-formed");
+  if (new Set(methods).size !== methods.length) return bad("method-once");
   let closes: number | undefined;
   if (cl!.length === 1) {
     const c = cl![0]![0] ?? "";
@@ -118,7 +155,8 @@ function readOffer(e: EventTemplate, reg: Registry): { ok: true; offer: Offer } 
   const target = tg!.length === 1 ? (tg![0]![0] ?? "") : undefined;
   if (target !== undefined && !isLowerHexOf(target, 32)) return bad("well-formed");
   const viaRaw = t("via").map((v) => v[0] ?? "");
-  if (!viaRaw.every((v) => isDecimal(v) && Number(v) <= MAX_VIA) || new Set(viaRaw).size !== viaRaw.length) return bad("well-formed");
+  if (!viaRaw.every((v) => isDecimal(v) && Number(v) <= MAX_VIA)) return bad("well-formed");
+  if (new Set(viaRaw).size !== viaRaw.length) return bad("via-once");
   const relayUrls = relays!.map((r) => r[0] ?? "");
   if (!relayUrls.every(isWssUrl)) return bad("well-formed");
   if (methods.length > 0 && !reward) return bad("method");
@@ -158,12 +196,33 @@ export type AnswerFailure =
   | "denomination"
   /** the `via` event's id or signature does not verify */
   | "event-signed"
-  /** the `via` event's kind is not one of the offer's */
-  | "event-kind"
   /** the `via` event is not signed by the note's identity */
   | "event-identity"
+  /** the `via` event's kind is not one of the offer's */
+  | "event-kind"
   /** the `via` event has no `e` tag to the target */
   | "event-target";
+
+/** The answering check a note fails, in the spec's words (the binding check named for the offer's mode). */
+export function answerFailureText(offer: Pick<Offer, "target" | "via">, failure: AnswerFailure): string {
+  switch (failure) {
+    case "verifies":
+      return "verifies ATTRIBUTED";
+    case "algorithm":
+      return "algorithm equals g";
+    case "binding":
+      return { offer: "binding is the offer id", target: "binding is the target id", via: "binding is an event of a via kind" }[rewardMode(offer)];
+    case "denomination":
+      return "target at most the z target";
+    case "event-signed":
+    case "event-identity":
+      return "event signed by the note's identity";
+    case "event-kind":
+      return "event kind in via";
+    case "event-target":
+      return "event references the target";
+  }
+}
 
 /** The result of the answering checks. */
 export type Answer = { readonly ok: true; readonly note: Verification } | { readonly ok: false; readonly failure: AnswerFailure; readonly note: Verification };
@@ -176,7 +235,7 @@ export function rewardedBinding(offer: OfferEvent): string {
 /**
  * Whether a note answers the offer: it verifies `ATTRIBUTED`, in the offer's algorithm, with the binding the offer
  * rewards, at least the offer's denomination. For an offer with `via`, `event` is the event the note is bound to,
- * which must verify, be of a `via` kind, be signed by the note's identity and reference the target.
+ * which must verify, be signed by the note's identity, be of a `via` kind and reference the target (in that order).
  */
 export function answers(offer: OfferEvent, record: Uint8Array, event?: NostrEvent, reg: Registry = REGISTRY): Answer {
   const note = verifyRecord(record, reg);
@@ -191,8 +250,8 @@ export function answers(offer: OfferEvent, record: Uint8Array, event?: NostrEven
   if (target(f.zbit) > target(offer.zbit)) return no("denomination");
   if (offer.via.length > 0) {
     if (!verifyEvent(event)) return no("event-signed");
-    if (!offer.via.includes(event.kind)) return no("event-kind");
     if (event.pubkey !== toHex(f.identity)) return no("event-identity");
+    if (!offer.via.includes(event.kind)) return no("event-kind");
     if (!event.tags.some((t) => t[0] === "e" && t[1] === offer.target)) return no("event-target");
   }
   return { ok: true, note };
@@ -253,7 +312,7 @@ export function splitReward(offer: Offer, counted: ReadonlyMap<string, Contribut
  * Whether a note counts for the reward (SNP-04 §Contributions): the issuer first saw it at or after it published
  * the offer, and strictly before `closes` when the offer has one. Times in Unix seconds, as the issuer observed them.
  */
-export function countsForReward(offer: Offer, firstSeen: number, offerPublished: number): boolean {
+export function countsForReward(offer: Pick<Offer, "closes">, firstSeen: number, offerPublished: number): boolean {
   return firstSeen >= offerPublished && (offer.closes === undefined || firstSeen < offer.closes);
 }
 

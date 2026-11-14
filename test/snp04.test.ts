@@ -10,7 +10,10 @@ import {
   answers,
   contributionFilters,
   contributions,
+  OFFER_RULE_TEXT,
+  answerFailureText,
   countsForReward,
+  rewardMode,
   offerTemplate,
   offersFilter,
   rewardedBinding,
@@ -55,7 +58,9 @@ describe("snp04 vectors", () => {
   });
 
   it.each<{ rule: string; case: string; offer: unknown }>(V.invalid_offers)("invalid: $case ($rule)", (c) => {
-    expect(validateOffer(c.offer)).toEqual({ ok: false, rule: RULE[c.rule] });
+    const v = validateOffer(c.offer);
+    expect(v).toEqual({ ok: false, rule: RULE[c.rule] });
+    if (!v.ok) expect(OFFER_RULE_TEXT[v.rule]).toBe(c.rule);
   });
 
   it.each<{ worker: string; record: string; H: string }>(V.notes)("$worker's note answers", (c) => {
@@ -65,7 +70,27 @@ describe("snp04 vectors", () => {
   });
 
   it.each<{ case: string; fails_check: string; record: string }>(V.not_answering)("does not answer: $case", (c) => {
-    expect(answers(offer, fromHex(c.record))).toMatchObject({ ok: false, failure: FAILS[c.fails_check] });
+    const a = answers(offer, fromHex(c.record));
+    expect(a).toMatchObject({ ok: false, failure: FAILS[c.fails_check] });
+    if (!a.ok) expect(answerFailureText(offer, a.failure)).toBe(c.fails_check);
+  });
+
+  it("via event checks run signed, identity, kind, target: another key's event of another kind fails identity", () => {
+    const o = valid(V.via_events.offer);
+    const ev = signEvent({ kind: 1, created_at: NOW, tags: [["e", o.target!]], content: "" }, sk(SK.MALLORY));
+    const rec = mineRecord({ algorithm: o.algorithm, identity: pkBytes(SK.ALICE), zbit: o.zbit, binding: fromHex(ev.id) });
+    expect(answers(o, rec, ev)).toMatchObject({ ok: false, failure: "event-identity" });
+  });
+
+  it("rule and check texts, and the reward mode", () => {
+    expect(Object.keys(OFFER_RULE_TEXT).length).toBe(12);
+    expect(rewardMode(offer)).toBe("offer");
+    expect(rewardMode(valid(V.on_target.offer))).toBe("target");
+    expect(rewardMode(valid(V.via_events.offer))).toBe("via");
+    expect(answerFailureText(valid(V.on_target.offer), "binding")).toBe("binding is the target id");
+    expect(answerFailureText(valid(V.via_events.offer), "binding")).toBe("binding is an event of a via kind");
+    expect(answerFailureText(offer, "event-signed")).toBe("event signed by the note's identity");
+    expect(answerFailureText(offer, "event-target")).toBe("event references the target");
   });
 
   it("contributions count a duplicate once; the split is 429 / 571", () => {
@@ -127,12 +152,12 @@ describe("snp04 offers", () => {
     ["z not canonical", [base[0]!, ["z", "08z00"], base[2]!], "well-formed"],
     ["reward with leading zero", [...base, ["reward", "010", "sat"]], "well-formed"],
     ["reward without unit", [...base, ["reward", "10"]], "well-formed"],
-    ["duplicate method", [...base, ["reward", "1", "sat"], ["method", "onchain"], ["method", "onchain"]], "well-formed"],
+    ["duplicate method", [...base, ["reward", "1", "sat"], ["method", "onchain"], ["method", "onchain"]], "method-once"],
     ["closes not decimal", [...base, ["closes", "soon"]], "well-formed"],
     ["target not an id", [...base, ["target", "AB".repeat(32)]], "well-formed"],
     ["via above 65535", [...base, ["target", T], ["via", "65536"]], "well-formed"],
     ["via with leading zero", [...base, ["target", T], ["via", "07"]], "well-formed"],
-    ["via twice for one kind", [...base, ["target", T], ["via", "7"], ["via", "7"]], "well-formed"],
+    ["via twice for one kind", [...base, ["target", T], ["via", "7"], ["via", "7"]], "via-once"],
     ["relay not wss", [base[0]!, base[1]!, ["relay", "https://r.example"]], "well-formed"],
     ["via without target", [...base, ["via", "7"]], "via"],
   ])("refuses %s (%s)", (_n, tags, rule) => {

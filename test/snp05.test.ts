@@ -6,7 +6,10 @@ import { type OfferEvent, contributions, validateOffer } from "../src/snp04/inde
 import {
   type Finding,
   type Receipt,
+  FINDING_KIND,
   KIND_RECEIPT,
+  findingKinds,
+  parseDestinationRequest,
   audit,
   checkInvoiceAnswer,
   destinationRequestTemplate,
@@ -34,16 +37,7 @@ const receipt = (e: unknown, o: OfferEvent = offer): Receipt => {
   if (!r.ok) throw new Error(r.reason);
   return r.receipt;
 };
-const LABEL: Record<Finding, string> = {
-  amounts: "provably false: amounts",
-  reward: "provably false: reward",
-  duplicate: "provably false: notes",
-  "not-answering": "provably false: notes",
-  pay: "provably false: pay",
-  unverified: "unverified",
-  omission: "omission",
-};
-const labels = (f: ReadonlySet<Finding>) => [...new Set([...f].map((x) => LABEL[x]))].sort();
+const labels = (f: ReadonlySet<Finding>) => [...new Set([...f].map((x) => FINDING_KIND[x]))].sort();
 
 describe("snp05 vectors", () => {
   it.each<{ case: string; receipt: NostrEvent; expect: string[]; omitted?: string[] }>(V.receipts)("$case → $expect", (c) => {
@@ -51,6 +45,7 @@ describe("snp05 vectors", () => {
     expect(labels(a.findings)).toEqual(c.expect.filter((x) => x !== "consistent").sort());
     expect(a.findings.size === 0).toBe(c.expect.includes("consistent"));
     if (c.omitted) expect(a.omitted).toEqual(c.omitted);
+    expect(findingKinds(a)).toEqual([...c.expect].sort());
     expect(a.provablyFalse).toBe(c.expect.some((x) => x.startsWith("provably false")));
   });
 
@@ -68,6 +63,23 @@ describe("snp05 vectors", () => {
     expect({ ...t, pubkey: dr.request.pubkey }).toEqual(dr.request);
     expect(owedMsat(BigInt(amt[1]), amt[2])).toBe(BigInt(dr.owed_msat));
     for (const c of dr.invoices) expect(hrpAmountMsat(c.hrp) === BigInt(dr.owed_msat), c.case).toBe(c.pay);
+  });
+
+  it("the identity reads the request rumor", () => {
+    const dr = V.destination_request;
+    const r = makeRumor(dr.request, dr.request.pubkey);
+    const p = parseDestinationRequest(r)!;
+    expect(p).toEqual({ id: r.id, issuer: dr.request.pubkey, identity: dr.request.tags[0][1], receiptId: dr.request.tags[1][1], amount: 222n, unit: "sat", content: dr.request.content });
+    expect(owedMsat(p.amount, p.unit)).toBe(BigInt(dr.owed_msat));
+    expect(parseDestinationRequest({ ...r, id: "00".repeat(32) })).toBeUndefined(); // not its NIP-01 id
+    const re = (tags: string[][]) => makeRumor({ ...dr.request, tags }, dr.request.pubkey);
+    const [p1, e1] = dr.request.tags;
+    expect(parseDestinationRequest(re([p1, e1, ["amount", "222", "btc"]]))).toBeUndefined();
+    expect(parseDestinationRequest(re([p1, e1, ["amount", "0", "sat"]]))).toBeUndefined();
+    expect(parseDestinationRequest(re([p1, e1, ["amount", "222", "msat"]]))).toMatchObject({ amount: 222n, unit: "msat" });
+    expect(parseDestinationRequest(re([p1, p1, e1, ["amount", "1", "sat"]]))).toBeUndefined();
+    expect(parseDestinationRequest(re([p1, ["amount", "1", "sat"]]))).toBeUndefined();
+    expect(parseDestinationRequest({ ...re(dr.request.tags), kind: 4 })).toBeUndefined();
   });
 
   it("the receipt template reproduces the issuer's counted-all receipt", () => {
