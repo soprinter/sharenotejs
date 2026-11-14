@@ -58,7 +58,7 @@
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^2.0.1",
     "nostr-tools": "^2.25.4",
-    "tr46": "^7.0.0"
+    "tr46": "^6.0.0"
   },
   "engines": {
     "node": ">=20"
