@@ -6,6 +6,7 @@
  * | Namespace | SNP |
  * |---|---|
  * | `snp01` | Proof of Energy — SN4U record, verdicts, Z-arithmetic, `kind:1723` |
+ * | `snp02` | Z-Chain — `-aux` algorithms, commitment, slot, proofs, merged notes, hashrate |
  *
  * plus the shared `nostr` (NIP-01 events), `nip98` (HTTP Auth) and `bytes` helpers.
  *
@@ -15,3 +16,4 @@ export * as bytes from "./bytes.js";
 export * as nostr from "./nostr.js";
 export * as nip98 from "./nip98.js";
 export * as snp01 from "./snp01/index.js";
+export * as snp02 from "./snp02/index.js";
