@@ -1,0 +1,295 @@
+/**
+ * SNP-08 at the rig: versions, the lifecycle, the queue and the statuses it sends — the state machine of the
+ * snps reference model (`vectors/ref/ask.py`), with the spec's rules where the model is silent.
+ *
+ * @module
+ */
+import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
+import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
+import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
+
+/** A rig's configuration, set by its operator. */
+export interface RigConfig {
+  /** Owner keys and their rank (higher first). */
+  readonly owners: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  /** The algorithms the rig mines. */
+  readonly algorithms: readonly string[];
+  /** The rig's share size: the Z-bit of each note when an ask has no `z`. */
+  readonly defaultZ: string;
+  /** Most asks queued or running; more are refused `queue-full`. Default 8. */
+  readonly maxQueue?: number;
+  /** Furthest `expiration` ahead the rig accepts, in seconds; further is refused `over-limit`. Default unbounded. */
+  readonly maxAhead?: number;
+}
+
+/** An ask as the rig holds it. */
+export interface HeldAsk {
+  readonly owner: string;
+  readonly d: string;
+  readonly state: AskState;
+  /** `created_at` and rumor id of the version applied. */
+  readonly version: readonly [number, string];
+  /** The resolved ask; absent for a refused first version. */
+  readonly ask?: Ask & { readonly g: string; readonly z: ZBit; readonly identity: string };
+  readonly reason?: AskReason;
+  /** Total SNP-01 weight mined for it, each proof once (the caller's duty). */
+  readonly progress: bigint;
+  readonly notes: number;
+}
+
+const FINAL: readonly AskState[] = ["done", "expired", "failed", "refused"];
+const LIVE: readonly AskState[] = ["queued", "running"];
+
+interface Held {
+  owner: string;
+  d: string;
+  arrival: number;
+  state: AskState;
+  version: [number, string];
+  ask?: Ask & { g: string; z: ZBit; identity: string };
+  want?: bigint;
+  reason?: AskReason;
+  progress: bigint;
+  notes: number;
+}
+
+/**
+ * The rig's ask state machine. Each input returns the statuses the rig sends, in order. Rumors arrive already
+ * unwrapped (NIP-59) with their seal checked.
+ */
+export class Rig {
+  private readonly owners: ReadonlyMap<string, number>;
+  private readonly asks = new Map<string, Held>();
+  private arrivals = 0;
+  private head?: Held;
+
+  constructor(private readonly cfg: RigConfig) {
+    this.owners = cfg.owners instanceof Map ? cfg.owners : new Map(Object.entries(cfg.owners));
+    if (!parseZBit(cfg.defaultZ)) throw new TypeError("defaultZ must be a Z-bit");
+  }
+
+  /** A `kind:1728` rumor received at `now`. */
+  ask(r: UnsignedEvent, now: number): Status[] {
+    const out: Status[] = [];
+    if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
+    const vid = eventId(r);
+    const d = tagsNamed(r.tags, "d")[0]?.[0];
+    const expRaw = tagsNamed(r.tags, "expiration")[0]?.[0];
+    const exp = expRaw !== undefined && /^(?:0|[1-9][0-9]*)$/.test(expRaw) ? Number(expRaw) : undefined;
+    const key = `${r.pubkey}:${d}`;
+    const a = d === undefined ? undefined : this.asks.get(key);
+    if (exp !== undefined && exp <= now && !a) return out; // received expired: dropped
+    if (a && FINAL.includes(a.state)) return [this.status(a, a.version[1], a.state, a.reason)]; // final: answered again
+    if (a && !newer([r.created_at, vid], a.version)) return out; // older or the same version: ignored
+
+    const refuse = (reason: AskReason): Status[] => {
+      if (a) return [{ d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
+      const s: Status = { d: d ?? null, e: vid, state: "refused", reason };
+      if (d !== undefined && /^[0-9a-f]{64}$/.test(d)) {
+        // a refused first version is final
+        this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, progress: 0n, notes: 0 });
+      }
+      return [s];
+    };
+
+    const p = parseAsk(r);
+    if (!p.ok) return refuse("invalid-tag");
+    let g = p.ask.g;
+    if (g === undefined) {
+      if (this.cfg.algorithms.length !== 1) return refuse("ambiguous-algorithm");
+      g = this.cfg.algorithms[0]!;
+    }
+    if (!this.cfg.algorithms.includes(g)) return refuse("unsupported-algorithm");
+    const resolved = { ...p.ask, g, z: p.ask.z ?? parseZBit(this.cfg.defaultZ)!, identity: p.ask.identity ?? r.pubkey };
+    if (a?.ask && (resolved.b !== a.ask.b || resolved.g !== a.ask.g || resolved.identity !== a.ask.identity)) return refuse("immutable");
+    if (this.cfg.maxAhead !== undefined && resolved.expiration - now > this.cfg.maxAhead) return refuse("over-limit");
+
+    let held = a;
+    if (!held) {
+      if (this.queue().length >= (this.cfg.maxQueue ?? 8)) return refuse("queue-full");
+      held = { owner: r.pubkey, d: p.ask.d, arrival: ++this.arrivals, state: "queued", version: [r.created_at, vid], progress: 0n, notes: 0 };
+      this.asks.set(key, held);
+    }
+    held.version = [r.created_at, vid];
+    held.ask = resolved;
+    held.want = resolved.want ? weight(resolved.want) : undefined;
+    if (resolved.expiration <= now) {
+      this.end(held, "expired", out); // cancelled
+      return out;
+    }
+    out.push(this.status(held, vid, held.state));
+    this.reschedule(out);
+    return out;
+  }
+
+  /** Time passes: asks at their expiration end — `done` without `want`, `expired` with it. */
+  tick(now: number): Status[] {
+    const out: Status[] = [];
+    for (const a of [...this.asks.values()].sort((x, y) => x.arrival - y.arrival))
+      if (LIVE.includes(a.state) && a.ask!.expiration <= now) this.end(a, a.want === undefined ? "done" : "expired", out);
+    return out;
+  }
+
+  /** The running ask's notes add their SNP-01 weight (each proof once); it is `done` when the sum reaches `want`. */
+  mined(w: bigint, notes = 1): Status[] {
+    const out: Status[] = [];
+    const a = this.head;
+    if (!a || w < 0n) return out;
+    a.progress += w;
+    a.notes += notes;
+    if (a.want !== undefined && a.progress >= a.want) this.end(a, "done", out);
+    return out;
+  }
+
+  /** The operator stops an ask: `failed`, `stopped`. */
+  stop(owner: string, d: string): Status[] {
+    return this.fail(owner, d, "stopped");
+  }
+
+  /** The rig can no longer mine an ask (`unavailable`), or its operator stopped it (`stopped`). */
+  fail(owner: string, d: string, reason: "unavailable" | "stopped"): Status[] {
+    const out: Status[] = [];
+    const a = this.asks.get(`${owner}:${d}`);
+    if (a && LIVE.includes(a.state)) this.end(a, "failed", out, reason);
+    return out;
+  }
+
+  /** The running ask, if any. */
+  get running(): HeldAsk | undefined {
+    return this.head ? view(this.head) : undefined;
+  }
+
+  /** The queue order: rank, then priority, then arrival; the head runs. */
+  queued(): HeldAsk[] {
+    return this.queue().map(view);
+  }
+
+  /** An ask the rig holds. */
+  get(owner: string, d: string): HeldAsk | undefined {
+    const a = this.asks.get(`${owner}:${d}`);
+    return a ? view(a) : undefined;
+  }
+
+  /** The progress tag of an ask: notes mined and their total read back as a Z-bit (none before the first note). */
+  progress(owner: string, d: string): { notes: number; zbit: ZBit } | undefined {
+    const a = this.asks.get(`${owner}:${d}`);
+    return a && a.progress > 0n ? { notes: a.notes, zbit: zbitOfWeight(a.progress) } : undefined;
+  }
+
+  /** Forgets final asks whose expiration has passed: the rig keeps each ask's state until its expiration. */
+  forget(now: number): void {
+    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && (a.ask?.expiration ?? -Infinity) < now) this.asks.delete(k);
+  }
+
+  private rank(a: Held): number {
+    return this.owners.get(a.owner) ?? 0;
+  }
+
+  private queue(): Held[] {
+    return [...this.asks.values()]
+      .filter((a) => LIVE.includes(a.state))
+      .sort((x, y) => this.rank(y) - this.rank(x) || y.ask!.priority - x.ask!.priority || x.arrival - y.arrival);
+  }
+
+  private status(a: Held, e: string, state: AskState, reason?: AskReason): Status {
+    const s: { -readonly [K in keyof Status]: Status[K] } = { d: a.d, e, state };
+    if (reason) s.reason = reason;
+    if (state === "queued" || state === "running") {
+      s.g = a.ask!.g;
+      s.z = formatZBit(a.ask!.z);
+    }
+    if (state === "queued") s.queue = this.queue().indexOf(a) + 1;
+    return s;
+  }
+
+  private reschedule(out: Status[]): void {
+    const next = this.queue()[0];
+    if (next === this.head) return;
+    if (this.head && this.head.state === "running") {
+      this.head.state = "queued";
+      out.push(this.status(this.head, this.head.version[1], "queued"));
+    }
+    this.head = next;
+    if (next) {
+      next.state = "running";
+      out.push(this.status(next, next.version[1], "running"));
+    }
+  }
+
+  private end(a: Held, state: AskState, out: Status[], reason?: AskReason): void {
+    a.state = state;
+    out.push(this.status(a, a.version[1], state, reason));
+    if (a.reason === undefined && reason) a.reason = reason;
+    if (this.head === a) this.head = undefined;
+    this.reschedule(out);
+  }
+}
+
+function newer(v: readonly [number, string], than: readonly [number, string]): boolean {
+  return v[0] > than[0] || (v[0] === than[0] && v[1] > than[1]);
+}
+
+function view(a: Held): HeldAsk {
+  return {
+    owner: a.owner,
+    d: a.d,
+    state: a.state,
+    version: [a.version[0], a.version[1]],
+    ...(a.ask ? { ask: a.ask } : {}),
+    ...(a.reason ? { reason: a.reason } : {}),
+    progress: a.progress,
+    notes: a.notes,
+  };
+}
+
+
+/** A report request the rig is answering. */
+export interface ReportSubscription {
+  readonly owner: string;
+  /** Rumor id of the request: the reports' `e`. */
+  readonly request: string;
+  readonly createdAt: number;
+  readonly expiration: number;
+  readonly every?: number;
+  /** When the next report is due. */
+  readonly next: number;
+}
+
+/**
+ * The rig's report requests (SNP-08 §The report): one per owner, a newer request replacing an older one; a request
+ * received expired, or not from an owner, is dropped without answer. Without `every` the rig answers once; with
+ * it, every `every` seconds until `expiration`.
+ */
+export class ReportSchedule {
+  private readonly subs = new Map<string, ReportSubscription>();
+
+  constructor(private readonly owners: ReadonlySet<string>) {}
+
+  /** A `kind:1730` request rumor received at `now`; returns whether the rig takes it (and answers now). */
+  receive(r: UnsignedEvent, now: number): boolean {
+    if (!this.owners.has(r.pubkey)) return false;
+    const req = parseReportRequest(r);
+    if (!req || req.expiration <= now) return false;
+    const id = eventId(r);
+    const cur = this.subs.get(r.pubkey);
+    if (cur && !newer([r.created_at, id], [cur.createdAt, cur.request])) return false;
+    this.subs.set(r.pubkey, { owner: r.pubkey, request: id, createdAt: r.created_at, expiration: req.expiration, ...(req.every !== undefined ? { every: req.every } : {}), next: now });
+    return true;
+  }
+
+  /** The reports due at `now`, each marked sent; finished requests are dropped. */
+  due(now: number): ReportSubscription[] {
+    const out: ReportSubscription[] = [];
+    for (const [owner, s] of this.subs) {
+      if (now >= s.expiration) {
+        this.subs.delete(owner);
+        continue;
+      }
+      if (now < s.next) continue;
+      out.push(s);
+      if (s.every === undefined) this.subs.delete(owner);
+      else this.subs.set(owner, { ...s, next: now + s.every });
+    }
+    return out;
+  }
+}

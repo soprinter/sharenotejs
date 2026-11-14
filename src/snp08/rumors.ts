@@ -1,0 +1,284 @@
+/**
+ * SNP-08 rumors: the ask (`kind:1728`), the status (`kind:1729`), the report request and report (`kind:1730`).
+ *
+ * @module
+ */
+import { isDecimal, isLowerHex, isLowerHexOf } from "../bytes.js";
+import { type EventTemplate, type Tag, isWssUrl, isXOnlyHex, tagsNamed } from "../nostr.js";
+import { type ZBit, formatZBit, isAlgorithmId, parseZBit } from "../snp01/index.js";
+
+/** The ask kind. */
+export const KIND_ASK = 1728;
+/** The status kind. */
+export const KIND_STATUS = 1729;
+/** The report request and report kind. */
+export const KIND_REPORT = 1730;
+/** Shortest report interval, in seconds. */
+export const MIN_EVERY = 60;
+
+/** An ask's tags (SNP-08 §The ask). */
+export interface Ask {
+  /** Ask id: 64 lowercase hex. */
+  readonly d: string;
+  /** Unix seconds at which the ask ends. */
+  readonly expiration: number;
+  /** The binding, lowercase hex. */
+  readonly b: string;
+  readonly relays: readonly string[];
+  /** Total work wanted. */
+  readonly want?: ZBit;
+  /** The Z-bit of each note. */
+  readonly z?: ZBit;
+  /** An SNP-01 or SNP-02 algorithm id. */
+  readonly g?: string;
+  /** The key the notes credit (x-only hex). */
+  readonly identity?: string;
+  /** Order among the owner's own asks, higher first; default 0. */
+  readonly priority: number;
+}
+
+const INTEGER = /^-?(?:0|[1-9][0-9]*)$/;
+
+/** The unsigned ask rumor template. Throws on a field the ask cannot carry. */
+export function askTemplate(a: Ask, createdAt: number): EventTemplate {
+  const tags: Tag[] = [
+    ["d", a.d],
+    ["expiration", String(a.expiration)],
+    ["b", a.b],
+    ...a.relays.map((r) => ["relay", r]),
+  ];
+  if (a.want) tags.push(["want", formatZBit(a.want)]);
+  if (a.z) tags.push(["z", formatZBit(a.z)]);
+  if (a.g !== undefined) tags.push(["g", a.g]);
+  if (a.identity !== undefined) tags.push(["identity", a.identity]);
+  if (a.priority !== 0) tags.push(["priority", String(a.priority)]);
+  const t = { kind: KIND_ASK, created_at: createdAt, tags, content: "" };
+  if (!parseAsk(t).ok) throw new TypeError("invalid ask");
+  return t;
+}
+
+/**
+ * Reads an ask's tags. Each listed tag appears at most once (`relay` any number of times) and is well-formed; `d`,
+ * `expiration` and `b` are required. Otherwise `invalid-tag`. Unlisted tags are ignored.
+ */
+export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask } | { ok: false } {
+  const bad = { ok: false as const };
+  if (r.kind !== KIND_ASK) return bad;
+  const one = (n: string): string | undefined | null => {
+    const t = tagsNamed(r.tags, n);
+    if (t.length > 1) return null;
+    return t.length === 1 ? (t[0]![0] ?? null) : undefined;
+  };
+  const d = one("d");
+  const exp = one("expiration");
+  const b = one("b");
+  if (typeof d !== "string" || !isLowerHexOf(d, 32)) return bad;
+  if (typeof exp !== "string" || !isDecimal(exp) || !Number.isSafeInteger(Number(exp))) return bad;
+  if (typeof b !== "string" || !isLowerHex(b)) return bad;
+  const relays = tagsNamed(r.tags, "relay").map((t) => t[0] ?? "");
+  if (!relays.every(isWssUrl)) return bad;
+  const [want, z, g, identity, priority] = ["want", "z", "g", "identity", "priority"].map(one);
+  if (want === null || z === null || g === null || identity === null || priority === null) return bad;
+  const wantZ = want === undefined ? undefined : parseZBit(want);
+  const zZ = z === undefined ? undefined : parseZBit(z);
+  if (want !== undefined && !wantZ) return bad;
+  if (z !== undefined && !zZ) return bad;
+  if (g !== undefined && !isAlgorithmId(g)) return bad;
+  if (identity !== undefined && !isXOnlyHex(identity)) return bad;
+  if (priority !== undefined && (!INTEGER.test(priority) || !Number.isSafeInteger(Number(priority)))) return bad;
+  return {
+    ok: true,
+    ask: {
+      d,
+      expiration: Number(exp),
+      b,
+      relays,
+      ...(wantZ ? { want: wantZ } : {}),
+      ...(zZ ? { z: zZ } : {}),
+      ...(g !== undefined ? { g } : {}),
+      ...(identity !== undefined ? { identity } : {}),
+      priority: priority === undefined ? 0 : Number(priority),
+    },
+  };
+}
+
+/** An ask's state (SNP-08 §Lifecycle). */
+export type AskState = "queued" | "running" | "done" | "expired" | "failed" | "refused";
+
+/** Why an ask was refused or failed. */
+export type AskReason =
+  | "unsupported-algorithm"
+  | "ambiguous-algorithm"
+  | "immutable"
+  | "invalid-tag"
+  | "queue-full"
+  | "over-limit"
+  | "unavailable"
+  | "stopped";
+
+/** A status, as the rig decides it: the core of a `kind:1729` rumor. */
+export interface Status {
+  /** The ask id; `null` when the refused rumor had none. */
+  readonly d: string | null;
+  /** Rumor id of the version applied. */
+  readonly e: string;
+  readonly state: AskState;
+  /** Resolved algorithm, when queued or running. */
+  readonly g?: string;
+  /** Resolved Z-bit, when queued or running. */
+  readonly z?: string;
+  /** Position when queued, 1 = first in the queue order. */
+  readonly queue?: number;
+  readonly reason?: AskReason;
+}
+
+/** What a status adds beyond the rig's decision. */
+export interface StatusExtras {
+  /** Notes mined so far, each proof once, and their total read back as a Z-bit. */
+  readonly progress?: { readonly notes: number; readonly zbit: ZBit };
+  /** Hashes per second, when running. */
+  readonly rate?: bigint;
+}
+
+/** The status rumor template. */
+export function statusTemplate(s: Status, createdAt: number, extras: StatusExtras = {}): EventTemplate {
+  const tags: Tag[] = [];
+  if (s.d !== null) tags.push(["d", s.d]);
+  tags.push(["e", s.e], ["state", s.state]);
+  if (s.g !== undefined) tags.push(["g", s.g]);
+  if (s.z !== undefined) tags.push(["z", s.z]);
+  if (s.queue !== undefined) tags.push(["queue", String(s.queue)]);
+  if (extras.progress) tags.push(["progress", String(extras.progress.notes), formatZBit(extras.progress.zbit)]);
+  if (extras.rate !== undefined) tags.push(["rate", extras.rate.toString()]);
+  if (s.reason !== undefined) tags.push(["reason", s.reason]);
+  return { kind: KIND_STATUS, created_at: createdAt, tags, content: "" };
+}
+
+const STATES: readonly string[] = ["queued", "running", "done", "expired", "failed", "refused"];
+const REASONS: readonly string[] = ["unsupported-algorithm", "ambiguous-algorithm", "immutable", "invalid-tag", "queue-full", "over-limit", "unavailable", "stopped"];
+
+/** Reads a status rumor; `undefined` when it is not one. */
+export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusExtras) | undefined {
+  if (r.kind !== KIND_STATUS) return undefined;
+  const v = (n: string) => tagsNamed(r.tags, n)[0];
+  const e = v("e")?.[0];
+  const state = v("state")?.[0];
+  if (!e || !isLowerHexOf(e, 32) || !state || !STATES.includes(state)) return undefined;
+  const reason = v("reason")?.[0];
+  if (reason !== undefined && !REASONS.includes(reason)) return undefined;
+  const queue = v("queue")?.[0];
+  const progress = v("progress");
+  const rate = v("rate")?.[0];
+  const pz = progress ? parseZBit(progress[1] ?? "") : undefined;
+  if (queue !== undefined && !/^[1-9][0-9]*$/.test(queue)) return undefined;
+  if (progress && (!isDecimal(progress[0] ?? "") || !pz)) return undefined;
+  if (rate !== undefined && !isDecimal(rate)) return undefined;
+  return {
+    d: v("d")?.[0] ?? null,
+    e,
+    state: state as AskState,
+    ...(v("g") ? { g: v("g")![0]! } : {}),
+    ...(v("z") ? { z: v("z")![0]! } : {}),
+    ...(queue !== undefined ? { queue: Number(queue) } : {}),
+    ...(reason !== undefined ? { reason: reason as AskReason } : {}),
+    ...(progress && pz ? { progress: { notes: Number(progress[0]), zbit: pz } } : {}),
+    ...(rate !== undefined ? { rate: BigInt(rate) } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------- report
+
+/** A report request (owner → rig). */
+export interface ReportRequest {
+  readonly expiration: number;
+  /** Answer at this interval (≥ 60 s) until `expiration`; absent ⇒ once. */
+  readonly every?: number;
+}
+
+/** The report request rumor template. */
+export function reportRequestTemplate(r: ReportRequest, createdAt: number): EventTemplate {
+  const tags: Tag[] = [["expiration", String(r.expiration)]];
+  if (r.every !== undefined) tags.push(["every", String(r.every)]);
+  const t = { kind: KIND_REPORT, created_at: createdAt, tags, content: "" };
+  if (!parseReportRequest(t)) throw new TypeError("invalid report request");
+  return t;
+}
+
+/** Reads a report request: one `expiration`, an optional `every` of at least 60, and no `e` (which marks a report). */
+export function parseReportRequest(r: { kind: number; tags: Tag[] }): ReportRequest | undefined {
+  if (r.kind !== KIND_REPORT || tagsNamed(r.tags, "e").length > 0) return undefined;
+  const exp = tagsNamed(r.tags, "expiration");
+  const every = tagsNamed(r.tags, "every");
+  if (exp.length !== 1 || !isDecimal(exp[0]![0] ?? "") || every.length > 1) return undefined;
+  if (every.length === 1 && (!isDecimal(every[0]![0] ?? "") || Number(every[0]![0]) < MIN_EVERY)) return undefined;
+  return { expiration: Number(exp[0]![0]), ...(every.length === 1 ? { every: Number(every[0]![0]) } : {}) };
+}
+
+/** One worker in a report. */
+export interface WorkerLine {
+  readonly name: string;
+  readonly algorithm: string;
+  readonly rate: bigint;
+  /** Unix seconds of its last share. */
+  readonly lastShare: number;
+}
+
+/** A report (rig → owner). */
+export interface Report {
+  /** Rumor id of the request answered. */
+  readonly e: string;
+  /** The rig's total rate per algorithm mined. */
+  readonly rates: readonly { readonly algorithm: string; readonly rate: bigint }[];
+  readonly workers: readonly WorkerLine[];
+  readonly mining: "ask" | "usual" | "standby";
+  /** The running ask's id, only when it is the requester's own. */
+  readonly d?: string;
+  /** Asks queued. */
+  readonly queue: number;
+}
+
+/**
+ * The report rumor templates. With `maxWorkersPerPart`, a report with more workers is split into several reports
+ * with the same `e`, each with `["part", <i>, <n>]` (1-based) and the global tags repeated.
+ */
+export function reportTemplates(r: Report, createdAt: number, maxWorkersPerPart?: number): EventTemplate[] {
+  const global: Tag[] = [["e", r.e], ...r.rates.map((x) => ["rate", x.algorithm, x.rate.toString()]), ["workers", String(r.workers.length)]];
+  const tail: Tag[] = [["mining", r.mining]];
+  if (r.d !== undefined) tail.push(["d", r.d]);
+  tail.push(["queue", String(r.queue)]);
+  const lines = r.workers.map((w) => ["worker", w.name, w.algorithm, w.rate.toString(), String(w.lastShare)]);
+  const per = maxWorkersPerPart ?? Math.max(lines.length, 1);
+  if (per < 1) throw new RangeError("maxWorkersPerPart must be at least 1");
+  const n = Math.max(1, Math.ceil(lines.length / per));
+  return Array.from({ length: n }, (_, i) => {
+    const tags = [...global, ...lines.slice(i * per, (i + 1) * per), ...tail];
+    if (n > 1) tags.push(["part", String(i + 1), String(n)]);
+    return { kind: KIND_REPORT, created_at: createdAt, tags, content: "" };
+  });
+}
+
+/** Reads one report rumor (or part); `undefined` when it is not one. */
+export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { part?: { i: number; n: number } }) | undefined {
+  if (r.kind !== KIND_REPORT) return undefined;
+  const e = tagsNamed(r.tags, "e");
+  const mining = tagsNamed(r.tags, "mining")[0]?.[0];
+  const queue = tagsNamed(r.tags, "queue")[0]?.[0];
+  if (e.length !== 1 || !isLowerHexOf(e[0]![0] ?? "", 32)) return undefined;
+  if (mining !== "ask" && mining !== "usual" && mining !== "standby") return undefined;
+  if (queue === undefined || !isDecimal(queue)) return undefined;
+  const rates = tagsNamed(r.tags, "rate").map(([algorithm, rate]) => ({ algorithm: algorithm ?? "", rate: rate ?? "" }));
+  const workers = tagsNamed(r.tags, "worker").map(([name, algorithm, rate, last]) => ({ name: name ?? "", algorithm: algorithm ?? "", rate: rate ?? "", last: last ?? "" }));
+  if (!rates.every((x) => isAlgorithmId(x.algorithm) && isDecimal(x.rate))) return undefined;
+  if (!workers.every((w) => w.name && isAlgorithmId(w.algorithm) && isDecimal(w.rate) && isDecimal(w.last))) return undefined;
+  const d = tagsNamed(r.tags, "d")[0]?.[0];
+  const part = tagsNamed(r.tags, "part")[0];
+  return {
+    e: e[0]![0]!,
+    rates: rates.map((x) => ({ algorithm: x.algorithm, rate: BigInt(x.rate) })),
+    workers: workers.map((w) => ({ name: w.name, algorithm: w.algorithm, rate: BigInt(w.rate), lastShare: Number(w.last) })),
+    mining,
+    ...(d !== undefined ? { d } : {}),
+    queue: Number(queue),
+    ...(part ? { part: { i: Number(part[0]), n: Number(part[1]) } } : {}),
+  };
+}

@@ -1,0 +1,337 @@
+import fc from "fast-check";
+import { getConversationKey, encrypt } from "nostr-tools/nip44";
+import { type UnsignedEvent, makeRumor, signEvent } from "../src/nostr.js";
+import { weight } from "../src/snp01/index.js";
+import {
+  type Status,
+  KIND_ASK,
+  ReportSchedule,
+  Rig,
+  askTemplate,
+  inboxRelays,
+  inboxRelaysFilter,
+  parseAsk,
+  parseReport,
+  parseReportRequest,
+  parseStatus,
+  reportRequestTemplate,
+  reportTemplates,
+  statusTemplate,
+  unwrap,
+  wrap,
+} from "../src/snp08/index.js";
+import { NOW, SK, pk, sk, vector } from "./helpers.js";
+
+const V = vector("snp08.json");
+const A = pk(SK.ALICE);
+const B = pk(SK.BOB);
+const M = pk(SK.MALLORY);
+const D = (c: string) => c.repeat(64);
+const BIND = "cd".repeat(32);
+const rumor = (who: string, created: number, tags: string[][]): UnsignedEvent => ({ pubkey: who, created_at: created, kind: KIND_ASK, tags, content: "" });
+
+describe("snp08 vectors", () => {
+  it("replays the scripted rig: each step gives its statuses; a final state never changes", () => {
+    const cfg = V.rig;
+    const rig = new Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue });
+    const final = new Map<string, string>();
+    for (const s of V.steps) {
+      const i = s.input;
+      let got: Status[];
+      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
+      else if (i.kind === "tick") got = rig.tick(i.now);
+      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight));
+      else got = rig.stop(i.owner, i.d);
+      expect(got, s.case).toEqual(s.expect);
+      for (const st of got) {
+        if (st.state === "refused") continue;
+        if (final.has(st.d!)) expect(st.state, s.case).toBe(final.get(st.d!));
+        if (["done", "expired", "failed"].includes(st.state)) final.set(st.d!, st.state);
+      }
+    }
+  });
+});
+
+describe("snp08 ask rumors", () => {
+  const base = [["d", D("a")], ["expiration", String(NOW + 60)], ["b", BIND]];
+  it("reads every tag; the template round-trips", () => {
+    const tags = [...base, ["relay", "wss://r.example"], ["want", "20z00"], ["z", "12z00"], ["g", "scrypt-aux"], ["identity", B], ["priority", "-3"], ["x", "ignored"]];
+    const p = parseAsk({ kind: KIND_ASK, tags });
+    expect(p).toEqual({ ok: true, ask: { d: D("a"), expiration: NOW + 60, b: BIND, relays: ["wss://r.example"], want: { z: 20, cc: 0 }, z: { z: 12, cc: 0 }, g: "scrypt-aux", identity: B, priority: -3 } });
+    if (!p.ok) throw new Error();
+    expect(parseAsk(askTemplate(p.ask, NOW))).toEqual(p);
+    expect(parseAsk({ kind: KIND_ASK, tags: base })).toMatchObject({ ok: true, ask: { priority: 0, relays: [] } });
+    expect(parseAsk({ kind: KIND_ASK, tags: [...base.slice(0, 2), ["b", ""]] }).ok).toBe(true);
+  });
+
+  it.each<[string, string[][]]>([
+    ["no d", base.slice(1)],
+    ["d not 64 hex", [["d", "abc"], ...base.slice(1)]],
+    ["two d", [...base, ["d", D("b")]]],
+    ["no expiration", [base[0]!, base[2]!]],
+    ["expiration not decimal", [base[0]!, ["expiration", "soon"], base[2]!]],
+    ["no b", base.slice(0, 2)],
+    ["b uppercase", [...base.slice(0, 2), ["b", "AB"]]],
+    ["relay not wss", [...base, ["relay", "http://r.example"]]],
+    ["want not a Z-bit", [...base, ["want", "20"]]],
+    ["z not a Z-bit", [...base, ["z", "0z00"]]],
+    ["two z", [...base, ["z", "1z00"], ["z", "2z00"]]],
+    ["g uppercase", [...base, ["g", "SHA256D"]]],
+    ["identity not x-only", [...base, ["identity", "00".repeat(32)]]],
+    ["priority not an integer", [...base, ["priority", "1.5"]]],
+    ["priority with leading zero", [...base, ["priority", "01"]]],
+  ])("invalid: %s", (_n, tags) => {
+    expect(parseAsk({ kind: KIND_ASK, tags }).ok).toBe(false);
+  });
+
+  it("templates refuse what does not parse", () => {
+    expect(() => askTemplate({ d: "x", expiration: 1, b: "", relays: [], priority: 0 }, NOW)).toThrow(TypeError);
+    expect(parseAsk({ kind: 1, tags: base }).ok).toBe(false);
+  });
+
+  it("fuzz: parseAsk never throws", () => {
+    const v = fc.oneof(fc.constantFrom("d", "expiration", "b", "z", "g", "want", "priority", "relay", "identity", D("a"), BIND, "12z00", "7", "-1", "wss://r.example"), fc.string({ maxLength: 4 }));
+    fc.assert(fc.property(fc.array(fc.array(v, { minLength: 1, maxLength: 3 }), { maxLength: 10 }), (tags) => {
+      parseAsk({ kind: KIND_ASK, tags });
+    }));
+  });
+});
+
+describe("snp08 rig", () => {
+  const mk = (extra: Partial<ConstructorParameters<typeof Rig>[0]> = {}) => new Rig({ owners: { [A]: 2, [B]: 1 }, algorithms: ["scrypt-aux"], defaultZ: "12z00", ...extra });
+  const ask = (who: string, created: number, d: string, more: string[][] = [], exp = NOW + 3600) => rumor(who, created, [["d", d], ["expiration", String(exp)], ["b", BIND], ...more]);
+
+  it("refuses an ask without g on a rig of several algorithms, and an unsupported one", () => {
+    const rig = mk({ algorithms: ["scrypt-aux", "sha256d-aux"] });
+    expect(rig.ask(ask(A, NOW, D("a")), NOW)).toMatchObject([{ state: "refused", reason: "ambiguous-algorithm" }]);
+    expect(rig.ask(ask(A, NOW, D("b"), [["g", "sha256d-aux"]]), NOW)).toMatchObject([{ state: "queued", g: "sha256d-aux" }, { state: "running" }]);
+    expect(rig.ask(ask(A, NOW, D("c"), [["g", "scrypt"]]), NOW)).toMatchObject([{ state: "refused", reason: "unsupported-algorithm" }]);
+  });
+
+  it("a refused first version is final: later versions get it again", () => {
+    const rig = mk();
+    const first = rig.ask(ask(A, NOW, D("a"), [["g", "sha256d"]]), NOW);
+    expect(first).toMatchObject([{ d: D("a"), state: "refused", reason: "unsupported-algorithm" }]);
+    expect(rig.ask(ask(A, NOW + 1, D("a")), NOW + 1)).toEqual(first);
+    expect(rig.running).toBeUndefined();
+  });
+
+  it("a rumor without d is refused with no ask id", () => {
+    expect(mk().ask(rumor(A, NOW, [["expiration", String(NOW + 9)], ["b", BIND]]), NOW)).toMatchObject([{ d: null, state: "refused", reason: "invalid-tag" }]);
+  });
+
+  it("over-limit and queue-full", () => {
+    const rig = mk({ maxAhead: 600, maxQueue: 2 });
+    expect(rig.ask(ask(A, NOW, D("a"), [], NOW + 601), NOW)).toMatchObject([{ state: "refused", reason: "over-limit" }]);
+    rig.ask(ask(A, NOW, D("b"), [], NOW + 600), NOW);
+    rig.ask(ask(A, NOW, D("c"), [], NOW + 600), NOW);
+    expect(rig.ask(ask(B, NOW, D("d"), [], NOW + 600), NOW)).toMatchObject([{ state: "refused", reason: "queue-full" }]);
+  });
+
+  it("versions: the latest created_at wins, ties to the larger rumor id; a refused later version keeps the ask", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a")), NOW);
+    const x = ask(A, NOW + 5, D("a"), [["priority", "1"]]);
+    const y = ask(A, NOW + 5, D("a"), [["priority", "2"]]);
+    const [lo, hi] = [x, y].sort((p, q) => (makeRumor(p, p.pubkey).id < makeRumor(q, q.pubkey).id ? -1 : 1));
+    expect(rig.ask(hi!, NOW + 5)).toMatchObject([{ state: "running", e: makeRumor(hi!, A).id }]);
+    expect(rig.ask(lo!, NOW + 5)).toEqual([]);
+    expect(rig.ask(ask(A, NOW + 6, D("a"), [["identity", B]]), NOW + 6)).toMatchObject([{ state: "refused", reason: "immutable" }]);
+    expect(rig.get(A, D("a"))!.version[1]).toBe(makeRumor(hi!, A).id);
+  });
+
+  it("rank orders owners; priority orders only an owner's own asks", () => {
+    const rig = mk();
+    rig.ask(ask(B, NOW, D("b"), [["priority", "99"]]), NOW);
+    const out = rig.ask(ask(A, NOW + 1, D("a")), NOW + 1);
+    expect(out).toMatchObject([{ d: D("a"), state: "queued", queue: 1 }, { d: D("b"), state: "queued", queue: 2 }, { d: D("a"), state: "running" }]);
+    expect(rig.queued().map((q) => q.d)).toEqual([D("a"), D("b")]);
+  });
+
+  it("an update that is received expired ends a held ask; an unknown one is dropped", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a")), NOW);
+    expect(rig.ask(ask(A, NOW + 1, D("a"), [], NOW), NOW + 1)).toMatchObject([{ state: "expired" }]);
+    expect(rig.ask(ask(A, NOW + 1, D("z"), [], NOW), NOW + 1)).toEqual([]);
+  });
+
+  it("want: done when reached, expired when the expiration comes first; progress is exact", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a"), [["want", "13z00"]], NOW + 100), NOW);
+    expect(rig.mined(weight({ z: 12, cc: 0 }))).toEqual([]);
+    expect(rig.progress(A, D("a"))).toEqual({ notes: 1, zbit: { z: 12, cc: 0 } });
+    expect(rig.tick(NOW + 100)).toMatchObject([{ state: "expired" }]);
+    expect(rig.mined(1n)).toEqual([]); // nothing running
+    expect(rig.progress(A, D("zz"))).toBeUndefined();
+  });
+
+  it("failed: unavailable, and the final status again with its reason", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a")), NOW);
+    expect(rig.fail(A, D("a"), "unavailable")).toMatchObject([{ state: "failed", reason: "unavailable" }]);
+    expect(rig.ask(ask(A, NOW + 1, D("a")), NOW + 1)).toMatchObject([{ state: "failed", reason: "unavailable" }]);
+    expect(rig.fail(A, D("a"), "stopped")).toEqual([]);
+    expect(rig.stop(A, D("nope"))).toEqual([]);
+  });
+
+  it("forgets final asks once expired", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a"), [], NOW + 10), NOW);
+    rig.tick(NOW + 10);
+    rig.forget(NOW + 9);
+    expect(rig.get(A, D("a"))).toBeDefined();
+    rig.forget(NOW + 11);
+    expect(rig.get(A, D("a"))).toBeUndefined();
+    expect(() => new Rig({ owners: new Map(), algorithms: [], defaultZ: "x" })).toThrow(TypeError);
+  });
+
+  it("only owners are answered, and other kinds are ignored", () => {
+    const rig = mk();
+    expect(rig.ask(ask(M, NOW, D("a")), NOW)).toEqual([]);
+    expect(rig.ask({ ...ask(A, NOW, D("a")), kind: 1 }, NOW)).toEqual([]);
+  });
+
+  it("property: invariants under random inputs — one running at most, it heads the queue, finals stay final", () => {
+    const step = fc.oneof(
+      fc.record({ k: fc.constant("ask" as const), who: fc.constantFrom(A, B, M), d: fc.constantFrom(D("1"), D("2"), D("3")), dt: fc.integer({ min: -5, max: 5 }), exp: fc.integer({ min: -10, max: 100 }), pr: fc.integer({ min: -2, max: 2 }), want: fc.option(fc.constantFrom("12z00", "13z00")) }),
+      fc.record({ k: fc.constant("tick" as const), dt: fc.integer({ min: 0, max: 30 }) }),
+      fc.record({ k: fc.constant("mined" as const) }),
+      fc.record({ k: fc.constant("stop" as const), who: fc.constantFrom(A, B), d: fc.constantFrom(D("1"), D("2")) }),
+    );
+    fc.assert(fc.property(fc.array(step, { maxLength: 30 }), (steps) => {
+      const rig = mk();
+      let now = NOW;
+      const final = new Map<string, string>();
+      for (const s of steps) {
+        let out: Status[] = [];
+        if (s.k === "ask") out = rig.ask(ask(s.who, now + s.dt, s.d, [["priority", String(s.pr)], ...(s.want ? [["want", s.want]] : [])], now + s.exp), now);
+        else if (s.k === "tick") out = rig.tick((now += s.dt));
+        else if (s.k === "mined") out = rig.mined(weight({ z: 12, cc: 0 }));
+        else out = rig.stop(s.who, s.d);
+        for (const st of out) {
+          const key = st.d!;
+          if (final.has(key) && st.state !== "refused") expect(st.state).toBe(final.get(key));
+          if (["done", "expired", "failed"].includes(st.state)) final.set(key, st.state);
+        }
+        const q = rig.queued();
+        expect(q.filter((a) => a.state === "running").length).toBeLessThanOrEqual(1);
+        if (q.length) expect(q[0]!.state).toBe("running");
+      }
+    }));
+  });
+});
+
+describe("snp08 status and report rumors", () => {
+  it("status tags round-trip, with progress and rate", () => {
+    const s: Status = { d: D("a"), e: "ab".repeat(32), state: "running", g: "scrypt-aux", z: "12z00" };
+    const t = statusTemplate(s, NOW, { progress: { notes: 7, zbit: { z: 14, cc: 80 } }, rate: 123n });
+    expect(t.tags).toEqual([["d", D("a")], ["e", "ab".repeat(32)], ["state", "running"], ["g", "scrypt-aux"], ["z", "12z00"], ["progress", "7", "14z80"], ["rate", "123"]]);
+    expect(parseStatus(t)).toEqual({ ...s, progress: { notes: 7, zbit: { z: 14, cc: 80 } }, rate: 123n });
+    const r: Status = { d: null, e: "ab".repeat(32), state: "refused", reason: "invalid-tag" };
+    expect(parseStatus(statusTemplate(r, NOW))).toEqual(r);
+    const q: Status = { d: D("a"), e: "ab".repeat(32), state: "queued", g: "g", z: "1z00", queue: 2 };
+    expect(parseStatus(statusTemplate(q, NOW))).toEqual(q);
+    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "lost"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "failed"], ["reason", "bored"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "queued"], ["queue", "0"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "running"], ["progress", "x", "1z00"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1729, tags: [["e", "ab".repeat(32)], ["state", "running"], ["rate", "-1"]] })).toBeUndefined();
+    expect(parseStatus({ kind: 1, tags: [] })).toBeUndefined();
+  });
+
+  it("report requests: expiration, every at least 60", () => {
+    const t = reportRequestTemplate({ expiration: NOW + 600, every: 60 }, NOW);
+    expect(parseReportRequest(t)).toEqual({ expiration: NOW + 600, every: 60 });
+    expect(parseReportRequest(reportRequestTemplate({ expiration: NOW }, NOW))).toEqual({ expiration: NOW });
+    expect(() => reportRequestTemplate({ expiration: NOW, every: 59 }, NOW)).toThrow(TypeError);
+    expect(parseReportRequest({ kind: 1730, tags: [] })).toBeUndefined();
+    expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["e", "x"]] })).toBeUndefined();
+    expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["every", "60"], ["every", "61"]] })).toBeUndefined();
+  });
+
+  it("reports, and parts with the global tags repeated", () => {
+    const rep = {
+      e: "ab".repeat(32),
+      rates: [{ algorithm: "scrypt-aux", rate: 1000n }],
+      workers: [1, 2, 3].map((i) => ({ name: `w${i}`, algorithm: "scrypt-aux", rate: BigInt(i), lastShare: NOW - i })),
+      mining: "ask" as const,
+      d: D("a"),
+      queue: 2,
+    };
+    const one = reportTemplates(rep, NOW);
+    expect(one.length).toBe(1);
+    expect(parseReport(one[0]!)).toEqual(rep);
+    const parts = reportTemplates(rep, NOW, 2);
+    expect(parts.length).toBe(2);
+    const ps = parts.map((p) => parseReport(p)!);
+    expect(ps.map((p) => p.part)).toEqual([{ i: 1, n: 2 }, { i: 2, n: 2 }]);
+    expect(ps.flatMap((p) => p.workers)).toEqual(rep.workers);
+    for (const p of ps) expect([p.e, p.mining, p.queue, p.d, p.rates]).toEqual([rep.e, rep.mining, rep.queue, rep.d, rep.rates]);
+    expect(() => reportTemplates(rep, NOW, 0)).toThrow(RangeError);
+    const none = { ...rep, workers: [], d: undefined, mining: "standby" as const };
+    expect(parseReport(reportTemplates(none, NOW)[0]!)).toMatchObject({ workers: [], mining: "standby" });
+    expect(parseReport({ kind: 1730, tags: [["e", "ab".repeat(32)], ["mining", "idle"], ["queue", "0"]] })).toBeUndefined();
+    expect(parseReport({ kind: 1730, tags: [["e", "ab".repeat(32)], ["mining", "usual"], ["queue", "0"], ["worker", "x", "g", "1"]] })).toBeUndefined();
+  });
+
+  it("the report schedule: owners only, newest per owner, expired dropped, once or every", () => {
+    const sched = new ReportSchedule(new Set([A]));
+    const req = (who: string, created: number, tags: string[][]) => ({ pubkey: who, created_at: created, kind: 1730, tags, content: "" });
+    expect(sched.receive(req(M, NOW, [["expiration", String(NOW + 600)]]), NOW)).toBe(false);
+    expect(sched.receive(req(A, NOW, [["expiration", String(NOW)]]), NOW)).toBe(false);
+    expect(sched.receive(req(A, NOW, [["expiration", String(NOW + 600)]]), NOW)).toBe(true);
+    expect(sched.due(NOW).length).toBe(1);
+    expect(sched.due(NOW + 1).length).toBe(0); // once
+    expect(sched.receive(req(A, NOW + 2, [["expiration", String(NOW + 200)], ["every", "60"]]), NOW + 2)).toBe(true);
+    expect(sched.receive(req(A, NOW + 1, [["expiration", String(NOW + 900)]]), NOW + 3)).toBe(false); // older
+    expect(sched.due(NOW + 2).length).toBe(1);
+    expect(sched.due(NOW + 61).length).toBe(0);
+    expect(sched.due(NOW + 62).length).toBe(1);
+    expect(sched.due(NOW + 200).length).toBe(0); // expired
+    expect(sched.due(NOW + 300).length).toBe(0);
+  });
+});
+
+describe("snp08 gift wraps", () => {
+  const tpl = askTemplate({ d: D("a"), expiration: NOW + 60, b: BIND, relays: [], priority: 0 }, NOW);
+
+  it("wraps and unwraps; the wrap carries p and the expiration, not the author", () => {
+    const w = wrap(tpl, sk(SK.ALICE), B, { expiration: NOW + 60, now: NOW });
+    expect(w.kind).toBe(1059);
+    expect(w.tags).toEqual([["p", B], ["expiration", String(NOW + 60)]]);
+    expect(w.pubkey).not.toBe(A);
+    expect(w.created_at).toBeLessThanOrEqual(NOW);
+    expect(w.created_at).toBeGreaterThan(NOW - 2 * 86400);
+    const u = unwrap(w, sk(SK.BOB));
+    expect(u).toMatchObject({ ok: true, rumor: { pubkey: A, kind: KIND_ASK, tags: tpl.tags } });
+    expect(wrap(tpl, sk(SK.ALICE), B).tags).toEqual([["p", B]]);
+  });
+
+  it("drops a wrap for someone else, a bad wrap, and a seal whose author differs from the rumor's", () => {
+    const w = wrap(tpl, sk(SK.ALICE), B, { now: NOW });
+    expect(unwrap(w, sk(SK.CAROL))).toEqual({ ok: false, reason: "decrypt" });
+    expect(unwrap({ ...w, sig: "00".repeat(64) }, sk(SK.BOB))).toEqual({ ok: false, reason: "wrap" });
+    // Mallory seals a rumor claiming Alice as its author
+    const rumorA = makeRumor(tpl, A);
+    const seal = signEvent({ kind: 13, created_at: NOW, tags: [], content: encrypt(JSON.stringify(rumorA), getConversationKey(sk(SK.MALLORY), B)) }, sk(SK.MALLORY));
+    const eph = sk(0x1234n);
+    const forged = signEvent({ kind: 1059, created_at: NOW, tags: [["p", B]], content: encrypt(JSON.stringify(seal), getConversationKey(eph, B)) }, eph);
+    expect(unwrap(forged, sk(SK.BOB))).toEqual({ ok: false, reason: "author" });
+    // a seal that is not signed
+    const badSeal = { ...seal, sig: "00".repeat(64) };
+    const w2 = signEvent({ kind: 1059, created_at: NOW, tags: [["p", B]], content: encrypt(JSON.stringify(badSeal), getConversationKey(eph, B)) }, eph);
+    expect(unwrap(w2, sk(SK.BOB))).toEqual({ ok: false, reason: "seal" });
+    // a rumor whose id is wrong
+    const badRumor = { ...rumorA, id: "00".repeat(32) };
+    const seal3 = signEvent({ kind: 13, created_at: NOW, tags: [], content: encrypt(JSON.stringify(badRumor), getConversationKey(sk(SK.ALICE), B)) }, sk(SK.ALICE));
+    const w3 = signEvent({ kind: 1059, created_at: NOW, tags: [["p", B]], content: encrypt(JSON.stringify(seal3), getConversationKey(eph, B)) }, eph);
+    expect(unwrap(w3, sk(SK.BOB))).toEqual({ ok: false, reason: "rumor" });
+  });
+
+  it("inbox relays", () => {
+    const list = signEvent({ kind: 10050, created_at: NOW, tags: [["relay", "wss://in.example"], ["relay", "http://bad"]], content: "" }, sk(SK.BOB));
+    expect(inboxRelays(list)).toEqual(["wss://in.example"]);
+    expect(inboxRelays({ ...list, kind: 3 })).toEqual([]);
+    expect(inboxRelaysFilter(B)).toEqual({ kinds: [10050], authors: [B] });
+  });
+});
