@@ -1,12 +1,18 @@
 import fc from "fast-check";
 import { concatBytes, fromHex, reversed, sha256Hex, toHex } from "../src/bytes.js";
-import { verifyRecord } from "../src/snp01/index.js";
+import { formatZBit, parseZBit, target, verifyRecord } from "../src/snp01/index.js";
 import { MARKER, REGISTRY, decodeHeader, encodeCompactSize } from "../src/snp02/index.js";
 import {
   type ClientContext,
   type Template,
   ChainEventType,
   ChainTip,
+  MAX_TIME_ROLL,
+  MarkerError,
+  TimeRollError,
+  clampZBit,
+  inRollingRange,
+  maxZBitForBits,
   assembleCoinbase,
   bitsToTarget,
   buildJob,
@@ -138,10 +144,10 @@ describe("snp07 client checks", () => {
     const job = buildJob(T, f, fromHex(J.extranonce));
     expect(decodeHeader(job.header(1, { version: T.version | 0x2000 })).version).toBe(T.version | 0x2000);
     expect(() => job.header(1, { version: T.version | 1 })).toThrow(RangeError);
-    expect(decodeHeader(job.header(1, { time: 5 })).time).toBe(5);
+    expect(decodeHeader(job.header(1, { time: T.time + 5 })).time).toBe(T.time + 5);
     expect(() => buildJob(T, f, new Uint8Array(7))).toThrow(TypeError);
     expect(() => buildJob(T, { ...f, algorithm: "sha256d" }, fromHex(J.extranonce))).toThrow(TypeError);
-    expect(() => buildJob(T, f, concatBytes(MARKER, new Uint8Array(4)))).toThrow(TypeError);
+    expect(() => buildJob(T, f, concatBytes(MARKER, new Uint8Array(4)))).toThrow(MarkerError);
     expect(() => assembleCoinbase(T, new Uint8Array(43), fromHex(J.extranonce))).toThrow(TypeError);
   });
 
@@ -156,6 +162,84 @@ describe("snp07 client checks", () => {
       const v = verifyRecord(job.note(job.header(nonce)), REGISTRY);
       expect(v.verdict === "ATTRIBUTED" || v.reason === "5.4").toBe(true);
     }), { numRuns: 60 });
+  });
+});
+
+describe("snp07 time rolling, markers, block Z-bits", () => {
+  const f = { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) };
+
+  it("the header time rolls from time to time + 600", () => {
+    expect(MAX_TIME_ROLL).toBe(600);
+    const job = buildJob(T, f, fromHex(J.extranonce));
+    for (const [d, ok] of [[-1, false], [0, true], [1, true], [599, true], [600, true], [601, false]] as const) {
+      expect([d, inRollingRange(T, T.time + d)]).toEqual([d, ok]);
+      if (ok) expect(decodeHeader(job.header(7, { time: T.time + d })).time).toBe(T.time + d);
+      else expect(() => job.header(7, { time: T.time + d })).toThrow(TimeRollError);
+    }
+    expect(decodeHeader(job.header(7)).time).toBe(T.time);
+    expect(inRollingRange({ time: 0xffffff00 }, 0xffffffff)).toBe(true);
+    expect(inRollingRange({ time: 0xfffffda6 }, 0xffffffff)).toBe(false);
+    expect(inRollingRange(T, T.time + 0.5)).toBe(false);
+  });
+
+  it("refuses an extra-nonce or an aux root that adds a commitment marker", () => {
+    const n = T.extranonceSize;
+    const refused = (t: typeof T, en: Uint8Array, fields = f) => {
+      try {
+        buildJob(t, fields, en);
+      } catch (e) {
+        return e instanceof MarkerError ? e.part : "other";
+      }
+      return undefined;
+    };
+    expect(refused(T, concatBytes(MARKER, new Uint8Array(n - 4)))).toBe("extranonce");
+    expect(refused(T, concatBytes(new Uint8Array(n - 4), MARKER))).toBe("extranonce");
+    expect(refused(T, concatBytes(new Uint8Array(2), MARKER, new Uint8Array(n - 6)))).toBe("extranonce");
+    expect(refused(T, concatBytes(new Uint8Array(n - 3), Uint8Array.of(0xfa, 0xbe, 0x6d)))).toBeUndefined();
+    // across the extra-nonce's edges
+    expect(refused({ ...T, coinbaseTail: concatBytes(Uint8Array.of(0x6d, 0x6d), T.coinbaseTail) }, concatBytes(new Uint8Array(n - 2), Uint8Array.of(0xfa, 0xbe)))).toBe("extranonce");
+    expect(refused({ ...T, coinbaseMiddle: concatBytes(T.coinbaseMiddle, Uint8Array.of(0xfa, 0xbe)) }, concatBytes(Uint8Array.of(0x6d, 0x6d), new Uint8Array(n - 2)))).toBe("extranonce");
+    // the root's last committed byte FA followed by tree_size BE 6D 6D: a marker across the root's end
+    const t = { ...T, treeSize: 0x006d6dbe };
+    let hit = 0;
+    for (let b = 0; b < 4096 && hit < 2; b++) {
+      const binding = Uint8Array.of(b >> 8, b & 0xff);
+      let commitment: Uint8Array | undefined;
+      try {
+        commitment = buildJob({ ...T }, { ...f, binding }, new Uint8Array(n)).commitment;
+      } catch {
+        continue;
+      }
+      if (commitment[35] !== 0xfa) {
+        expect(refused(t, new Uint8Array(n), { ...f, binding })).not.toBe("aux-root");
+        continue;
+      }
+      expect(refused(t, new Uint8Array(n), { ...f, binding })).toBe("aux-root");
+      hit++;
+    }
+    expect(hit).toBe(2);
+  });
+
+  it("the largest Z-bit whose target reaches the parent's, and clamping to it", () => {
+    for (const [bits, want] of [
+      [0x207fffff, "1z00"], [0x1d00ffff, "32z00"], [0x17034219, "78z29"], [0x1903a30c, "62z13"],
+      [0x20008000, "9z00"], [0x21008000, "1z00"], [0x01010000, "255z99"],
+    ] as const) {
+      const m = maxZBitForBits(bits)!;
+      expect([bits, formatZBit(m)]).toEqual([bits, want]);
+      const t = bitsToTarget(bits);
+      expect(target(m) >= t).toBe(true);
+      const next = m.cc === 99 ? { z: m.z + 1, cc: 0 } : { z: m.z, cc: m.cc + 1 };
+      if (m.z !== 255 || m.cc !== 99) expect(target(next) < t).toBe(true);
+    }
+    for (const bits of [0, 0x1d80ffff, 0x2100ffff, 0x21010000, 0xff7fffff]) expect(maxZBitForBits(bits)).toBeUndefined();
+    const z = (s: string) => parseZBit(s)!;
+    expect(clampZBit(z("20z00"), 0x207fffff)).toEqual(z("1z00"));
+    expect(clampZBit(z("1z00"), 0x207fffff)).toEqual(z("1z00"));
+    expect(clampZBit(z("20z00"), 0x17034219)).toEqual(z("20z00"));
+    expect(clampZBit(z("33z00"), 0x1d00ffff)).toEqual(z("32z00"));
+    expect(clampZBit(z("20z00"), 0)).toBeUndefined();
+    expect(() => clampZBit({ z: 0, cc: 0 }, 0x207fffff)).toThrow(RangeError);
   });
 });
 

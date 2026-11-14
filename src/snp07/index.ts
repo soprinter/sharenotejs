@@ -8,7 +8,7 @@
 import { bytesToBigInt, concatBytes, occurrences, reversed, toHex } from "../bytes.js";
 import { type EventTemplate } from "../nostr.js";
 import { httpAuthTemplate } from "../nip98.js";
-import { type RecordFields, sha256d } from "../snp01/index.js";
+import { type RecordFields, type ZBit, isZBit, sha256d, target } from "../snp01/index.js";
 import {
   COMMITMENT_SIZE,
   MARKER,
@@ -138,6 +138,36 @@ export function assembleCoinbase(t: Template, commitmentBytes: Uint8Array, extra
   return concatBytes(t.coinbaseHead, commitmentBytes, t.coinbaseMiddle, extranonce, t.coinbaseTail);
 }
 
+/**
+ * A job part that would put a second `FA BE 6D 6D` in the coinbase — a note mined on it would fail SNP-02
+ * §Verification: the aux root (another binding or Z-bit gives another root) or the extra-nonce (skip it).
+ */
+export class MarkerError extends TypeError {
+  constructor(readonly part: "aux-root" | "extranonce") {
+    super(`the ${part === "aux-root" ? "aux root" : "extra-nonce"} puts a second FA BE 6D 6D in the coinbase`);
+    this.name = "MarkerError";
+  }
+}
+
+/** How far past the template's `time` a client may roll the header time, in seconds (SNP-07 §Templates). */
+export const MAX_TIME_ROLL = 600;
+
+/** A header time outside the template's rolling range, `time` to `time` + 600. */
+export class TimeRollError extends RangeError {
+  constructor(readonly time: number) {
+    super(`header time ${time} outside the template's rolling range (time to time + ${MAX_TIME_ROLL} s)`);
+    this.name = "TimeRollError";
+  }
+}
+
+/**
+ * Whether a header time lies in the template's rolling range, `time` to `time` + {@link MAX_TIME_ROLL}: a client
+ * rolls only within it, and an NSP accepts every block within it.
+ */
+export function inRollingRange(t: Pick<Template, "time">, time: number): boolean {
+  return Number.isInteger(time) && time >= t.time && time <= t.time + MAX_TIME_ROLL && time <= 0xffffffff;
+}
+
 /** What a client mines on a template: its z-chain header fields. */
 export type JobFields = Omit<RecordFields, "nonce">;
 
@@ -151,7 +181,10 @@ export interface Job {
   readonly extranonce: Uint8Array;
   readonly coinbase: Uint8Array;
   readonly merkleRoot: Uint8Array;
-  /** The 80-byte header for a nonce; `time` and `version` default to the template's; `version` may differ only in `version_mask` bits. */
+  /**
+   * The 80-byte header for a nonce; `time` and `version` default to the template's; `time` may be rolled up to
+   * `time` + 600 s ({@link TimeRollError} outside); `version` may differ only in `version_mask` bits.
+   */
   header(nonce: number, opts?: { time?: number; version?: number }): Uint8Array;
   /** The merged note for a header of this job. */
   note(header: Uint8Array): Uint8Array;
@@ -159,17 +192,24 @@ export interface Job {
 
 /**
  * Builds a job: climbs `aux_branch` from the z-chain hash with `slot` as the side mask to the aux root, writes the
- * commitment, assembles the coinbase with the extra-nonce, and climbs `coinbase_branch` to the merkle root.
+ * commitment, assembles the coinbase with the extra-nonce, and climbs `coinbase_branch` to the merkle root. Throws a
+ * {@link MarkerError} when the aux root or the extra-nonce puts a second commitment marker in the coinbase.
  */
 export function buildJob(t: Template, fields: JobFields, extranonce: Uint8Array): Job {
   if (!PARENT_POW.has(fields.algorithm)) throw new TypeError("a job is mined in an -aux algorithm");
   const zh = zchainHash(fields);
   const auxRoot = branchRoot(zh, t.auxBranch, t.slot);
   const c = commitment(auxRoot, t.treeSize, t.merkleNonce);
+  // A marker overlapping the root starts after the commitment marker's first byte and ends before the root's end + 3.
+  const around = concatBytes(c, t.coinbaseMiddle);
+  if (occurrences(around.subarray(1, Math.min(around.length, 4 + 32 + 3)), MARKER).count !== 0) throw new MarkerError("aux-root");
   const coinbase = assembleCoinbase(t, c, extranonce);
+  const at = t.coinbaseHead.length + COMMITMENT_SIZE + t.coinbaseMiddle.length;
+  if (occurrences(coinbase.subarray(Math.max(at - 3, 0), Math.min(at + extranonce.length + 3, coinbase.length)), MARKER).count !== 0)
+    throw new MarkerError("extranonce");
   const cb = parseCoinbase(coinbase);
   if (!cb || occurrences(cb.inputs[0]!.script, MARKER).count !== 1 || occurrences(coinbase, MARKER).count !== 1)
-    throw new TypeError("this extra-nonce breaks the commitment");
+    throw new TypeError("the template's coinbase does not carry the commitment once: check it first");
   const merkleRoot = branchRoot(sha256d(coinbase), t.coinbaseBranch, 0);
   const proofParts = { coinbase, coinbaseBranch: t.coinbaseBranch, auxBranch: t.auxBranch, auxMask: t.slot };
   return {
@@ -184,7 +224,9 @@ export function buildJob(t: Template, fields: JobFields, extranonce: Uint8Array)
     header(nonce, opts = {}) {
       const version = opts.version ?? t.version;
       if (((version ^ t.version) & ~t.versionMask) !== 0) throw new RangeError("version differs outside version_mask");
-      return encodeHeader({ version, prevBlock: t.prevBlock, merkleRoot, time: opts.time ?? t.time, bits: t.bits, nonce });
+      const time = opts.time ?? t.time;
+      if (!inRollingRange(t, time)) throw new TimeRollError(time);
+      return encodeHeader({ version, prevBlock: t.prevBlock, merkleRoot, time, bits: t.bits, nonce });
     },
     note(header) {
       return buildMergedNote({ fields, proof: { header, ...proofParts } });
@@ -272,6 +314,40 @@ export function bitsToTarget(bits: number): bigint {
   const t = exp <= 3 ? BigInt(mant >>> (8 * (3 - exp))) : BigInt(mant) << BigInt(8 * (exp - 3));
   if (t >> 256n) throw new RangeError("compact target overflows 256 bits");
   return t;
+}
+
+/**
+ * The largest Z-bit whose target is at least the parent target of compact `bits` — the client rule of SNP-07
+ * §Blocks: a client mines at a Z-bit whose target is at least the parent target, so every block is also a share.
+ * `1z00` on regtest (`0x207fffff`); `undefined` for bits whose target no Z-bit reaches (zero, negative,
+ * overflowing, or above `T(1z00) = 2^255`). Clamp a chosen Z-bit with {@link clampZBit} before building the job.
+ */
+export function maxZBitForBits(bits: number): ZBit | undefined {
+  let t: bigint;
+  try {
+    t = bitsToTarget(bits);
+  } catch {
+    return undefined;
+  }
+  if (t <= 0n) return undefined;
+  // T(z, 0) = 2^(256 - z): z = 256 - bitlen(t), plus one when t is a power of two, then the largest cc
+  const z = 256 - t.toString(2).length + ((t & (t - 1n)) === 0n ? 1 : 0);
+  if (z < 1) return undefined;
+  if (z > 255) return { z: 255, cc: 99 };
+  for (let cc = 99; cc > 0; cc--) if (target({ z, cc }) >= t) return { z, cc };
+  return { z, cc: 0 };
+}
+
+/**
+ * `z` when its target is at least the parent target of `bits`, else {@link maxZBitForBits}: the Z-bit to mine at
+ * for a wanted `z`. On regtest every wanted Z-bit above `1z00` clamps to `1z00`; on mainnet-like bits it is kept.
+ * `undefined` when no Z-bit reaches the target; throws a `RangeError` for an invalid `z`.
+ */
+export function clampZBit(z: ZBit, bits: number): ZBit | undefined {
+  if (!isZBit(z)) throw new RangeError(`not a Z-bit: z=${z.z} cc=${z.cc}`);
+  const m = maxZBitForBits(bits);
+  if (m === undefined) return undefined;
+  return target(z) < target(m) ? m : z;
 }
 
 /** Whether a merged note's `H` (big-endian) also clears the parent's `bits`: a block, to submit at once. */
