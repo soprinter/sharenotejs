@@ -166,23 +166,54 @@ export function formatPriceHeader(list: PriceList): string {
 
 // ---------------------------------------------------------------------------------------------- paying
 
+/** Whether a code point may not occur anywhere in a payable URL: a backslash, a C0 or C1 control, DEL, or White_Space. */
+function unpayable(cp: number): boolean {
+  return (
+    cp <= 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp === 0x5c || cp === 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+    cp === 0x2028 || cp === 0x2029 || cp === 0x202f || cp === 0x205f || cp === 0x3000
+  );
+}
+
+/** Whether the last label of an A-label host is a number (decimal, or hex after `0x`): an IPv4 address to URL parsers. */
+function endsInNumber(host: string): boolean {
+  const last = host.slice(host.lastIndexOf(".") + 1);
+  return last.startsWith("0x") ? /^[0-9a-f]*$/.test(last.slice(2)) : /^[0-9]*$/.test(last);
+}
+
 /**
- * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, the host an IDNA A-label (UTS #46
- * non-transitional with CheckHyphens, CheckBidi, CheckJoiners, UseSTD3ASCIIRules and VerifyDnsLength; NV8 and XV8
- * code points refused), default port omitted (`https://api.example`) — from the URL that returned the `402`. Throws
- * on a URL with no such origin (not http(s), or a host that processing refuses).
+ * The origin of a payable URL as RFC 6454 §6.2 serializes it — lowercase scheme and host, default port omitted
+ * (`https://api.example`) — from the URL that returned the `402`. Throws a `TypeError` on a URL that is not payable.
  *
- * WHATWG URL parsing maps a domain with lax UTS #46 options; the strict processing then runs on its A-labels, which
- * gives the result of running it on the host as written (the mapping is idempotent, and A-labels are decoded and
- * validated again).
+ * The URL is parsed by RFC 3986 (not WHATWG): scheme `https` and an authority whose host is a domain name. Refused,
+ * as not payable: another scheme or no authority; whitespace, a control character or a backslash anywhere; user
+ * information; an IP literal — bracketed (IPv6, IPvFuture) or a host whose last label is a number (decimal, or hex
+ * after `0x`), as `127.0.0.1`, `127.1`, `0x7f.1` and `2130706433` are; percent-encoding in the host; a port that is
+ * not a decimal number up to 65535. The host becomes an IDNA A-label by UTS #46 non-transitional processing with
+ * CheckHyphens, CheckBidi, CheckJoiners, UseSTD3ASCIIRules and VerifyDnsLength on the Unicode 15.0 tables, with
+ * IDNA2008 validity (NV8 and XV8 refused, CONTEXTO not applied); a trailing root dot is refused.
  */
 export function serializeOrigin(url: string): string {
-  const u = new URL(url);
-  if (u.protocol !== "https:" && u.protocol !== "http:") throw new TypeError("not an http(s) URL");
-  const ip = u.hostname.startsWith("[") || /^[0-9]+(?:\.[0-9]+){3}$/.test(u.hostname); // URL serializes IPv4 dotted
-  const host = ip ? u.hostname : hostToASCII(u.hostname);
-  if (host === undefined) throw new TypeError("the host is not a valid IDNA name");
-  return `${u.protocol}//${host}${u.port === "" ? "" : `:${u.port}`}`;
+  const notPayable = () => new TypeError("not a payable URL: https with a domain-name host");
+  for (const ch of url) if (unpayable(ch.codePointAt(0)!)) throw notPayable();
+  const colon = url.indexOf(":");
+  if (colon < 0 || !/^https$/i.test(url.slice(0, colon)) || !url.startsWith("//", colon + 1)) throw notPayable();
+  const rest = url.slice(colon + 3);
+  const end = rest.search(/[/?#]/);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  const portAt = authority.lastIndexOf(":");
+  const host = portAt < 0 ? authority : authority.slice(0, portAt);
+  const port = portAt < 0 ? "" : authority.slice(portAt + 1);
+  if (host === "" || /[@[\]%:]/.test(host)) throw notPayable();
+  const ascii = hostToASCII(host);
+  if (ascii === undefined || endsInNumber(ascii)) throw notPayable();
+  let origin = `https://${ascii}`;
+  if (port !== "") {
+    const digits = port.replace(/^0+(?=.)/, ""); // RFC 3986 port: digits only; at most 65535
+    if (!/^[0-9]{1,5}$/.test(digits) || Number(digits) > 65535) throw notPayable();
+    const n = Number(digits);
+    if (n !== 443) origin += `:${n}`;
+  }
+  return origin;
 }
 
 /** The payment binding: `SHA-256(origin)` (32 bytes) then the epoch (4 bytes, big-endian). */

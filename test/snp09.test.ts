@@ -376,22 +376,43 @@ describe("snp09 MCP", () => {
   });
 
   it.each([
+    ["https://api.example", "https://api.example"],
+    ["HTTPS://API.Example:443/x?y", "https://api.example"],
+    ["https://api.example:8443/", "https://api.example:8443"],
+    ["https://api.example:0443", "https://api.example"],
+    ["https://api.example:/x", "https://api.example"],
+    ["https://api.example#frag", "https://api.example"],
+    ["https://api.example?q=a@b", "https://api.example"],
     ["https://bücher.example/", "https://xn--bcher-kva.example"],
     ["https://BÜCHER.Example", "https://xn--bcher-kva.example"],
     ["https://faß.de", "https://xn--fa-hia.de"],
+    ["https://a\u1E9Eb.example", "https://assb.example"], // Unicode 15.0 maps U+1E9E to "ss"
     ["https://例え.テスト", "https://xn--r8jz45g.xn--zckzah"],
     ["https://ПРИМЕР.рф:8443", "https://xn--e1afmkfd.xn--p1ai:8443"],
     ["https://a\uFF0Eexample", "https://a.example"],
     ["https://\uFB01.example", "https://fi.example"],
     ["https://xn--bcher-kva.example", "https://xn--bcher-kva.example"],
-    ["HTTPS://API.Example:443/x?y", "https://api.example"],
-    ["http://api.example:80", "http://api.example"],
-  ])("origin: %s → %s (IDNA UTS #46, non-transitional)", (url, origin) => {
+    ["https://1.example", "https://1.example"],
+    ["https://example.0x7g", "https://example.0x7g"],
+  ])("origin: %s → %s", (url, origin) => {
     expect(serializeOrigin(url)).toBe(origin);
   });
 
-  it.each(["https://xn--zz.example", "https://a\u200Db.example", "ftp://x.example", "/relative"])("no origin: %s", (url) => {
+  it.each([
+    "ftp://x.example", "http://api.example", "/relative", "https://", "https:api.example", "https:/api.example",
+    "mailto:a@b", "::", "https://#x", "https://:443", "httpſ://api.example",
+    "https://127.0.0.1", "https://127.0.0.1:8080", "https://127.1", "https://0x7f.1", "https://0X7F.1",
+    "https://2130706433", "https://a.0x", "https://a.0x7F", "https://１２７.０.０.１", "https://[::1]",
+    "https://[2001:db8::1]:443/", "https://[v1.x]", "https://user@api.example", "https://user:pw@api.example",
+    "https://@api.example", "https://b%C3%BCcher.example", "https://api%2eexample", "https://api.example\\x",
+    "https://api.example\tx", "https://api .example", "https://api.example/a b", "https://api.example\n",
+    "https://api.example\u00a0", "https://api.example/\u3000", "https://api.example:65536",
+    "https://api.example:-1", "https://api.example:+443", "https://api.example:1bb", "https://a:b:443",
+    "https://under_score.example", "https://-lead.example", "https://ab--cd.example", "https://☃.example",
+    "https://xn--n3h.example", "https://a..b", "https://api.example./", "https://api.example.:443",
+    "https://\u{2EBF0}.example", "https://xn--8g0n.example", "https://\u{105C0}.example", "https://xn--zz.example",
+    "https://a\u200Db.example", `https://${"a".repeat(64)}.example`,
+  ])("not payable: %j", (url) => {
     expect(() => serializeOrigin(url)).toThrow(TypeError);
-    expect(serializeOrigin("http://api.example:8080/x")).toBe("http://api.example:8080");
   });
 });
