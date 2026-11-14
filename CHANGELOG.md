@@ -40,7 +40,8 @@ batch 2"), and adds the cross-SDK parity CLI. Byte-identical to go-sharenote's o
   (was `null`); `parseReport` requires `1 ≤ i ≤ n`; asks expiring at once all end before the queue moves, so none
   is started.
 - SNP-09: service fields compared after defaults (a price without `size` and one with `size=256` agree); `size`
-  kept, formatted and sent in MCP `data.prices` only when it is not 256.
+  kept, formatted and sent in MCP `data.prices` only when it is not 256; empty `;` parameters are skipped (RFC 9110
+  §5.6.6) and unknown keys ignored even when repeated.
 
 ## [3.0.0] - 2026-11-14
 

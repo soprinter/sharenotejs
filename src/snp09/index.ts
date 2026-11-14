@@ -63,6 +63,8 @@ export interface PriceList {
 export type PriceHeaderFailure = "syntax" | "missing" | "number" | "range" | "disagree" | "duplicate" | "aux-size";
 
 const OWS = /^[ \t]+|[ \t]+$/g;
+/** The `Sharenote-Price` keys this SDK reads; any other is ignored. */
+const PRICE_KEYS: ReadonlySet<string> = new Set(["g", "z", "epoch", "until", "period", "max", "size", "keyed", "session"]);
 const trim = (s: string) => s.replace(OWS, "");
 
 /** Splits HTTP list header lines (RFC 9110 §5.6.1) into elements, combining repeated lines and dropping empty elements. */
@@ -80,7 +82,7 @@ export function sizeOf(s: ServiceTerms): number {
 
 /**
  * Parses `Sharenote-Price` (SNP-09 §Price): prices separated by `,`, fields `key=value` separated by `;`, whitespace
- * around both ignored, repeated lines combined, unknown keys ignored. Every service field must be identical in
+ * around both ignored, empty parameters skipped, repeated lines combined, unknown keys ignored (even repeated). Every service field must be identical in
  * every price, compared after defaults; a priced `-aux` algorithm needs `size` ≥ 2048. `size` is kept only when it
  * is not the default 256, `keyed` only as `1`.
  */
@@ -93,9 +95,11 @@ export function parsePriceHeader(values: string | readonly string[]): { ok: true
   for (const el of elements) {
     const fields = new Map<string, string>();
     for (const part of el.split(";").map(trim)) {
+      if (part === "") continue; // an empty parameter (RFC 9110 §5.6.6)
       const i = part.indexOf("=");
       if (i <= 0) return bad("syntax");
       const k = part.slice(0, i);
+      if (!PRICE_KEYS.has(k)) continue; // unknown keys are ignored, repeated or not
       if (fields.has(k)) return bad("duplicate");
       fields.set(k, part.slice(i + 1));
     }

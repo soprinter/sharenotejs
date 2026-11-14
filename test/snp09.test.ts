@@ -73,6 +73,14 @@ describe("snp09 price header", () => {
     expect(parsePriceHeader(`g=sha256d-aux;z=12z00;epoch=7;until=1;period=1;max=16;size=2048`).ok).toBe(true);
   });
 
+  it("empty parameters are skipped, unknown keys ignored even repeated, session 0 refused", () => {
+    expect(parsePriceHeader(`g=sha256d;;z=12z00;epoch=7;until=1731003600;period=3600;max=16;`)).toEqual(parsePriceHeader(base));
+    expect(parsePriceHeader(` ; ${base} ; ; `)).toEqual(parsePriceHeader(base));
+    expect(parsePriceHeader(`${base};colour=blue;colour=red`)).toEqual(parsePriceHeader(base));
+    expect(parsePriceHeader(`${base};session=0`)).toEqual({ ok: false, reason: "range" });
+    expect(parsePriceHeader(`${base};=x`)).toEqual({ ok: false, reason: "syntax" });
+  });
+
   it("service fields are compared after defaults; size 256 is never echoed", () => {
     const two = parsePriceHeader(`${base},${base.replace("g=sha256d", "g=scrypt")};size=256`);
     expect(two.ok).toBe(true);
