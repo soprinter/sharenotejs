@@ -49,13 +49,18 @@ const T = template(V.template);
 const ctx: ClientContext = {
   payoutScript: fromHex(V.payout_script),
   announcement: (id) => (id === V.template.announcement ? { fee: V.announcement_fee_ppm } : undefined),
-  tip: toHex(reversed(fromHex(V.tip))),
+  tip: V.tip, // display order, as ChainEvents gives it
 };
 const J = V.job;
 
 describe("snp07 vectors", () => {
   it("the template passes the client checks", () => {
     expect(checkTemplate(T, ctx)).toBeUndefined();
+  });
+
+  it("the vector tip is display order: the raw prev_block as tip is stale", () => {
+    expect(V.tip).toBe(toHex(reversed(fromHex(V.template.prev_block))));
+    expect(checkTemplate(T, { ...ctx, tip: V.template.prev_block })).toEqual({ check: 4, reason: "stale" });
   });
 
   it.each<{ case: string; check: number; template: unknown }>(V.dropped)("dropped: $case (check $check)", (c) => {

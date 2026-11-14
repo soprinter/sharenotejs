@@ -218,7 +218,8 @@ export interface Dropped {
  * 2. `FA BE 6D 6D` occurs only in the commitment — once in the whole coinbase, inside the first input's script —
  *    with `tree_size = 2^len(aux_branch)` and `slot` the z-chain's slot for `merkle_nonce`;
  * 3. the outputs pay as the NSP must, against the announcement version the template names: every non-zero output
- *    pays `payout_script`, except at most one worth at most `fee` ppm of the coinbase's total value;
+ *    pays `payout_script`, except at most one — the NSP output, no NSP script needed — worth at most `fee` ppm of the
+ *    sum of all outputs;
  * 4. `prev_block` is the client's tip (`ChainEvents` ids are display order: compared after byte-reversing).
  * Returns `undefined` when the template may be mined.
  */
