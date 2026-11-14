@@ -169,6 +169,14 @@ describe("snp09 service checks", () => {
     expect((await checkPayment(ctx([toHex(g1)], { spent }))).ok).toBe(false);
   });
 
+  it("while recovering (no epoch accepted) a payment is refused at check 4, after checks 1-3", async () => {
+    const recovering = (notes: string[]) => checkPayment(ctx(notes, { epochs: [] }));
+    expect(await recovering([toHex(n12)])).toMatchObject({ ok: false, error: "binding", check: 4, spent: [] });
+    expect(await recovering(Array(17).fill(toHex(n12)))).toMatchObject({ error: "count", check: 1 });
+    expect(await recovering(["00".repeat(257)])).toMatchObject({ error: "size", check: 2 });
+    expect(await recovering(["zz"])).toMatchObject({ error: "proof", check: 3 });
+  });
+
   it("refusals 3 and 5: uppercase hex, SKIP, mixed algorithms", async () => {
     expect(await checkPayment(ctx([toHex(n12).toUpperCase()]))).toMatchObject({ error: "proof", check: 3 });
     const blake = fromHex(toHex(n12).replace("0007736861323536", "0007626c616b6533")); // "sha256d" -> "blake3d": SKIP
