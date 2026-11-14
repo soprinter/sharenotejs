@@ -109,15 +109,18 @@ function bitLength(v: bigint): number {
   return v.toString(2).length;
 }
 
+/** The largest `z` a read-back gives (SNP-01 §Adding notes): the map reverses exactly up to here. */
+export const MAX_READBACK_Z = 247;
+
 /**
  * Reads a target back as a Z-bit (SNP-01 §Adding notes): `z = 256 - bitlen(T)`, plus one when `T` is a power of
- * two, and `cc` the largest with `T(z, cc) ≥ T`. Exact for every `1 ≤ z ≤ 247`. Throws when the result is not a
- * Z-bit (`T > 2^255` or `T < T(255, 99)`).
+ * two, and `cc` the largest with `T(z, cc) ≥ T`. Exact for every `1 ≤ z ≤ 247`. Throws when the target is out of
+ * range: above `2^255`, or reading back above {@link MAX_READBACK_Z}.
  */
 export function zbitOfTarget(t: bigint): ZBit {
   if (t < 1n) throw new RangeError("target must be at least 1");
   const z = 256 - bitLength(t) + ((t & (t - 1n)) === 0n ? 1 : 0);
-  if (z < 1 || z > 255) throw new RangeError("target has no Z-bit");
+  if (z < 1 || z > MAX_READBACK_Z) throw new RangeError("target has no Z-bit in the read-back range");
   for (let cc = 99; cc >= 0; cc--) if (target({ z, cc }) >= t) return { z, cc };
   throw new RangeError("target has no Z-bit");
 }

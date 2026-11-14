@@ -9,6 +9,7 @@ import {
   TWO_384,
   type ZBit,
   addZBits,
+  MAX_READBACK_Z,
   decodeRecord,
   encodeRecord,
   formatZBit,
@@ -130,6 +131,12 @@ describe("snp01 Z-bits", () => {
     expect(() => zbitOfTarget((1n << 255n) + 1n)).toThrow(RangeError);
     expect(() => zbitOfTarget(1n)).toThrow(RangeError); // 2^0 reads as 256z00
     expect(zbitOfTarget(1n << 255n)).toEqual({ z: 1, cc: 0 });
+    expect(MAX_READBACK_Z).toBe(247);
+    expect(zbitOfTarget(target(zb("247z99")))).toEqual({ z: 247, cc: 99 });
+    expect(() => zbitOfTarget(target(zb("248z00")))).toThrow(RangeError); // above 247z: out of range
+    expect(() => zbitOfTarget(target(zb("255z99")))).toThrow(RangeError);
+    expect(() => zbitOfWeight(weight(zb("250z00")))).toThrow(RangeError);
+    expect(() => addZBits([zb("247z99"), zb("247z99")])).toThrow(RangeError);
     expect(() => targetOfWeight(0n)).toThrow(RangeError);
     expect(() => sumWeights([1n, -1n])).toThrow(RangeError);
   });
