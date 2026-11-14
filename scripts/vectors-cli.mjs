@@ -401,6 +401,7 @@ async function payOutcome(prices, origin, epoch, notes, spent) {
 async function snp09File(v) {
   const l = mustPrice(v.price_header);
   const price = { ...priceOut(l), header: snp09.formatPriceHeader(l) };
+  const edges = (v.price_edges ?? []).map((c) => ({ case: c.case, valid: snp09.parsePriceHeader(c.header).ok }));
   const spent = new snp09.MemorySpentSet();
   const payments = [];
   for (const c of v.payments) {
@@ -409,6 +410,7 @@ async function snp09File(v) {
   }
   return {
     price,
+    price_edges: edges,
     binding: toHex(snp09.paymentBinding(v.binding.origin, v.binding.epoch)),
     origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
     payments: list(payments),

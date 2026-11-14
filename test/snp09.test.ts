@@ -6,6 +6,8 @@ import {
   type PriceList,
   type SessionStore,
   EpochClock,
+  MAX_NUMBER,
+  MAX_SESSION,
   MemorySpentSet,
   answerCall,
   callerProofHeader,
@@ -119,6 +121,14 @@ describe("snp09 price header", () => {
     ["size 255", `${base};size=255`, "range"],
     ["keyed=0", `${base};keyed=0`, "range"],
     ["session 0", `${base};session=0`, "range"],
+    ["session 2^32", `${base};session=4294967296`, "range"],
+    ["session 2^64", `${base};session=18446744073709551616`, "number"],
+    ["session with a leading zero", `${base};session=060`, "number"],
+    ["session of 40 digits", `${base};session=${"9".repeat(40)}`, "number"],
+    ["max 2^53", base.replace("max=16", "max=9007199254740992"), "number"],
+    ["until 2^53", base.replace(/until=\d+/, "until=9007199254740992"), "number"],
+    ["period 2^53", base.replace("period=3600", "period=9007199254740992"), "number"],
+    ["size 2^53", `${base};size=9007199254740992`, "number"],
     ["service fields disagree", `${base},${base.replace("sha256d", "scrypt").replace("max=16", "max=17")}`, "disagree"],
     ["size only in one price", `${base};size=300,${base.replace("sha256d", "scrypt")}`, "disagree"],
     ["the same key twice", `${base};max=16`, "duplicate"],
@@ -129,8 +139,16 @@ describe("snp09 price header", () => {
     expect(parsePriceHeader(h)).toEqual({ ok: false, reason });
   });
 
+  it("the largest of each number parses: session 2^32 − 1, the others 2^53 − 1", () => {
+    const h = base.replace(/until=\d+/, "until=9007199254740991").replace("period=3600", "period=9007199254740991").replace("max=16", "max=9007199254740991");
+    const r = parsePriceHeader(`${h};size=9007199254740991;session=4294967295`);
+    expect(r).toMatchObject({ ok: true, value: { service: { until: MAX_NUMBER, period: MAX_NUMBER, max: MAX_NUMBER, size: MAX_NUMBER, session: MAX_SESSION } } });
+    expect(MAX_SESSION).toBe(4294967295);
+  });
+
   it("formatting refuses what would not parse", () => {
     expect(() => formatPriceHeader({ ...list, service: { ...list.service, max: 3 } })).toThrow(TypeError);
+    expect(() => formatPriceHeader({ ...list, service: { ...list.service, session: MAX_SESSION + 1 } })).toThrow(TypeError);
     expect(listElements(["a, ,b", "c"])).toEqual(["a", "b", "c"]);
   });
 
@@ -317,6 +335,20 @@ describe("snp09 sessions", () => {
     expect(await answerCall({ ...base, notes: [] })).toEqual({ status: 402 });
     expect(await answerCall({ ...base, notes: [toHex(n2)], session: "expired" })).toMatchObject({ status: 200, session: "tok1" });
     expect(await answerCall({ ...base, notes: [toHex(n2)] })).toMatchObject({ status: 402, error: "spent" });
+  });
+
+  it("the longest session expires exactly that long after the payment; a session out of range throws", async () => {
+    const sessions = new Store();
+    const base = { origin: ORIGIN, epochs: [7, 6], spent: new MemorySpentSet(), sessions, now: NOW };
+    const longest: PriceList = { ...list, service: { ...list.service, session: MAX_SESSION } };
+    expect(await answerCall({ ...base, prices: longest, notes: [toHex(mine(12, 7, 11n * 10n ** 6n))] })).toMatchObject({ status: 200, session: "tok0" });
+    expect(sessions.tokens.get("tok0")).toBe(NOW + MAX_SESSION);
+    expect(Number.isSafeInteger((NOW + MAX_SESSION) * 1000)).toBe(true); // also exact in milliseconds
+    for (const session of [0, 1.5, MAX_SESSION + 1, Number.MAX_SAFE_INTEGER]) {
+      const prices: PriceList = { ...list, service: { ...list.service, session } };
+      await expect(answerCall({ ...base, prices, notes: [toHex(mine(12, 7, 12n * 10n ** 6n))] })).rejects.toThrow(RangeError);
+    }
+    expect(sessions.tokens.size).toBe(1);
   });
 
   it("a call without notes is unpaid: 402 with the price, no Sharenote-Error", async () => {

@@ -24,6 +24,10 @@ export const MIN_MAX = 16;
 export const MIN_SIZE = 256;
 /** Smallest `size` when an `-aux` algorithm is priced. */
 export const MIN_AUX_SIZE = 2048;
+/** Largest number of a price field: 2^53 − 1, which every common integer type holds exactly. */
+export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
+/** Largest `session`, in seconds: below 2^32, so it adds to a time without overflow or rounding. */
+export const MAX_SESSION = 2 ** 32 - 1;
 /** Bytes in a payment binding: `SHA-256(origin)` then the epoch. */
 export const BINDING_SIZE = 36;
 
@@ -50,7 +54,7 @@ export interface ServiceTerms {
   readonly size?: number;
   /** Calls must carry a caller proof. */
   readonly keyed?: boolean;
-  /** Seconds of access one payment buys; absent ⇒ one call. */
+  /** Seconds of access one payment buys, at least 1, at most {@link MAX_SESSION}; absent ⇒ one call. */
   readonly session?: number;
 }
 
@@ -124,12 +128,12 @@ function readService(f: Map<string, string>): ServiceTerms | PriceHeaderFailure 
   const num = (k: string): number | undefined | null => {
     const v = f.get(k);
     if (v === undefined) return undefined;
-    return isDecimal(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null;
+    return isDecimal(v) && Number(v) <= MAX_NUMBER ? Number(v) : null; // a decimal above 2^53 − 1 reads as at least 2^53
   };
   const [epoch, until, period, max, size, session] = ["epoch", "until", "period", "max", "size", "session"].map(num);
   if (epoch === undefined || until === undefined || period === undefined || max === undefined) return "missing";
   if ([epoch, until, period, max, size, session].includes(null)) return "number";
-  if (epoch! >= 2 ** 32 || period! < 1 || max! < MIN_MAX || (size !== undefined && size! < MIN_SIZE) || (session !== undefined && session! < 1)) return "range";
+  if (epoch! >= 2 ** 32 || period! < 1 || max! < MIN_MAX || (size !== undefined && size! < MIN_SIZE) || (session !== undefined && (session! < 1 || session! > MAX_SESSION))) return "range";
   const keyed = f.get("keyed");
   if (keyed !== undefined && keyed !== "1") return "range";
   return {
@@ -499,9 +503,12 @@ export type CallAnswer =
  * Answers a charged call (SNP-09 §Sessions, §Service checks): a valid token is served and its notes are ignored,
  * not spent; otherwise notes go through the service checks, and a successful payment buys a session when the
  * service sells them; with no notes, an expired or unknown token gets `session`, and no token gets the price.
+ * Throws a `RangeError` for a `session` that is not an integer from 1 to {@link MAX_SESSION}.
  */
 export async function answerCall(c: ChargedCall): Promise<CallAnswer> {
   const sessionTerms = c.prices.service.session;
+  if (sessionTerms !== undefined && !(Number.isInteger(sessionTerms) && sessionTerms >= 1 && sessionTerms <= MAX_SESSION))
+    throw new RangeError(`session is an integer from 1 to ${MAX_SESSION}: ${sessionTerms}`);
   if (c.session !== undefined && sessionTerms !== undefined && c.sessions && isSessionToken(c.session) && (await c.sessions.valid(c.session, c.now)))
     return { status: 200 };
   if (c.notes.length === 0) return c.session !== undefined ? { status: 402, error: "session" } : { status: 402 };

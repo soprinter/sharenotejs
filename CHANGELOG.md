@@ -6,6 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-11-14
+
+Follows snps SNP-09 number bounds (M0.16; `vectors/snp09.json` gains `price_edges`). Byte-identical outcomes with
+go-sharenote on every vector file and its `scripts/parity/extra.json`.
+
+### Added
+
+- `snp09.MAX_NUMBER` (2^53 − 1) and `snp09.MAX_SESSION` (2^32 − 1).
+- `scripts/vectors-cli.mjs`: the `price_edges` outcome of `snp09.json`.
+
+### Changed
+
+- A `session` above 2^32 − 1 is out of range (SNP-09 §Price): `parsePriceHeader` refuses it (`range`), and so do
+  `formatPriceHeader` and `parseMcpPaymentError`; it was accepted up to 2^53 − 1, where `now + session` lost
+  precision. Every other number was already bounded at 2^53 − 1, now the spec's rule.
+- `answerCall` throws a `RangeError` for a `session` that is not an integer from 1 to `MAX_SESSION`, before any
+  check.
+
 ## [3.4.0] - 2026-11-14
 
 Follows snps SNP-08 expiration bound and forgetting (M6.4; `vectors/snp08.json` updated), and gift wraps over a key

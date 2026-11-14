@@ -111,6 +111,8 @@ describe("parity CLI over the vectors", () => {
       expect(got.payments[i], p.case).toMatchObject({ status: p.status, error: p.error ?? null, check: p.check ?? null }),
     );
     expect(got.price.header).toBe(want.price_header);
+    expect(want.price_edges.length).toBeGreaterThan(0);
+    expect(got.price_edges).toEqual(want.price_edges.map((e: { case: string; valid: boolean }) => ({ case: e.case, valid: e.valid })));
     expect(got.binding).toBe(want.binding.hex);
   });
 
