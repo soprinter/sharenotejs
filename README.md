@@ -10,7 +10,7 @@ npm install @soprinter/sharenotejs
 ```
 
 Runtime dependencies: `@noble/hashes` (SHA-256, scrypt), `@noble/curves` (BIP-340), `nostr-tools` (NIP-44, for
-gift wraps). ESM and CJS, with types.
+gift wraps), `tr46` (UTS #46, for SNP-09 origins). ESM and CJS, with types.
 
 ## Modules
 

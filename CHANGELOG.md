@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.1] - 2026-11-14
+
+Follows the snps clarifications "batch 3" (snps `main` bea5d83); vectors synced (`snp08.json`: two asks expiring
+together, a rumor without `d`). Byte-identical outcomes with go-sharenote on every vector file and its
+`scripts/parity/extra.json`.
+
+### Changed
+
+- `snp09.serializeOrigin`: the host goes through UTS #46 non-transitional processing with CheckHyphens, CheckBidi,
+  CheckJoiners, UseSTD3ASCIIRules and VerifyDnsLength (`tr46`), and IDNA2008 validity (NV8/XV8 code points refused,
+  ranges generated from IdnaMappingTable.txt 18.0.0 by `scripts/gen-idna2008.mjs`). WHATWG URL's lax host
+  processing let `under_score`, `-lead`, `ab--cd`, `a..b`, overlong labels and `☃` through.
+- `snp08.Rig`: an ask without a valid `d` (missing, not 64 lowercase hex) is dropped without any status (was refused
+  `invalid-tag` with an empty `d`).
+- `snp09.parsePriceHeader` skips empty parameters (RFC 9110 §5.6.6); an unknown key may repeat.
+- `scripts/vectors-cli.mjs`: extra price cases report the re-serialized header.
+
+### Added
+
+- Dependency `tr46` (^6.0.0, Node ≥ 20).
+- Tests: recovery refuses at check 4, after checks 1–3; the pinned host rules.
+
 ## [3.1.0] - 2026-11-14
 
 Follows the snps clarifications (`main` 45d4374: "Clarifications from the SDK redesign" and "Clarifications,
