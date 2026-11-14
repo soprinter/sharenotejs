@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-11-14
+
+Follows the snps clarifications "batch 4" (snps `main` 9d22a4e) and SNP-07 time rolling (3b50fac). Byte-identical
+outcomes with go-sharenote on every vector file and its `scripts/parity/extra.json`.
+
+### Changed
+
+- `snp09.serializeOrigin` parses a payable URL by RFC 3986, no longer by WHATWG: `https` only (`http` is not
+  payable), a domain-name host; IP literals (bracketed, or a host ending in a number: `127.1`, `0x7f.1`,
+  `2130706433`), user information, percent-encoding in the host, whitespace, controls, backslashes and ports above
+  65535 are refused.
+- `uts46`: UTS #46 on the Unicode 15.0 tables — the mapping and the code-point validity use `src/uts46/table.ts`,
+  generated from IdnaMappingTable.txt 15.0.0 by `scripts/gen-uts46-table.mjs` (replaces `gen-idna2008.mjs`);
+  `tr46` (Unicode 17.0) applies the label rules only. `U+1E9E` maps to `ss`; code points assigned after 15.0 are
+  refused. `UNICODE_VERSION` is `15.0.0`.
+- `snp07.buildJob` throws a `MarkerError` (a `TypeError`) naming the aux root or the extra-nonce that would put a
+  second `FA BE 6D 6D` in the coinbase; `Job.header` refuses a time outside `time` … `time` + 600
+  (`TimeRollError`, a `RangeError`).
+
+### Added
+
+- `snp07.maxZBitForBits` and `snp07.clampZBit`: the largest Z-bit whose target is at least the parent target
+  (every block is a share; `1z00` on regtest).
+- `snp07.MAX_TIME_ROLL` and `snp07.inRollingRange`: the header-time rolling range, for clients and NSPs.
+- `scripts/vectors-cli.mjs`: extra kinds `block_zbit` and `time_roll`.
+
 ## [3.1.1] - 2026-11-14
 
 Follows the snps clarifications "batch 3" (snps `main` bea5d83); vectors synced (`snp08.json`: two asks expiring
