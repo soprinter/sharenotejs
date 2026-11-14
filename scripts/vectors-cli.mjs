@@ -460,6 +460,13 @@ async function extraCase(c) {
       if (!c.network.startsWith("ln")) throw new Error(`network ${c.network}`);
       return { pay: snp05.hrpAmountMsat(c.hrp, c.network.slice(2)) === BigInt(c.owed_msat) };
     }
+    case "block_zbit": {
+      const m = snp07.maxZBitForBits(c.bits);
+      const cl = snp07.clampZBit(mustZ(c.zbit), c.bits);
+      return { max: m ? snp01.formatZBit(m) : null, clamped: cl ? snp01.formatZBit(cl) : null };
+    }
+    case "time_roll":
+      return { in_range: snp07.inRollingRange({ time: c.template_time }, c.time) };
     case "unpaid": {
       const l = mustPrice(c.price_header);
       const r = await payOutcome(l, c.origin, l.service.epoch, [], new snp09.MemorySpentSet());
