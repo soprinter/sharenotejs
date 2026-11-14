@@ -25,6 +25,7 @@ import {
   paymentBinding,
   paymentDigest,
   refusalHeaders,
+  sameService,
   serializeOrigin,
 } from "../src/snp09/index.js";
 import { NOW, SK, pkBytes, sk, vector } from "./helpers.js";
@@ -72,8 +73,31 @@ describe("snp09 price header", () => {
     expect(parsePriceHeader(`g=sha256d-aux;z=12z00;epoch=7;until=1;period=1;max=16;size=2048`).ok).toBe(true);
   });
 
+  it("service fields are compared after defaults; size 256 is never echoed", () => {
+    const two = parsePriceHeader(`${base},${base.replace("g=sha256d", "g=scrypt")};size=256`);
+    expect(two.ok).toBe(true);
+    if (!two.ok) return;
+    expect(two.value.service).not.toHaveProperty("size");
+    expect(formatPriceHeader(two.value)).toBe(`${base},${base.replace("g=sha256d", "g=scrypt")}`);
+    expect(mcpPaymentError(ORIGIN, two.value).data.prices.every((p) => !("size" in p))).toBe(true);
+    const explicit = { ...two.value, service: { ...two.value.service, size: 256 } };
+    expect(formatPriceHeader(explicit)).not.toContain("size");
+    expect(mcpPaymentError(ORIGIN, explicit).data.prices[0]).not.toHaveProperty("size");
+    expect(parsePriceHeader(`${base};size=4096`)).toMatchObject({ ok: true, value: { service: { size: 4096 } } });
+    const svc = { epoch: 1, until: 2, period: 3, max: 16 };
+    expect(sameService(svc, { ...svc, size: 256, keyed: false })).toBe(true);
+    expect(sameService(svc, { ...svc, size: 512 })).toBe(false);
+    expect(sameService(svc, { ...svc, keyed: true })).toBe(false);
+    expect(sameService(svc, { ...svc, session: 60 })).toBe(false);
+    expect(parsePriceHeader(`${base},${base.replace("g=sha256d", "g=scrypt")};session=60`)).toEqual({ ok: false, reason: "disagree" });
+    expect(parsePriceHeader(`${base};keyed=1,${base.replace("g=sha256d", "g=scrypt")}`)).toEqual({ ok: false, reason: "disagree" });
+  });
+
   it.each<[string, string | string[], string]>([
     ["empty", "", "missing"],
+    ["keyed=2", `${base};keyed=2`, "range"],
+    ["keyed=true", `${base};keyed=true`, "range"],
+    ["two prices, size 256 and 512", `${base};size=256,${base.replace("sha256d", "scrypt")};size=512`, "disagree"],
     ["no z", "g=sha256d;epoch=7;until=1;period=1;max=16", "missing"],
     ["no epoch", "g=sha256d;z=1z00;until=1;period=1;max=16", "missing"],
     ["a field without =", `${base};keyed`, "syntax"],
@@ -279,6 +303,20 @@ describe("snp09 sessions", () => {
     expect(await answerCall({ ...base, notes: [toHex(n2)] })).toMatchObject({ status: 402, error: "spent" });
   });
 
+  it("a call without notes is unpaid: 402 with the price, no Sharenote-Error", async () => {
+    const base = { prices: list, origin: ORIGIN, epochs: [7, 6], spent: new MemorySpentSet(), notes: [], now: NOW };
+    const r = await answerCall(base);
+    expect(r).toEqual({ status: 402 });
+    expect(refusalHeaders(list)).toEqual({ "Sharenote-Price": V.price_header });
+    await expect(checkPayment(base)).rejects.toThrow(TypeError);
+  });
+
+  it("while recovering from a loss of spent entries, payments are refused with binding (check 4)", async () => {
+    const clock = new EpochClock({ e0: 1731003600 - 8 * 3600, period: 3600, lostAfter: 7 });
+    const r = await checkPayment({ prices: list, origin: ORIGIN, epochs: clock.accepted(NOW), spent: new MemorySpentSet(), notes: [toHex(mine(12, 7, 9n * 10n ** 6n))] });
+    expect(r).toMatchObject({ ok: false, error: "binding", check: 4 });
+  });
+
   it("without sessions a payment buys one call", async () => {
     const r = await answerCall({ prices: list, origin: ORIGIN, epochs: [7, 6], spent: new MemorySpentSet(), notes: [toHex(mine(12, 7, 9n * 10n ** 6n))], now: NOW });
     expect(r.status).toBe(200);
@@ -319,6 +357,25 @@ describe("snp09 MCP", () => {
     expect(mcpPayOrigin("https://other.example", ORIGIN)).toEqual({ ok: false, reason: "mismatch" });
     expect(() => serializeOrigin("ftp://x.example")).toThrow(TypeError);
     expect(serializeOrigin("https://bücher.example")).toBe("https://xn--bcher-kva.example");
+  });
+
+  it.each([
+    ["https://bücher.example/", "https://xn--bcher-kva.example"],
+    ["https://BÜCHER.Example", "https://xn--bcher-kva.example"],
+    ["https://faß.de", "https://xn--fa-hia.de"],
+    ["https://例え.テスト", "https://xn--r8jz45g.xn--zckzah"],
+    ["https://ПРИМЕР.рф:8443", "https://xn--e1afmkfd.xn--p1ai:8443"],
+    ["https://a\uFF0Eexample", "https://a.example"],
+    ["https://\uFB01.example", "https://fi.example"],
+    ["https://xn--bcher-kva.example", "https://xn--bcher-kva.example"],
+    ["HTTPS://API.Example:443/x?y", "https://api.example"],
+    ["http://api.example:80", "http://api.example"],
+  ])("origin: %s → %s (IDNA UTS #46, non-transitional)", (url, origin) => {
+    expect(serializeOrigin(url)).toBe(origin);
+  });
+
+  it.each(["https://xn--zz.example", "https://a\u200Db.example", "ftp://x.example", "/relative"])("no origin: %s", (url) => {
+    expect(() => serializeOrigin(url)).toThrow(TypeError);
     expect(serializeOrigin("http://api.example:8080/x")).toBe("http://api.example:8080");
   });
 });

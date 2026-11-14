@@ -81,7 +81,8 @@ export function sizeOf(s: ServiceTerms): number {
 /**
  * Parses `Sharenote-Price` (SNP-09 §Price): prices separated by `,`, fields `key=value` separated by `;`, whitespace
  * around both ignored, repeated lines combined, unknown keys ignored. Every service field must be identical in
- * every price; a priced `-aux` algorithm needs `size` ≥ 2048.
+ * every price, compared after defaults; a priced `-aux` algorithm needs `size` ≥ 2048. `size` is kept only when it
+ * is not the default 256, `keyed` only as `1`.
  */
 export function parsePriceHeader(values: string | readonly string[]): { ok: true; value: PriceList } | { ok: false; reason: PriceHeaderFailure } {
   const bad = (reason: PriceHeaderFailure) => ({ ok: false as const, reason });
@@ -131,21 +132,25 @@ function readService(f: Map<string, string>): ServiceTerms | PriceHeaderFailure 
     until: until!,
     period: period!,
     max: max!,
-    ...(size !== undefined ? { size: size! } : {}),
+    ...(size !== undefined && size !== MIN_SIZE ? { size: size! } : {}), // the default, sent or not, is not kept
     ...(keyed !== undefined ? { keyed: true } : {}),
     ...(session !== undefined ? { session: session! } : {}),
   };
 }
 
-function sameService(a: ServiceTerms, b: ServiceTerms): boolean {
-  return a.epoch === b.epoch && a.until === b.until && a.period === b.period && a.max === b.max && a.size === b.size && !!a.keyed === !!b.keyed && a.session === b.session;
+/**
+ * Whether two prices' service fields are identical, compared after defaults (SNP-09 §Price): absent `size` = 256,
+ * absent `keyed` = false, absent `session` = one call.
+ */
+export function sameService(a: ServiceTerms, b: ServiceTerms): boolean {
+  return a.epoch === b.epoch && a.until === b.until && a.period === b.period && a.max === b.max && sizeOf(a) === sizeOf(b) && !!a.keyed === !!b.keyed && a.session === b.session;
 }
 
-/** Formats `Sharenote-Price`; throws when the list would not parse back. */
+/** Formats `Sharenote-Price`, with `size` only when it is not the default 256; throws when the list would not parse back. */
 export function formatPriceHeader(list: PriceList): string {
   const s = list.service;
   const service = [`epoch=${s.epoch}`, `until=${s.until}`, `period=${s.period}`, `max=${s.max}`];
-  if (s.size !== undefined) service.push(`size=${s.size}`);
+  if (sizeOf(s) !== MIN_SIZE) service.push(`size=${s.size}`);
   if (s.keyed) service.push("keyed=1");
   if (s.session !== undefined) service.push(`session=${s.session}`);
   const out = list.prices.map((p) => [`g=${p.g}`, `z=${formatZBit(p.z)}`, ...service].join(";")).join(",");
@@ -157,8 +162,9 @@ export function formatPriceHeader(list: PriceList): string {
 // ---------------------------------------------------------------------------------------------- paying
 
 /**
- * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, IDNA A-label, default port omitted
- * (`https://api.example`) — from the URL that returned the `402`.
+ * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, the host an IDNA A-label per UTS #46
+ * (non-transitional, as WHATWG URL maps it), default port omitted (`https://api.example`) — from the URL that
+ * returned the `402`. Throws on a URL with no such origin (not http(s), or a host UTS #46 refuses).
  */
 export function serializeOrigin(url: string): string {
   const u = new URL(url);
@@ -481,7 +487,7 @@ export interface McpPaymentError {
   readonly data: { readonly origin: string; readonly prices: readonly McpPrice[]; readonly error?: SharenoteError };
 }
 
-/** The MCP `402` error for a price list. */
+/** The MCP `402` error for a price list; each price carries `size` only when it is not the default 256. */
 export function mcpPaymentError(origin: string, list: PriceList, error?: SharenoteError): McpPaymentError {
   const s = list.service;
   const prices = list.prices.map((p) => ({
@@ -491,7 +497,7 @@ export function mcpPaymentError(origin: string, list: PriceList, error?: Shareno
     until: s.until,
     period: s.period,
     max: s.max,
-    ...(s.size !== undefined ? { size: s.size } : {}),
+    ...(sizeOf(s) !== MIN_SIZE ? { size: sizeOf(s) } : {}),
   }));
   return { code: 402, message: "Payment Required", data: { origin, prices, ...(error ? { error } : {}) } };
 }
