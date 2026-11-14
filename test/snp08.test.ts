@@ -116,8 +116,18 @@ describe("snp08 rig", () => {
     expect(rig.running).toBeUndefined();
   });
 
-  it("a rumor without d is refused with no ask id", () => {
-    expect(mk().ask(rumor(A, NOW, [["expiration", String(NOW + 9)], ["b", BIND]]), NOW)).toMatchObject([{ d: "", state: "refused", reason: "invalid-tag" }]);
+  it("a rumor without a valid d is dropped without any status: none could name it", () => {
+    const rig = mk();
+    for (const tags of [
+      [["expiration", String(NOW + 9)], ["b", BIND]],
+      [["d", "abc"], ["expiration", String(NOW + 9)], ["b", BIND]],
+      [["d", D("a").toUpperCase()], ["expiration", String(NOW + 9)], ["b", BIND]],
+      [["d"], ["expiration", String(NOW + 9)], ["b", BIND]],
+      [["d", "abc"]],
+    ]) {
+      expect(rig.ask(rumor(A, NOW, tags), NOW)).toEqual([]);
+    }
+    expect(rig.running).toBeUndefined();
   });
 
   it("a refused first version names the refused rumor; any later rumor, even older, gets the final status again", () => {

@@ -4,6 +4,7 @@
  *
  * @module
  */
+import { isLowerHexOf } from "../bytes.js";
 import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
 import { type Ask, type AskReason, type AskState, type Status, type StatusExtras, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
@@ -73,20 +74,21 @@ export class Rig {
   ask(r: UnsignedEvent, now: number): Status[] {
     const out = this.tick(now); // expired asks end before any message
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
-    const vid = eventId(r);
     const d = tagsNamed(r.tags, "d")[0]?.[0];
+    if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
+    const vid = eventId(r);
     const expRaw = tagsNamed(r.tags, "expiration")[0]?.[0];
     const exp = expRaw !== undefined && /^(?:0|[1-9][0-9]*)$/.test(expRaw) ? Number(expRaw) : undefined;
     const key = `${r.pubkey}:${d}`;
-    const a = d === undefined ? undefined : this.asks.get(key);
+    const a = this.asks.get(key);
     if (exp !== undefined && exp <= now && !a) return out; // received expired: dropped
     if (a && FINAL.includes(a.state)) return [...out, this.status(a, a.version[1], a.state, a.reason)]; // final: answered again, with its reason
     if (a && !newer([r.created_at, vid], a.version)) return out; // older or the same version: ignored
 
     const refuse = (reason: AskReason): Status[] => {
       if (a) return [...out, { d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
-      const s: Status = { d: d ?? "", e: vid, state: "refused", reason }; // names the refused rumor
-      if (reason !== "queue-full" && d !== undefined && /^[0-9a-f]{64}$/.test(d)) {
+      const s: Status = { d, e: vid, state: "refused", reason }; // names the refused rumor
+      if (reason !== "queue-full") {
         // a refused first version is final, except queue-full: not kept, so the owner may send it again
         this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, progress: 0n, notes: 0 });
       }
