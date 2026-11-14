@@ -5,7 +5,9 @@ import { decodeRecord, encodeRecord, mineRecord } from "../src/snp01/index.js";
 import {
   type PriceList,
   type SessionStore,
+  EPOCH_LIMIT,
   EpochClock,
+  EpochRangeError,
   MAX_NUMBER,
   MAX_SESSION,
   MemorySpentSet,
@@ -29,6 +31,7 @@ import {
   refusalHeaders,
   sameService,
   serializeOrigin,
+  validSchedule,
 } from "../src/snp09/index.js";
 import { NOW, SK, pkBytes, sk, vector } from "./helpers.js";
 
@@ -303,6 +306,79 @@ describe("snp09 epochs", () => {
     expect(c.advertised(E0 + 9 * 3600)).toEqual({ epoch: 9, until: E0 + 10 * 3600 });
     expect(new EpochClock({ e0: E0, period: 3600, lostAfter: 7 }).accepted(1731000000)).toEqual([]);
     expect(() => new EpochClock({ e0: E0, period: 0 })).toThrow(RangeError);
+  });
+
+  it("validates the schedule at construction", () => {
+    const bad: [number, number][] = [[-1, 3600], [E0, 0], [E0, -3600], [0.5, 3600], [E0, 1.5], [MAX_NUMBER + 1 - 3600, 3600], [0, MAX_NUMBER + 1], [NaN, 1], [0, Infinity]];
+    for (const [e0, period] of bad) {
+      expect(validSchedule(e0, period), `${e0} ${period}`).toBe(false);
+      expect(() => new EpochClock({ e0, period })).toThrow(RangeError);
+    }
+    expect(validSchedule(MAX_NUMBER - 3600, 3600)).toBe(true);
+    expect(validSchedule(0, MAX_NUMBER)).toBe(true);
+    expect(() => new EpochClock({ e0: E0, period: 3600, highest: EPOCH_LIMIT })).toThrow(RangeError);
+    expect(() => new EpochClock({ e0: E0, period: 3600, highest: -1 })).toThrow(RangeError);
+    expect(() => new EpochClock({ e0: 0, period: 1, lostAfter: EPOCH_LIMIT - 2 })).toThrow(EpochRangeError);
+    expect(new EpochClock({ e0: 0, period: 1, lostAfter: EPOCH_LIMIT - 3 }).advertised(0)).toEqual({ epoch: EPOCH_LIMIT - 1, until: EPOCH_LIMIT });
+  });
+
+  it("computes until exactly, refusing past 2^53 − 1 and 2^32 epochs", () => {
+    const c = new EpochClock({ e0: 2 ** 52 - 1, period: 2 ** 20 });
+    expect(c.until(EPOCH_LIMIT - 1)).toBe(MAX_NUMBER);
+    const d = new EpochClock({ e0: 2 ** 52, period: 2 ** 20 });
+    expect(d.until(EPOCH_LIMIT - 2)).toBe(2 ** 53 - 2 ** 20);
+    expect(() => d.until(EPOCH_LIMIT - 1)).toThrow(EpochRangeError);
+    expect(() => new EpochClock({ e0: 0, period: 1 }).until(EPOCH_LIMIT)).toThrow(EpochRangeError);
+    // E0 + 2·period is 2^53 + 1, not representable as a number
+    const f = new EpochClock({ e0: 3, period: 2 ** 52 - 1 });
+    expect(f.until(0)).toBe(2 ** 52 + 2);
+    expect(() => f.until(1)).toThrow(EpochRangeError);
+    expect(() => c.until(-1)).toThrow(RangeError);
+    expect(() => c.until(1.5)).toThrow(RangeError);
+  });
+
+  it("refuses an epoch it cannot advertise and changes nothing", () => {
+    const c = new EpochClock({ e0: 0, period: 1 });
+    expect(c.advertised(2 ** 32 - 2)).toEqual({ epoch: 2 ** 32 - 2, until: 2 ** 32 - 1 });
+    for (const call of [() => c.current(2 ** 32), () => c.advertised(2 ** 32), () => c.accepted(2 ** 40), () => c.advertised(Infinity)]) expect(call).toThrow(RangeError);
+    expect(c.highestIssued).toBe(2 ** 32 - 2);
+    expect(() => c.lost(2 ** 32 - 2)).toThrow(EpochRangeError);
+    expect(() => c.lost(2 ** 32 - 1)).toThrow(EpochRangeError);
+    expect(c.accepted(2 ** 32 - 2)).toEqual([2 ** 32 - 2, 2 ** 32 - 3]);
+    const d = new EpochClock({ e0: 2 ** 52, period: 2 ** 20 });
+    expect(() => d.advertised(2 ** 53 - 2 ** 20)).toThrow(EpochRangeError);
+    expect(d.highestIssued).toBe(0);
+    expect(() => d.lost(2 ** 32 - 3)).toThrow(EpochRangeError);
+    d.lost(2 ** 32 - 4);
+    expect(d.advertised(2 ** 52)).toEqual({ epoch: 2 ** 32 - 2, until: 2 ** 53 - 2 ** 20 });
+    expect(d.accepted(2 ** 52)).toEqual([]);
+  });
+
+  it("schedule_edges vectors", () => {
+    expect(V.schedule_edges.length).toBeGreaterThan(0);
+    for (const c of V.schedule_edges) {
+      expect(validSchedule(c.e0, c.period), c.case).toBe(c.valid);
+      if (!c.valid) {
+        expect(() => new EpochClock({ e0: c.e0, period: c.period }), c.case).toThrow(RangeError);
+        continue;
+      }
+      const clock = new EpochClock({ e0: c.e0, period: c.period });
+      if (c.epoch !== undefined) {
+        if (c.until === null) expect(() => clock.until(c.epoch), c.case).toThrow(EpochRangeError);
+        else expect(clock.until(c.epoch), c.case).toBe(c.until);
+        continue;
+      }
+      const run = () => {
+        if (c.recover !== undefined) clock.lost(c.recover);
+        return clock.advertised(c.now);
+      };
+      if (c.advertised === null) {
+        expect(run, c.case).toThrow(EpochRangeError);
+        continue;
+      }
+      expect(run(), c.case).toEqual({ epoch: c.advertised.epoch, until: c.advertised.until });
+      expect(clock.accepted(c.now).length > 0, c.case).toBe(c.advertised.accepting);
+    }
   });
 });
 

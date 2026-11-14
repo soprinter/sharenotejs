@@ -405,44 +405,70 @@ export function refusalHeaders(prices: PriceList, error?: SharenoteError): Recor
 
 // ---------------------------------------------------------------------------------------------- epochs
 
-/** An epoch schedule: epoch `e` runs from `E0 + e·period` to `E0 + (e+1)·period`. */
+/** Epochs are numbered below 2^32 (SNP-09 §Price). */
+export const EPOCH_LIMIT = 2 ** 32;
+
+/**
+ * An epoch schedule: epoch `e` runs from `E0 + e·period` to `E0 + (e+1)·period`. Valid when `e0` and `period` are
+ * integers with `e0 >= 0`, `period >= 1` and `e0 + period <= MAX_NUMBER` (SNP-09 §Epochs).
+ */
 export interface EpochConfig {
-  /** `E0`, Unix seconds; never changes. */
+  /** `E0`, Unix seconds, at least 0; never changes. */
   readonly e0: number;
-  /** Seconds; never changes. */
+  /** Seconds, at least 1; never changes. */
   readonly period: number;
-  /** The highest epoch issued so far, persisted; the epoch never decreases. */
+  /** The highest epoch issued so far, persisted; the epoch never decreases. Below 2^32. */
   readonly highest?: number;
-  /** After possible loss of spent entries: the highest epoch the service may have accepted in. */
+  /** After possible loss of spent entries: the highest epoch the service may have accepted in; `h + 2` must be advertisable. */
   readonly lostAfter?: number;
+}
+
+/**
+ * An epoch that cannot be advertised: numbered 2^32 or more, or ending after {@link MAX_NUMBER} (SNP-09 §Epochs). A
+ * service that reaches one has no price to send and must not accept payments.
+ */
+export class EpochRangeError extends RangeError {
+  constructor(readonly epoch: number) {
+    super(`epoch ${epoch} cannot be advertised: its number is 2^32 or more, or its until above 2^53 − 1`);
+    this.name = "EpochRangeError";
+  }
+}
+
+/** Whether `e0` and `period` form a valid epoch schedule (SNP-09 §Epochs). */
+export function validSchedule(e0: number, period: number): boolean {
+  return Number.isSafeInteger(e0) && Number.isSafeInteger(period) && e0 >= 0 && period >= 1 && e0 + period <= MAX_NUMBER;
 }
 
 /**
  * A service's epochs (SNP-09 §Epochs). The epoch never decreases: it holds at the highest issued if the clock steps
  * back. After a possible loss of spent entries in epochs up to `h`, payments are refused until the epoch reaches
- * `h + 2`, while `h + 2` is advertised.
+ * `h + 2`, while `h + 2` is advertised. Every number is computed exactly; a call that would reach an epoch that cannot
+ * be advertised throws {@link EpochRangeError} and changes nothing.
  */
 export class EpochClock {
+  private readonly e0: bigint;
+  private readonly period: bigint;
   private highest: number;
   private lostAfter?: number;
 
-  constructor(private readonly cfg: EpochConfig) {
-    if (!Number.isSafeInteger(cfg.e0) || !Number.isSafeInteger(cfg.period) || cfg.period < 1) throw new RangeError("invalid epoch schedule");
-    this.highest = cfg.highest ?? 0;
-    if (cfg.lostAfter !== undefined) this.lostAfter = cfg.lostAfter;
+  /** Throws a `RangeError` for an invalid schedule, a `highest` that is not an epoch, or a `lostAfter` that {@link lost} refuses. */
+  constructor(cfg: EpochConfig) {
+    if (!validSchedule(cfg.e0, cfg.period)) throw new RangeError("invalid epoch schedule: e0 at least 0, period at least 1, e0 + period at most 2^53 − 1");
+    this.e0 = BigInt(cfg.e0);
+    this.period = BigInt(cfg.period);
+    const highest = cfg.highest ?? 0;
+    if (!Number.isInteger(highest) || highest < 0 || highest >= EPOCH_LIMIT) throw new RangeError("highest is an epoch, below 2^32");
+    this.highest = highest;
+    if (cfg.lostAfter !== undefined) this.lost(cfg.lostAfter);
   }
 
-  /** The current epoch at `now`, never below the highest issued (which it raises). */
-  current(now: number): number {
-    const e = Math.max(Math.floor((now - this.cfg.e0) / this.cfg.period), this.highest, 0);
-    if (e >= 2 ** 32) throw new RangeError("epoch beyond 2^32");
-    this.highest = e;
-    return e;
-  }
-
-  /** When epoch `e` ends. */
+  /** When epoch `e` ends, `E0 + (e+1)·period`; throws {@link EpochRangeError} when it cannot be advertised. */
   until(e: number): number {
-    return this.cfg.e0 + (e + 1) * this.cfg.period;
+    if (!Number.isInteger(e) || e < 0) throw new RangeError("an epoch is an integer, at least 0");
+    if (e >= EPOCH_LIMIT) throw new EpochRangeError(e);
+    const u = this.e0 + BigInt(e + 1) * this.period;
+    if (u > BigInt(MAX_NUMBER)) throw new EpochRangeError(e);
+    return Number(u);
   }
 
   /** The highest epoch issued, to persist. */
@@ -450,23 +476,49 @@ export class EpochClock {
     return this.highest;
   }
 
-  /** Records a possible loss of spent entries up to epoch `h` (data loss, a restore, a lagging replica). */
+  /**
+   * Records a possible loss of spent entries up to epoch `h` (data loss, a restore, a lagging replica). Throws
+   * {@link EpochRangeError}, recording nothing, when `h + 2` cannot be advertised: the service then has no epoch left
+   * and must not accept payments.
+   */
   lost(h: number): void {
+    if (!Number.isInteger(h) || h < 0) throw new RangeError("an epoch is an integer, at least 0");
+    this.until(h + 2);
     this.lostAfter = Math.max(h, this.lostAfter ?? h);
   }
 
-  /** The `epoch` and `until` to advertise. */
-  advertised(now: number): { epoch: number; until: number } {
-    const e = this.current(now);
-    if (this.lostAfter !== undefined && e < this.lostAfter + 2) return { epoch: this.lostAfter + 2, until: this.until(this.lostAfter + 2) };
-    return { epoch: e, until: this.until(e) };
+  /** The current epoch at `now` (Unix seconds), never below the highest issued (which it raises). */
+  current(now: number): number {
+    return this.window(now).current;
   }
 
-  /** The epochs whose notes are accepted now: the current and the previous; none while recovering. */
+  /** The `epoch` and `until` to advertise at `now`: while recovering, `h + 2` and its until. */
+  advertised(now: number): { epoch: number; until: number } {
+    const w = this.window(now);
+    return { epoch: w.epoch, until: w.until };
+  }
+
+  /** The epochs whose notes are accepted at `now`: the current and the previous; none while recovering. */
   accepted(now: number): number[] {
-    const e = this.current(now);
-    if (this.lostAfter !== undefined && e < this.lostAfter + 2) return [];
-    return e > 0 ? [e, e - 1] : [e];
+    const w = this.window(now);
+    if (!w.accepting) return [];
+    return w.current > 0 ? [w.current, w.current - 1] : [w.current];
+  }
+
+  /** The window at `now`; raises the highest issued only when its epoch can be advertised. */
+  private window(now: number): { current: number; epoch: number; until: number; accepting: boolean } {
+    if (!Number.isFinite(now)) throw new RangeError("now is a finite number of Unix seconds");
+    const t = BigInt(Math.floor(now));
+    const clock = t < this.e0 ? 0n : (t - this.e0) / this.period;
+    const cur = clock > BigInt(this.highest) ? clock : BigInt(this.highest);
+    if (cur >= BigInt(EPOCH_LIMIT)) throw new EpochRangeError(Number(cur));
+    const current = Number(cur);
+    const floor = this.lostAfter !== undefined ? this.lostAfter + 2 : 0;
+    const epoch = Math.max(current, floor);
+    const until = this.until(epoch);
+    this.highest = current;
+    if (this.lostAfter !== undefined && current >= floor) this.lostAfter = undefined;
+    return { current, epoch, until, accepting: current >= floor };
   }
 }
 

@@ -398,6 +398,51 @@ async function payOutcome(prices, origin, epoch, notes, spent) {
   return { status: a.status, error: a.error ?? null, check: a.payment && !a.payment.ok ? a.payment.check : null };
 }
 
+/** One step on an epoch clock: a recovery from h gives {ok}, a window at now {advertised} (null when refused); each also gives the highest epoch issued. */
+function epochStep(clock, st) {
+  let r;
+  if (st.recover !== undefined) {
+    try {
+      clock.lost(st.recover);
+      r = { ok: true };
+    } catch (e) {
+      if (!(e instanceof snp09.EpochRangeError)) throw e;
+      r = { ok: false };
+    }
+  } else {
+    try {
+      const { epoch, until } = clock.advertised(st.now);
+      r = { advertised: { epoch, until, accepting: clock.accepted(st.now).length > 0 } };
+    } catch (e) {
+      if (!(e instanceof snp09.EpochRangeError)) throw e;
+      r = { advertised: null };
+    }
+  }
+  return { ...r, highest: clock.highestIssued };
+}
+
+/** A schedule edge: the until of an epoch, or what a fresh clock advertises at now (after a recovery). */
+function scheduleEdge(c) {
+  const valid = snp09.validSchedule(c.e0, c.period);
+  if (c.epoch !== undefined) {
+    let until = null;
+    if (valid) {
+      try {
+        until = new snp09.EpochClock({ e0: c.e0, period: c.period }).until(c.epoch);
+      } catch (e) {
+        if (!(e instanceof snp09.EpochRangeError)) throw e;
+      }
+    }
+    return { case: c.case, valid, until };
+  }
+  let advertised = null;
+  if (valid) {
+    const clock = new snp09.EpochClock({ e0: c.e0, period: c.period });
+    if (c.recover === undefined || epochStep(clock, { recover: c.recover }).ok) advertised = epochStep(clock, { now: c.now }).advertised;
+  }
+  return { case: c.case, valid, advertised };
+}
+
 async function snp09File(v) {
   const l = mustPrice(v.price_header);
   const price = { ...priceOut(l), header: snp09.formatPriceHeader(l) };
@@ -411,6 +456,7 @@ async function snp09File(v) {
   return {
     price,
     price_edges: edges,
+    schedule_edges: (v.schedule_edges ?? []).map(scheduleEdge),
     binding: toHex(snp09.paymentBinding(v.binding.origin, v.binding.epoch)),
     origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
     payments: list(payments),
@@ -474,6 +520,11 @@ async function extraCase(c) {
     }
     case "time_roll":
       return { in_range: snp07.inRollingRange({ time: c.template_time }, c.time) };
+    case "epochs": {
+      if (!snp09.validSchedule(c.e0, c.period)) return { valid: false, steps: [] };
+      const clock = new snp09.EpochClock({ e0: c.e0, period: c.period });
+      return { valid: true, steps: c.steps.map((st) => epochStep(clock, st)) };
+    }
     case "unpaid": {
       const l = mustPrice(c.price_header);
       const r = await payOutcome(l, c.origin, l.service.epoch, [], new snp09.MemorySpentSet());

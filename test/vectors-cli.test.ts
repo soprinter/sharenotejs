@@ -113,6 +113,12 @@ describe("parity CLI over the vectors", () => {
     expect(got.price.header).toBe(want.price_header);
     expect(want.price_edges.length).toBeGreaterThan(0);
     expect(got.price_edges).toEqual(want.price_edges.map((e: { case: string; valid: boolean }) => ({ case: e.case, valid: e.valid })));
+    expect(want.schedule_edges.length).toBeGreaterThan(0);
+    expect(got.schedule_edges).toEqual(
+      want.schedule_edges.map((e: { case: string; valid: boolean; epoch?: number; until?: number | null; advertised?: unknown }) =>
+        e.epoch !== undefined ? { case: e.case, valid: e.valid, until: e.until } : { case: e.case, valid: e.valid, advertised: e.advertised },
+      ),
+    );
     expect(got.binding).toBe(want.binding.hex);
   });
 
@@ -130,6 +136,8 @@ describe("parity CLI over the vectors", () => {
           { case: "unpaid", kind: "unpaid", origin: "https://api.example", price_header: vector("snp09.json").price_header },
           { case: "counts", kind: "counts_for_reward", closes: null, first_seen: 100, published: 100 },
           { case: "price", kind: "price", header: ["g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16;size=256"] },
+          { case: "epochs", kind: "epochs", e0: 0, period: 1, steps: [{ now: 2 ** 32 - 2 }, { now: 2 ** 32 }, { recover: 2 ** 32 - 2 }, { recover: 1 }] },
+          { case: "no schedule", kind: "epochs", e0: -1, period: 1, steps: [{ now: 0 }] },
         ],
       }),
     );
@@ -157,6 +165,18 @@ describe("parity CLI over the vectors", () => {
         header: "g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16", // size 256 is not sent
         mcp: [{ g: "sha256d", z: "12z00", epoch: 7, until: 1, period: 1, max: 16 }],
       },
+      {
+        case: "epochs",
+        kind: "epochs",
+        valid: true,
+        steps: [
+          { advertised: { epoch: 2 ** 32 - 2, until: 2 ** 32 - 1, accepting: true }, highest: 2 ** 32 - 2 },
+          { advertised: null, highest: 2 ** 32 - 2 },
+          { ok: false, highest: 2 ** 32 - 2 },
+          { ok: true, highest: 2 ** 32 - 2 },
+        ],
+      },
+      { case: "no schedule", kind: "epochs", valid: false, steps: [] },
     ]);
   });
 

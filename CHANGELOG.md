@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-11-14
+
+Follows snps SNP-09 epoch schedule (M0.18; `vectors/snp09.json` gains `schedule_edges`). Byte-identical outcomes
+with go-sharenote on every vector file and its `scripts/parity/extra.json`.
+
+### Added
+
+- `snp09.validSchedule(e0, period)`: `e0` and `period` integers, `e0` at least 0, `period` at least 1, and
+  `e0 + period` (the end of epoch 0) at most 2^53 − 1.
+- `snp09.EpochRangeError` (a `RangeError`, with the `epoch`): an epoch that cannot be advertised, numbered 2^32 or
+  more (`snp09.EPOCH_LIMIT`) or ending after 2^53 − 1. A service that reaches one must stop accepting payments.
+- `scripts/vectors-cli.mjs`: the `schedule_edges` outcome of `snp09.json` and the `epochs` case kind.
+
+### Changed
+
+- `EpochClock` throws a `RangeError` at construction for an invalid schedule (was: only a period below 1 or an
+  unsafe integer; a negative `e0` was accepted), a `highest` that is not an epoch below 2^32, or a `lostAfter` whose
+  `h + 2` cannot be advertised.
+- `EpochClock.until(e)` is exact (BigInt) and throws `EpochRangeError` when `e` is 2^32 or more or the end is above
+  2^53 − 1 (was: unchecked, returning an `until` above 2^53 − 1, inexact there).
+- `EpochClock.current`, `advertised` and `accepted` throw `EpochRangeError` when the epoch is 2^32 or more or the
+  `until` to advertise is above 2^53 − 1, raising nothing (was: `current` raised `highest` before `advertised`
+  computed an out-of-range `until`); `lost(h)` throws it when `h + 2` cannot be advertised, recording nothing.
 ## [3.5.0] - 2026-11-14
 
 Follows snps SNP-09 number bounds (M0.16; `vectors/snp09.json` gains `price_edges`). Byte-identical outcomes with
