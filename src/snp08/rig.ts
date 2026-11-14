@@ -123,11 +123,19 @@ export class Rig {
     return out;
   }
 
-  /** Time passes: asks at their expiration end — `done` without `want`, `expired` with it. */
+  /**
+   * Time passes: asks at their expiration end — `done` without `want`, `expired` with it — all of them, in arrival
+   * order, and only then the queue's head runs, so an expired ask is never started or resumed.
+   */
   tick(now: number): Status[] {
     const out: Status[] = [];
+    let ended = false;
     for (const a of [...this.asks.values()].sort((x, y) => x.arrival - y.arrival))
-      if (LIVE.includes(a.state) && a.ask!.expiration <= now) this.end(a, a.want === undefined ? "done" : "expired", out);
+      if (LIVE.includes(a.state) && a.ask!.expiration <= now) {
+        this.finish(a, a.want === undefined ? "done" : "expired", out);
+        ended = true;
+      }
+    if (ended) this.reschedule(out);
     return out;
   }
 
@@ -230,11 +238,16 @@ export class Rig {
   }
 
   private end(a: Held, state: AskState, out: Status[], reason?: AskReason): void {
+    this.finish(a, state, out, reason);
+    this.reschedule(out);
+  }
+
+  /** Ends an ask without moving the queue. */
+  private finish(a: Held, state: AskState, out: Status[], reason?: AskReason): void {
     a.state = state;
     out.push(this.status(a, a.version[1], state, reason));
     if (a.reason === undefined && reason) a.reason = reason;
     if (this.head === a) this.head = undefined;
-    this.reschedule(out);
   }
 }
 

@@ -171,6 +171,21 @@ describe("snp08 rig", () => {
     expect(rig.ask(ask(B, NOW + 1, D("d"), [], NOW + 600), NOW + 1)).toMatchObject([{ d: D("d"), state: "queued" }]);
   });
 
+  it("asks expiring at once all end before the queue moves: none is started", () => {
+    const rig = mk();
+    rig.ask(ask(A, NOW, D("a"), [["want", "30z00"]], NOW + 10), NOW);
+    rig.ask(ask(B, NOW, D("b"), [], NOW + 10), NOW);
+    expect(rig.tick(NOW + 10)).toEqual([
+      { d: D("a"), e: rig.get(A, D("a"))!.version[1], state: "expired" },
+      { d: D("b"), e: rig.get(B, D("b"))!.version[1], state: "done" },
+    ]);
+    expect(rig.running).toBeUndefined();
+    rig.ask(ask(A, NOW, D("c"), [], NOW + 30), NOW + 11);
+    rig.ask(ask(B, NOW, D("d"), [], NOW + 30), NOW + 11);
+    rig.ask(ask(B, NOW, D("e"), [], NOW + 99), NOW + 11);
+    expect(rig.ask(ask(M, NOW, D("x")), NOW + 30).map((s) => [s.d, s.state])).toEqual([[D("c"), "done"], [D("d"), "done"], [D("e"), "running"]]);
+  });
+
   it("expired asks end before any message is handled", () => {
     const rig = mk();
     rig.ask(ask(A, NOW, D("a"), [], NOW + 10), NOW);
