@@ -9,6 +9,7 @@
  * | `snp02` | Z-Chain — `-aux` algorithms, commitment, slot, proofs, merged notes, hashrate |
  * | `snp03` | Announcement — provider, NSP and pay announcements |
  * | `snp04` | Work Offer — offers, answering checks, contributions, the reward split |
+ * | `snp05` | Payout Receipts — receipts, audit, equivocation, destination requests |
  *
  * plus the shared `nostr` (NIP-01 events), `nip98` (HTTP Auth) and `bytes` helpers.
  *
@@ -21,3 +22,4 @@ export * as snp01 from "./snp01/index.js";
 export * as snp02 from "./snp02/index.js";
 export * as snp03 from "./snp03/index.js";
 export * as snp04 from "./snp04/index.js";
+export * as snp05 from "./snp05/index.js";
