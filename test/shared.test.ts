@@ -23,6 +23,7 @@ import {
   tagsNamed,
   verifyEvent,
 } from "../src/nostr.js";
+import { JsonNumber, parseJson } from "../src/json.js";
 import { NOW, SK, pk, sk } from "./helpers.js";
 
 describe("bytes", () => {
@@ -144,6 +145,17 @@ describe("nip98", () => {
     expect(checkHttpAuth(ev, { ...expectReq, body: "{}" })).toEqual({ ok: false, reason: "payload" });
   });
 
+  it("a kind or created_at written with a fraction or exponent is no NIP-01 integer", () => {
+    const json = JSON.stringify(ev);
+    const enc = (t: string) => base64Encode(new TextEncoder().encode(t));
+    for (const [from, to] of [['"kind":27235', '"kind":27235.0'], [`"created_at":${NOW}`, `"created_at":${NOW}e0`]]) {
+      const d = decodeHttpAuth(enc(json.replace(from, to)));
+      expect(d, to).toBeDefined();
+      expect(checkHttpAuth(d, expectReq), to).toEqual({ ok: false, reason: "signature" });
+    }
+    expect(checkHttpAuth(decodeHttpAuth(enc(json)), expectReq)).toMatchObject({ ok: true });
+  });
+
   it("base64: canonical padded only", () => {
     expect(base64Encode(new TextEncoder().encode("foob"))).toBe("Zm9vYg==");
     expect(base64Decode("Zm9vYg==")).toEqual(new TextEncoder().encode("foob"));
@@ -165,6 +177,33 @@ describe("nip98", () => {
       decodeHttpAuth(s);
       const d = base64Decode(s);
       if (d) expect(base64Encode(d)).toBe(s);
+    }));
+  });
+});
+
+describe("JSON read as sent", () => {
+  it("parses as JSON.parse does, keeping how each number is written", () => {
+    for (const t of ['{"a":[1,-2,{"b":null}],"c":"x\\u00e9\\n","d":true,"e":false}', "[]", "{}", ' \t\n"s" ', "0", '{"a":1,"a":2}', '{"__proto__":1}'])
+      expect(parseJson(t), t).toEqual(JSON.parse(t));
+    expect(Object.keys(parseJson('{"__proto__":1}') as object)).toEqual(["__proto__"]);
+    expect(parseJson("[3, 3.0, 3e0, -0, 1e400, 99999999999999999999]")).toEqual([3, new JsonNumber("3.0"), new JsonNumber("3e0"), -0, new JsonNumber("1e400"), 1e20]);
+    expect(parseJson("[503, 503.0, -0]", "tokens")).toEqual([new JsonNumber("503"), new JsonNumber("503.0"), new JsonNumber("-0")]);
+  });
+
+  it("refuses what JSON.parse refuses", () => {
+    for (const t of ["", "01", "1.", ".5", "-", "+1", "1e", "NaN", "Infinity", "[1,]", "{,}", '{"a"}', '{"a":1,}', "'x'", '"\u0001"', '"\\x"', '"abc', "[1] 2", "tru", "nul", "{a:1}", "[1 2]"]) {
+      expect(() => JSON.parse(t), t).toThrow(SyntaxError);
+      expect(() => parseJson(t), t).toThrow(SyntaxError);
+    }
+    expect(() => parseJson("[".repeat(100000))).toThrow(SyntaxError);
+  });
+
+  it("property: agrees with JSON.parse on any JSON value", () => {
+    fc.assert(fc.property(fc.json(), (t) => {
+      const v = parseJson(t, "tokens");
+      const back = (x: unknown): unknown =>
+        x instanceof JsonNumber ? Number(x.source) : Array.isArray(x) ? x.map(back) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, y]) => [k, back(y)])) : x;
+      expect(back(v)).toEqual(JSON.parse(t));
     }));
   });
 });

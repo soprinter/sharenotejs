@@ -10,6 +10,7 @@ import { httpAuthTemplate } from "../nip98.js";
 import { type Registry, type Verification, type ZBit, noteKey, parseZBit, target, verifyRecord, weight } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
 import type { Price, Provider } from "../snp03/index.js";
+import { parseJson } from "../json.js";
 
 /** Largest binding an order may ask for, in bytes. */
 export const MAX_BINDING = 1024;
@@ -48,13 +49,24 @@ export function isOrderId(s: unknown): s is string {
   return typeof s === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(s);
 }
 
+/** JSON text read with numbers as written: a number with a fraction or exponent is not a `number` (see `parseJson`). */
+function readJson(text: string): unknown {
+  try {
+    return parseJson(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Validates an order against a provider's announcement (SNP-06 §Ordering), as the provider answers `400`. A
- * failure with no matching code (a field of the wrong type, a `z` that is not a Z-bit) has `code` undefined.
- * Quote checks are the provider's own state and not part of this.
+ * Validates an order body, as its JSON text, against a provider's announcement (SNP-06 §Ordering), as the provider
+ * answers `400`. `count` is a JSON integer as written — `3`, never `3.0` or `3e0`. A failure with no matching code
+ * (not a JSON object, a field of the wrong type, a `z` that is not a Z-bit) has `code` undefined. Quote checks are
+ * the provider's own state and not part of this.
  */
-export function validateOrder(o: unknown, provider: Provider): { ok: true; order: Order; zbit: ZBit } | { ok: false; error: string; code?: OrderErrorCode } {
-  if (typeof o !== "object" || o === null) return { ok: false, error: "the order is not a JSON object" };
+export function validateOrder(body: string, provider: Provider): { ok: true; order: Order; zbit: ZBit } | { ok: false; error: string; code?: OrderErrorCode } {
+  const o = readJson(body);
+  if (typeof o !== "object" || o === null || Array.isArray(o)) return { ok: false, error: "the order is not a JSON object" };
   const x = o as Record<string, unknown>;
   const announced = provider.algorithms.find((a) => a.algorithm === x.g);
   if (typeof x.g !== "string" || !announced) return { ok: false, error: "algorithm not announced", code: "unknown-algorithm" };
@@ -134,9 +146,13 @@ const CODES: readonly string[] = [
   "unknown-quote",
 ];
 
-/** Reads a provider's answer to an order; `undefined` for a status or body this spec does not define. */
-export function parseOrderResponse(status: number, body: unknown): OrderResponse | undefined {
-  const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+/**
+ * Reads a provider's answer to an order, its body as JSON text (`expires` a JSON integer as written); `undefined`
+ * for a status or body this spec does not define.
+ */
+export function parseOrderResponse(status: number, body: string): OrderResponse | undefined {
+  const v = readJson(body);
+  const b = (typeof v === "object" && v !== null ? v : {}) as Record<string, unknown>;
   if (status === 401) return { kind: "unauthorized" };
   if (status === 202) return isOrderId(b.order) ? { kind: "accepted", order: b.order } : undefined;
   if (status === 400) {
@@ -187,16 +203,33 @@ export interface OrderStatus extends Order {
   readonly error?: string;
 }
 
-/** Reads an order status body; `undefined` when it is not one. */
-export function parseOrderStatus(body: unknown): OrderStatus | undefined {
-  if (typeof body !== "object" || body === null) return undefined;
-  const b = body as Record<string, unknown>;
+/**
+ * Reads an order status body, as JSON text (`count` a JSON integer as written); `undefined` when it is not one. The
+ * result holds the fields of {@link OrderStatus} only.
+ */
+export function parseOrderStatus(body: string): OrderStatus | undefined {
+  const v = readJson(body);
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return undefined;
+  const b = v as Record<string, unknown>;
   if (b.status !== "mining" && b.status !== "done" && b.status !== "failed") return undefined;
   if (!Array.isArray(b.notes) || !b.notes.every((n) => typeof n === "string" && isLowerHex(n))) return undefined;
   if (b.error !== undefined && typeof b.error !== "string") return undefined;
-  if (typeof b.g !== "string" || typeof b.z !== "string" || typeof b.identity !== "string" || typeof b.binding !== "string" || typeof b.count !== "number")
+  if (typeof b.g !== "string" || typeof b.z !== "string" || typeof b.identity !== "string" || typeof b.binding !== "string" || !Number.isSafeInteger(b.count))
     return undefined;
-  return body as OrderStatus;
+  if (b.relays !== undefined && !(Array.isArray(b.relays) && b.relays.every((r) => typeof r === "string"))) return undefined;
+  if (b.quote !== undefined && typeof b.quote !== "string") return undefined;
+  return {
+    g: b.g,
+    z: b.z,
+    identity: b.identity,
+    binding: b.binding,
+    count: b.count as number,
+    ...(b.relays !== undefined ? { relays: b.relays as string[] } : {}),
+    ...(b.quote !== undefined ? { quote: b.quote as string } : {}),
+    status: b.status,
+    notes: b.notes as string[],
+    ...(b.error !== undefined ? { error: b.error as string } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------- delivery

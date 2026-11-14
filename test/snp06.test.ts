@@ -29,7 +29,7 @@ const order: Order = V.order;
 describe("snp06 vectors", () => {
   it("the announcement and the order's cost", () => {
     expect(V.announcement_signature_valid).toBe(true);
-    expect(validateOrder(order, provider)).toMatchObject({ ok: true });
+    expect(validateOrder(JSON.stringify(order), provider)).toMatchObject({ ok: true });
     expect(orderCost(provider.prices[0]!, parseZBit(order.z)!, order.count)).toBe(BigInt(V.cost.amount));
   });
 
@@ -70,14 +70,32 @@ describe("snp06 orders", () => {
     ["relays not an array", { relays: "wss://r.example" }, "invalid-relays"],
     ["quote not a quote id", { quote: "a b" }, "unknown-quote"],
   ])("refuses %s (%s)", (_n, patch, code) => {
-    const r = validateOrder(patch === null ? null : { ...order, ...patch }, provider);
+    const r = validateOrder(JSON.stringify(patch === null ? null : { ...order, ...patch }), provider);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe(code);
   });
 
+  it("vectors: order bodies as sent", () => {
+    expect(V.order_bodies.length).toBeGreaterThan(0);
+    for (const c of V.order_bodies as { case: string; body: string; valid: boolean }[]) expect(validateOrder(c.body, provider).ok, c.case).toBe(c.valid);
+  });
+
+  it("reads count only as a JSON integer as written", () => {
+    const body = (count: string) => JSON.stringify({ ...order, count: 0 }).replace('"count":0', `"count":${count}`);
+    expect(validateOrder(body("3"), provider).ok).toBe(true);
+    expect(validateOrder(body(" 3 "), provider).ok).toBe(true);
+    for (const c of ["3.0", "3e0", "0.3e1", "30e-1", '"3"', "-3"]) {
+      const r = validateOrder(body(c), provider);
+      expect(r.ok, c).toBe(false);
+      if (!r.ok) expect(r.code, c).toBe("count-out-of-range");
+    }
+    expect(validateOrder("not json", provider)).toEqual({ ok: false, error: "the order is not a JSON object" });
+    expect(validateOrder("[]", provider)).toEqual({ ok: false, error: "the order is not a JSON object" });
+  });
+
   it("accepts the edges", () => {
     for (const patch of [{ z: "24z00" }, { count: 100 }, { binding: "" }, { binding: "00".repeat(1024) }, { relays: [] }, { relays: ["wss://r.example"] }, { quote: "q7" }])
-      expect(validateOrder({ ...order, ...patch }, provider).ok, JSON.stringify(patch).slice(0, 40)).toBe(true);
+      expect(validateOrder(JSON.stringify({ ...order, ...patch }), provider).ok, JSON.stringify(patch).slice(0, 40)).toBe(true);
   });
 
   it("the worked example's cost, and the cap is a ceiling", () => {
@@ -117,19 +135,22 @@ describe("snp06 orders", () => {
 
 describe("snp06 responses and quotes", () => {
   it("reads each response", () => {
-    expect(parseOrderResponse(202, { order: "o1" })).toEqual({ kind: "accepted", order: "o1" });
-    expect(parseOrderResponse(202, { order: "" })).toBeUndefined();
-    expect(parseOrderResponse(400, { error: "no", code: "z-too-large" })).toEqual({ kind: "refused", error: "no", code: "z-too-large" });
-    expect(parseOrderResponse(400, { error: "no" })).toEqual({ kind: "refused", error: "no" });
-    expect(parseOrderResponse(400, { error: "no", code: "nope" })).toBeUndefined();
-    expect(parseOrderResponse(400, {})).toBeUndefined();
-    expect(parseOrderResponse(402, { amount: "1", unit: "sat", quote: "q7" })).toEqual({ kind: "payment", amount: 1n, unit: "sat", quote: "q7" });
-    expect(parseOrderResponse(402, { amount: "1", unit: "sat", quote: "q7", expires: 99 })).toMatchObject({ expires: 99 });
-    expect(parseOrderResponse(402, { amount: 1, unit: "sat", quote: "q7" })).toBeUndefined();
-    expect(parseOrderResponse(402, { amount: "01", unit: "sat", quote: "q7" })).toBeUndefined();
-    expect(parseOrderResponse(402, { amount: "1", unit: "sat", quote: "q7", expires: "99" })).toBeUndefined();
-    expect(parseOrderResponse(401, null)).toEqual({ kind: "unauthorized" });
-    expect(parseOrderResponse(500, {})).toBeUndefined();
+    expect(parseOrderResponse(202, JSON.stringify({ order: "o1" }))).toEqual({ kind: "accepted", order: "o1" });
+    expect(parseOrderResponse(202, JSON.stringify({ order: "" }))).toBeUndefined();
+    expect(parseOrderResponse(400, JSON.stringify({ error: "no", code: "z-too-large" }))).toEqual({ kind: "refused", error: "no", code: "z-too-large" });
+    expect(parseOrderResponse(400, JSON.stringify({ error: "no" }))).toEqual({ kind: "refused", error: "no" });
+    expect(parseOrderResponse(400, JSON.stringify({ error: "no", code: "nope" }))).toBeUndefined();
+    expect(parseOrderResponse(400, JSON.stringify({}))).toBeUndefined();
+    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7" }))).toEqual({ kind: "payment", amount: 1n, unit: "sat", quote: "q7" });
+    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7", expires: 99 }))).toMatchObject({ expires: 99 });
+    expect(parseOrderResponse(402, JSON.stringify({ amount: 1, unit: "sat", quote: "q7" }))).toBeUndefined();
+    expect(parseOrderResponse(402, JSON.stringify({ amount: "01", unit: "sat", quote: "q7" }))).toBeUndefined();
+    expect(parseOrderResponse(402, JSON.stringify({ amount: "1", unit: "sat", quote: "q7", expires: "99" }))).toBeUndefined();
+    expect(parseOrderResponse(401, JSON.stringify(null))).toEqual({ kind: "unauthorized" });
+    expect(parseOrderResponse(401, "")).toEqual({ kind: "unauthorized" });
+    for (const e of ["99.0", "9.9e1", "990e-1"]) expect(parseOrderResponse(402, `{"amount": "1", "unit": "sat", "quote": "q7", "expires": ${e}}`), e).toBeUndefined();
+    expect(parseOrderResponse(402, '{"amount": "1", "unit": "sat", "quote": "q7", "expires": 99}')).toMatchObject({ expires: 99 });
+    expect(parseOrderResponse(500, JSON.stringify({}))).toBeUndefined();
   });
 
   it("checks a quote against the announced cap, unit and expiry", () => {
@@ -145,13 +166,16 @@ describe("snp06 responses and quotes", () => {
 
   it("reads order statuses", () => {
     const s = { ...order, status: "done", notes: V.delivered.map((d: { record: string }) => d.record) };
-    expect(parseOrderStatus(s)).toEqual(s);
-    expect(parseOrderStatus({ ...s, status: "paid" })).toBeUndefined();
-    expect(parseOrderStatus({ ...s, notes: ["ZZ"] })).toBeUndefined();
-    expect(parseOrderStatus({ ...s, error: 1 })).toBeUndefined();
-    expect(parseOrderStatus({ status: "mining", notes: [] })).toBeUndefined();
-    expect(parseOrderStatus(null)).toBeUndefined();
-    expect(parseOrderStatus({ ...s, status: "failed", error: "out of hashrate" })).toMatchObject({ error: "out of hashrate" });
+    expect(parseOrderStatus(JSON.stringify(s))).toEqual(s);
+    expect(parseOrderStatus(JSON.stringify({ ...s, status: "paid" }))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify({ ...s, notes: ["ZZ"] }))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify({ ...s, error: 1 }))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify({ status: "mining", notes: [] }))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify(null))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify(s).replace('"count":3', '"count":3.0'))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify({ ...s, extra: 1 }))).toEqual(s);
+    expect(parseOrderStatus(JSON.stringify({ ...s, relays: "wss://r.example" }))).toBeUndefined();
+    expect(parseOrderStatus(JSON.stringify({ ...s, status: "failed", error: "out of hashrate" }))).toMatchObject({ error: "out of hashrate" });
   });
 });
 

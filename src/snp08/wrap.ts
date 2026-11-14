@@ -9,6 +9,7 @@ import { decrypt, encrypt, getConversationKey } from "nostr-tools/nip44";
 import { isLowerHexOf } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isEventShape, isWssUrl, isXOnlyHex, makeRumor, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
 import type { Filter } from "../snp01/index.js";
+import { parseJson } from "../json.js";
 
 /** The seal kind. */
 export const KIND_SEAL = 13;
@@ -110,7 +111,7 @@ function isWrapFor(w: unknown, recipient: string): w is NostrEvent {
 function readSeal(json: string): NostrEvent | undefined {
   let seal: unknown;
   try {
-    seal = JSON.parse(json);
+    seal = parseJson(json); // a kind or created_at with a fraction or exponent is no NIP-01 integer
   } catch {
     return undefined;
   }
@@ -121,7 +122,7 @@ function readSeal(json: string): NostrEvent | undefined {
 function readRumor(json: string, seal: NostrEvent): Unwrapped {
   let rumor: unknown;
   try {
-    rumor = JSON.parse(json);
+    rumor = parseJson(json); // a kind or created_at with a fraction or exponent is no NIP-01 integer
   } catch {
     return { ok: false, reason: "rumor" };
   }

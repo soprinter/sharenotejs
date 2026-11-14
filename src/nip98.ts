@@ -6,6 +6,7 @@
  */
 import { sha256Hex } from "./bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, single, verifyEvent } from "./nostr.js";
+import { parseJson } from "./json.js";
 
 /** The NIP-98 event kind. */
 export const KIND_HTTP_AUTH = 27235;
@@ -45,12 +46,15 @@ export function authorizationHeader(event: NostrEvent): string {
   return `Nostr ${encodeHttpAuth(event)}`;
 }
 
-/** The event inside padded base64, or `undefined` when it does not decode to JSON. */
+/**
+ * The event inside padded base64, or `undefined` when it does not decode to JSON. A number written with a fraction or
+ * exponent (`27235.0`) is not a `number` in the result, so it is no NIP-01 integer to {@link checkHttpAuth}.
+ */
 export function decodeHttpAuth(token: string): unknown {
   const bytes = base64Decode(token);
   if (bytes === undefined) return undefined;
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return parseJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     return undefined;
   }

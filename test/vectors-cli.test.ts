@@ -144,7 +144,8 @@ describe("parity CLI over the vectors", () => {
           { case: "price", kind: "price", header: ["g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16;size=256"] },
           { case: "epochs", kind: "epochs", e0: 0, period: 1, steps: [{ now: 2 ** 32 - 2 }, { now: 2 ** 32 }, { recover: 2 ** 32 - 2 }, { recover: 1 }] },
           { case: "no schedule", kind: "epochs", e0: -1, period: 1, steps: [{ now: 0 }] },
-          { case: "no price", kind: "mcp_error", error: { code: 503, message: "Service Unavailable" } },
+          { case: "no price", kind: "mcp_error", json: '{"code": 503, "message": "Service Unavailable"}' },
+          { case: "503.0", kind: "mcp_error", json: '{"code": 503.0, "message": "Service Unavailable"}' },
         ],
       }),
     );
@@ -184,7 +185,8 @@ describe("parity CLI over the vectors", () => {
         ],
       },
       { case: "no schedule", kind: "epochs", valid: false, steps: [] },
-      { case: "no price", kind: "mcp_error", no_price: true, valid: false },
+      { case: "no price", kind: "mcp_error", no_price: true, price_header: null, error: null },
+      { case: "503.0", kind: "mcp_error", no_price: false, price_header: null, error: null },
     ]);
   });
 

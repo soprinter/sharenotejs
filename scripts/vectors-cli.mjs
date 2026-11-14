@@ -259,7 +259,7 @@ function snp06File(v) {
   const p = snp03.parseProvider(v.announcement, REG);
   if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
   const provider = p.value;
-  const order = { valid: snp06.validateOrder(v.order, provider).ok, cost: null, unit: null };
+  const order = { valid: snp06.validateOrder(JSON.stringify(v.order), provider).ok, cost: null, unit: null };
   const price = provider.prices.find((x) => x.algorithm === v.order.g);
   const z = snp01.parseZBit(v.order.z);
   if (price && z) Object.assign(order, { cost: Number(snp06.orderCost(price, z, v.order.count)), unit: price.unit });
@@ -269,7 +269,8 @@ function snp06File(v) {
     return { passes: check === null, H: check === null ? toHex(d.note.hash) : null };
   });
   const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...v.order, count: 10 }, [r.record])[0]) }));
-  return { order, delivered: list(delivered), rejected: list(rejected) };
+  const orderBodies = (v.order_bodies ?? []).map((c) => ({ case: c.case, valid: snp06.validateOrder(c.body, provider).ok }));
+  return { order, delivered: list(delivered), rejected: list(rejected), order_bodies: orderBodies };
 }
 
 // ------------------------------------------------------------------------------------------------ snp07
@@ -482,7 +483,14 @@ async function snp09File(v) {
     origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
     payments: list(payments),
     no_price: await noPrice(v.no_price, v.origin),
+    mcp_errors: (v.mcp_errors ?? []).map((c) => ({ case: c.case, ...mcpErrorOut(c.json) })),
   };
+}
+
+/** A JSON-RPC error read from its text as a client does: no_price, or the usable price as a header and its data.error. */
+function mcpErrorOut(json) {
+  const r = snp09.parseMcpPaymentError(json);
+  return { no_price: snp09.isMcpNoPriceError(json), price_header: r ? snp09.formatPriceHeader(r.prices) : null, error: r?.error ?? null };
 }
 
 // ------------------------------------------------------------------------------------------------ extra.json
@@ -548,7 +556,7 @@ async function extraCase(c) {
       return { valid: true, steps: c.steps.map((st) => epochStep(clock, st)) };
     }
     case "mcp_error":
-      return { no_price: snp09.isMcpNoPriceError(c.error), valid: snp09.parseMcpPaymentError(c.error) !== undefined };
+      return mcpErrorOut(c.json);
     case "unpaid": {
       const l = mustPrice(c.price_header);
       const r = await payOutcome(l, c.origin, l.service.epoch, [], new snp09.MemorySpentSet());

@@ -10,6 +10,7 @@ import { checkHttpAuth, decodeHttpAuth, encodeHttpAuth, httpAuthTemplate } from 
 import { type Registry, type ZBit, formatZBit, isAlgorithmId, parseRecord, parseZBit, weight } from "../snp01/index.js";
 import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
 import { hostToASCII } from "../uts46/index.js";
+import { JsonNumber, parseJson } from "../json.js";
 
 /** Header names. */
 export const HEADER_PRICE = "Sharenote-Price";
@@ -92,39 +93,56 @@ export function sizeOf(s: ServiceTerms): number {
  * is not the default 256, `keyed` only as `1`.
  */
 export function parsePriceHeader(values: string | readonly string[]): { ok: true; value: PriceList } | { ok: false; reason: PriceHeaderFailure } {
-  const bad = (reason: PriceHeaderFailure) => ({ ok: false as const, reason });
   const elements = listElements(values);
-  if (elements.length === 0) return bad("missing");
-  const prices: Price[] = [];
-  let service: ServiceTerms | undefined;
+  if (elements.length === 0) return { ok: false, reason: "missing" };
+  const acc: PriceAcc = { prices: [] };
   for (const el of elements) {
     const fields = new Map<string, string>();
     for (const part of el.split(";").map(trim)) {
       if (part === "") continue; // an empty parameter (RFC 9110 §5.6.6)
       const i = part.indexOf("=");
-      if (i <= 0) return bad("syntax");
+      if (i <= 0) return { ok: false, reason: "syntax" };
       const k = part.slice(0, i);
       if (!PRICE_KEYS.has(k)) continue; // unknown keys are ignored, repeated or not
-      if (fields.has(k)) return bad("duplicate");
+      if (fields.has(k)) return { ok: false, reason: "duplicate" };
       fields.set(k, part.slice(i + 1));
     }
-    const g = fields.get("g");
-    const z = fields.get("z");
-    if (g === undefined || z === undefined) return bad("missing");
-    const zbit = parseZBit(z);
-    if (!isAlgorithmId(g) || !zbit) return bad("syntax");
-    const s = readService(fields);
-    if (typeof s === "string") return bad(s);
-    if (service && !sameService(service, s)) return bad("disagree");
-    service = s;
-    if (prices.some((p) => p.g === g)) return bad("duplicate");
-    prices.push({ g, z: zbit });
+    const failure = addPrice(acc, fields);
+    if (failure) return { ok: false, reason: failure };
   }
-  if (prices.some((p) => isAuxAlgorithm(p.g)) && (service!.size === undefined || service!.size < MIN_AUX_SIZE)) return bad("aux-size");
-  return { ok: true, value: { prices, service: service! } };
+  return endPrices(acc);
 }
 
-function readService(f: Map<string, string>): ServiceTerms | PriceHeaderFailure {
+/** Prices read so far, with their shared service fields. */
+interface PriceAcc {
+  prices: Price[];
+  service?: ServiceTerms;
+}
+
+/** Adds one price, its fields as the header writes them, to `acc`; the failure when it has no usable price. */
+function addPrice(acc: PriceAcc, fields: ReadonlyMap<string, string>): PriceHeaderFailure | undefined {
+  const g = fields.get("g");
+  const z = fields.get("z");
+  if (g === undefined || z === undefined) return "missing";
+  const zbit = parseZBit(z);
+  if (!isAlgorithmId(g) || /[,;=]/.test(g) || !zbit) return "syntax"; // the header cannot carry `,`, `;` or `=` in g
+  const s = readService(fields);
+  if (typeof s === "string") return s;
+  if (acc.service && !sameService(acc.service, s)) return "disagree";
+  acc.service = s;
+  if (acc.prices.some((p) => p.g === g)) return "duplicate";
+  acc.prices.push({ g, z: zbit });
+  return undefined;
+}
+
+function endPrices(acc: PriceAcc): { ok: true; value: PriceList } | { ok: false; reason: PriceHeaderFailure } {
+  const service = acc.service;
+  if (!service) return { ok: false, reason: "missing" };
+  if (acc.prices.some((p) => isAuxAlgorithm(p.g)) && (service.size === undefined || service.size < MIN_AUX_SIZE)) return { ok: false, reason: "aux-size" };
+  return { ok: true, value: { prices: acc.prices, service } };
+}
+
+function readService(f: ReadonlyMap<string, string>): ServiceTerms | PriceHeaderFailure {
   const num = (k: string): number | undefined | null => {
     const v = f.get(k);
     if (v === undefined) return undefined;
@@ -631,30 +649,63 @@ export function mcpNoPriceError(): McpNoPriceError {
   return { code: 503, message: "Service Unavailable" };
 }
 
-/** Whether a JSON-RPC error is the `503` of a service with no price (by its code): the client does not pay. */
-export function isMcpNoPriceError(e: unknown): boolean {
-  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === 503;
+/** A JSON-RPC error read from its text, numbers as written; `undefined` when the text is not a JSON object. */
+function readMcpError(json: string): Record<string, unknown> | undefined {
+  let e: unknown;
+  try {
+    e = parseJson(json, "tokens");
+  } catch {
+    return undefined;
+  }
+  return isJsonObject(e) ? e : undefined;
 }
 
-/** Reads an MCP `402` error's prices back into a price list, through the same rules as the header. */
-export function parseMcpPaymentError(e: unknown): { origin: string; prices: PriceList; error?: SharenoteError } | undefined {
-  if (typeof e !== "object" || e === null) return undefined;
-  const x = e as { code?: unknown; data?: { origin?: unknown; prices?: unknown; error?: unknown } };
-  if (x.code !== 402 || !x.data || typeof x.data.origin !== "string" || !Array.isArray(x.data.prices)) return undefined;
-  const els: string[] = [];
-  for (const p of x.data.prices as Record<string, unknown>[]) {
-    if (typeof p !== "object" || p === null) return undefined;
-    const { g, z, epoch, until, period, max, size } = p;
-    if (typeof g !== "string" || typeof z !== "string" || [epoch, until, period, max].some((n) => typeof n !== "number")) return undefined;
-    if (size !== undefined && typeof size !== "number") return undefined;
-    if (/[;,=\s]/.test(g + z)) return undefined;
-    els.push(`g=${g};z=${z};epoch=${epoch};until=${until};period=${period};max=${max}${size !== undefined ? `;size=${size}` : ""}`);
-  }
-  const r = parsePriceHeader(els);
-  if (!r.ok) return undefined;
+function isJsonObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof JsonNumber);
+}
+
+/** Whether `v` is the number token written exactly `digits` (SNP-09 §MCP: a code written otherwise is not it). */
+const isCode = (v: unknown, digits: "402" | "503") => v instanceof JsonNumber && v.source === digits;
+
+const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+
+/**
+ * Whether a JSON-RPC error, as its JSON text, is the `503` of a service with no price (by its code): the client does
+ * not pay. The code counts only written `503` — not `503.0`, `5.03e2` or `"503"` (SNP-09 §MCP).
+ */
+export function isMcpNoPriceError(json: string): boolean {
+  return isCode(readMcpError(json)?.code, "503");
+}
+
+/**
+ * Reads an MCP `402` error, as its JSON text, back into a price list, through the same rules as the header. Its
+ * numbers, `code` included, count only as JSON integers in digits — `7`, never `7.0`, `7e0` or `-0` — and go through
+ * the header's number rule as written (SNP-09 §MCP). A price field absent, `null` or of another type, or a
+ * `data.error` that is not a `Sharenote-Error` value, leaves no usable price; `keyed`, `session` and unknown keys are
+ * ignored.
+ */
+export function parseMcpPaymentError(json: string): { origin: string; prices: PriceList; error?: SharenoteError } | undefined {
+  const x = readMcpError(json);
+  if (!x || !isCode(x.code, "402") || !isJsonObject(x.data)) return undefined;
+  const d = x.data;
+  if (typeof d.origin !== "string" || !Array.isArray(d.prices)) return undefined;
   const errors: readonly string[] = ["count", "size", "proof", "binding", "algorithm", "duplicate", "spent", "amount", "caller", "session"];
-  if (x.data.error !== undefined && !(typeof x.data.error === "string" && errors.includes(x.data.error))) return undefined;
-  return { origin: x.data.origin, prices: r.value, ...(x.data.error !== undefined ? { error: x.data.error as SharenoteError } : {}) };
+  if (has(d, "error") && !(typeof d.error === "string" && errors.includes(d.error))) return undefined;
+  const acc: PriceAcc = { prices: [] };
+  for (const p of d.prices as unknown[]) {
+    if (!isJsonObject(p)) return undefined;
+    const fields = new Map<string, string>();
+    for (const k of ["g", "z", "epoch", "until", "period", "max", "size"]) {
+      if (!has(p, k)) continue;
+      const v = p[k];
+      if (k === "g" || k === "z" ? typeof v !== "string" : !(v instanceof JsonNumber)) return undefined;
+      fields.set(k, typeof v === "string" ? v : (v as JsonNumber).source); // the token as written
+    }
+    if (addPrice(acc, fields)) return undefined;
+  }
+  const r = endPrices(acc);
+  if (!r.ok) return undefined;
+  return { origin: d.origin, prices: r.value, ...(has(d, "error") ? { error: d.error as SharenoteError } : {}) };
 }
 
 /** The `params._meta` of an MCP retry carrying notes. */

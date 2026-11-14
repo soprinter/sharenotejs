@@ -6,6 +6,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-11-14
+
+Follows snps SNP-09 §MCP and SNP-06 numbers as written (M0.20; `vectors/snp09.json` gains `mcp_errors`,
+`vectors/snp06.json` gains `order_bodies`): the MCP error's numbers, `code` included, count only as JSON integers in
+digits — `7`, never `7.0`, `7e0` or `-0` — and a `code` written otherwise is neither `402` nor `503`; SNP-06 `count`
+and `expires` are JSON integers without fraction or exponent. `JSON.parse` turns `503.0` and `5.03e2` into `503`, so
+on parsed values this SDK took a `503.0` as no price and a `402.0` as payment required, where go-sharenote and
+sharenotelib did not. Every reader below now takes the JSON text and reads each number as written. Byte-identical
+outcomes with go-sharenote on every vector file and its `scripts/parity/extra.json`.
+
+### Changed (breaking)
+
+- `snp09.parseMcpPaymentError(json)` and `snp09.isMcpNoPriceError(json)` take the JSON-RPC error as JSON text (was:
+  a parsed value). A code counts only written `402` or `503`; a `data.prices` number goes through the header's
+  number rule as written (`7.0`, `7e0`, `-0` refused); an absent, `null` or mistyped price field, or a `data.error`
+  `null`, leaves no usable price; `g` with `=` is refused (as go-sharenote).
+- `snp06.validateOrder(body, provider)`, `snp06.parseOrderResponse(status, body)` and `snp06.parseOrderStatus(body)`
+  take the body as JSON text (was: a parsed value): `count` and `expires` written `3.0` or `3e0` are refused.
+  `parseOrderStatus` returns the `OrderStatus` fields only and refuses `relays` or `quote` of the wrong type.
+
+### Fixed
+
+- `snp09.parsePriceHeader` refuses a `g` containing `=` (`g=a=b`), as go-sharenote.
+- `nip98.decodeHttpAuth` and the SNP-08 gift-wrap readers (`snp08.unwrap`, `unwrapWith`) read a `kind` or `created_at` written with
+  a fraction or exponent as no NIP-01 integer, so the event fails verification, as in go-sharenote and sharenotelib.
+- `scripts/vectors-cli.mjs`: the `mcp_errors` outcome of `snp09.json`, `order_bodies` of `snp06.json`, and the
+  `mcp_error` case kind as JSON text (`json`) with `no_price`, `price_header`, `error`.
+
 ## [3.7.0] - 2026-11-14
 
 Follows snps SNP-09 answer past the last epoch (M0.19; `vectors/snp09.json` gains `no_price`): a service with no

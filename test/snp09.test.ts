@@ -495,12 +495,27 @@ describe("snp09 no price", () => {
     }
   });
 
+  it("vectors: MCP errors read from their text", () => {
+    expect(V.mcp_errors.length).toBeGreaterThan(0);
+    for (const c of V.mcp_errors as { case: string; json: string; no_price: boolean; price_header: string | null; error: string | null }[]) {
+      const r = parseMcpPaymentError(c.json);
+      expect(isMcpNoPriceError(c.json), c.case).toBe(c.no_price);
+      expect(r ? formatPriceHeader(r.prices) : null, c.case).toBe(c.price_header);
+      expect(r?.error ?? null, c.case).toBe(c.error);
+    }
+  });
+
   it("the MCP 503 error, recognised by its code", () => {
     expect(mcpNoPriceError()).toEqual({ code: 503, message: "Service Unavailable" });
-    expect(isMcpNoPriceError(JSON.parse(JSON.stringify(mcpNoPriceError())))).toBe(true);
-    expect(isMcpNoPriceError({ code: 503, message: "x", data: {} })).toBe(true);
-    for (const e of [{ code: "503" }, { code: 402 }, {}, null, 503, "x"]) expect(isMcpNoPriceError(e)).toBe(false);
-    expect(parseMcpPaymentError(mcpNoPriceError())).toBeUndefined();
+    const j = (v: unknown) => JSON.stringify(v);
+    expect(isMcpNoPriceError(j(mcpNoPriceError()))).toBe(true);
+    expect(isMcpNoPriceError(j({ code: 503, message: "x", data: {} }))).toBe(true);
+    expect(isMcpNoPriceError('{"code" :\n 503 }')).toBe(true);
+    for (const e of [{ code: "503" }, { code: 402 }, {}, null, 503, "x"]) expect(isMcpNoPriceError(j(e))).toBe(false);
+    for (const code of ["503.0", "5.03e2", "503e0", "5030e-1", "-503", '"503 "', "0503", "NaN"])
+      expect(isMcpNoPriceError(`{"code": ${code}, "message": "Service Unavailable"}`), code).toBe(false);
+    expect(isMcpNoPriceError("not json")).toBe(false);
+    expect(parseMcpPaymentError(j(mcpNoPriceError()))).toBeUndefined();
   });
 });
 
@@ -513,11 +528,38 @@ describe("snp09 MCP", () => {
       message: "Payment Required",
       data: { origin: ORIGIN, prices: [{ g: "sha256d", z: "12z00", epoch: 7, until: 1731003600, period: 3600, max: 16 }], error: "amount" },
     });
-    expect(parseMcpPaymentError(JSON.parse(JSON.stringify(e)))).toEqual({ origin: ORIGIN, prices: list, error: "amount" });
-    expect(parseMcpPaymentError({ ...e, code: 400 })).toBeUndefined();
-    expect(parseMcpPaymentError({ ...e, data: { ...e.data, error: "nope" } })).toBeUndefined();
-    expect(parseMcpPaymentError({ ...e, data: { ...e.data, prices: [{ g: "a;b", z: "1z00", epoch: 1, until: 1, period: 1, max: 16 }] } })).toBeUndefined();
-    expect(parseMcpPaymentError({ ...e, data: { ...e.data, prices: [{ g: "sha256d", z: "1z00", epoch: "1", until: 1, period: 1, max: 16 }] } })).toBeUndefined();
+    const j = (v: unknown) => JSON.stringify(v);
+    expect(parseMcpPaymentError(j(e))).toEqual({ origin: ORIGIN, prices: list, error: "amount" });
+    expect(parseMcpPaymentError(j({ ...e, code: 400 }))).toBeUndefined();
+    expect(parseMcpPaymentError(j({ ...e, data: { ...e.data, error: "nope" } }))).toBeUndefined();
+    expect(parseMcpPaymentError(j({ ...e, data: { ...e.data, error: null } }))).toBeUndefined();
+    expect(parseMcpPaymentError(j({ ...e, data: { ...e.data, prices: [{ g: "a;b", z: "1z00", epoch: 1, until: 1, period: 1, max: 16 }] } }))).toBeUndefined();
+    expect(parseMcpPaymentError(j({ ...e, data: { ...e.data, prices: [{ g: "a=b", z: "1z00", epoch: 1, until: 1, period: 1, max: 16 }] } }))).toBeUndefined();
+    expect(parseMcpPaymentError(j({ ...e, data: { ...e.data, prices: [{ g: "sha256d", z: "1z00", epoch: "1", until: 1, period: 1, max: 16 }] } }))).toBeUndefined();
+  });
+
+  it("the error's numbers count only as JSON integers in digits (SNP-09 §MCP)", () => {
+    const price = '{"g": "sha256d", "z": "12z00", "epoch": 7, "until": 1731003600, "period": 3600, "max": 16}';
+    const err = (code: string, p = price) => `{"code": ${code}, "message": "Payment Required", "data": {"origin": "${ORIGIN}", "prices": [${p}]}}`;
+    expect(parseMcpPaymentError(err(" 402 "))).toEqual({ origin: ORIGIN, prices: list });
+    for (const code of ["402.0", "4.02e2", "-402", '"402"']) expect(parseMcpPaymentError(err(code)), code).toBeUndefined();
+    for (const [from, to] of [
+      ['"epoch": 7', '"epoch": 7.0'],
+      ['"epoch": 7', '"epoch": 7e0'],
+      ['"epoch": 7', '"epoch": -0'],
+      ['"epoch": 7', '"epoch": null'],
+      ['"epoch": 7,', ""],
+      ['"epoch"', '"EPOCH"'],
+      ['"until": 1731003600', '"until": 1.7310036e9'],
+      ['"max": 16', '"max": 16.0'],
+      ['"max": 16', '"max": 16, "size": 0'],
+      ['"max": 16', '"max": 16, "size": 2048.0'],
+      ['"max": 16', '"max": 16, "size": null'],
+    ])
+      expect(parseMcpPaymentError(err("402", price.replace(from, to))), to).toBeUndefined();
+    expect(parseMcpPaymentError(err("402", price.replace('"max": 16', '"max": 16, "size": 256, "keyed": 1.5')))).toEqual({ origin: ORIGIN, prices: list });
+    expect(parseMcpPaymentError(err("402", price.replace('"until": 1731003600', `"until": ${2 ** 53}`)))).toBeUndefined();
+    expect(parseMcpPaymentError("[402]")).toBeUndefined();
     expect(mcpPaymentError(ORIGIN, { ...list, service: { ...list.service, size: 4096 } }).data.prices[0]).toMatchObject({ size: 4096 });
   });
 
