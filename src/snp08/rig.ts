@@ -7,7 +7,7 @@
 import { isLowerHexOf } from "../bytes.js";
 import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
-import { type Ask, type AskReason, type AskState, type Status, type StatusExtras, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
+import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseReportRequest } from "./rumors.js";
 
 /** A rig's configuration, set by its operator. */
 export interface RigConfig {
@@ -33,10 +33,15 @@ export interface HeldAsk {
   /** The resolved ask; absent for a refused first version. */
   readonly ask?: Ask & { readonly g: string; readonly z: ZBit; readonly identity: string };
   readonly reason?: AskReason;
+  /** When the ask ends; the rig keeps it until then — a refused first version too. */
+  readonly expiration: number;
   /** Total SNP-01 weight mined for it, each proof once (the caller's duty). */
   readonly progress: bigint;
   readonly notes: number;
 }
+
+/** The weight of 1z00, the smallest note (SNP-01: z ≥ 1). */
+const MIN_NOTE_WEIGHT = weight({ z: 1, cc: 0 });
 
 const FINAL: readonly AskState[] = ["done", "expired", "failed", "refused"];
 const LIVE: readonly AskState[] = ["queued", "running"];
@@ -50,6 +55,7 @@ interface Held {
   ask?: Ask & { g: string; z: ZBit; identity: string };
   want?: bigint;
   reason?: AskReason;
+  expiration: number;
   progress: bigint;
   notes: number;
 }
@@ -76,21 +82,22 @@ export class Rig {
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
     const d = tagsNamed(r.tags, "d")[0]?.[0];
     if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
-    const vid = eventId(r);
     const expRaw = tagsNamed(r.tags, "expiration")[0]?.[0];
     const exp = expRaw !== undefined && /^(?:0|[1-9][0-9]*)$/.test(expRaw) ? Number(expRaw) : undefined;
+    if (exp === undefined || !Number.isSafeInteger(exp)) return out; // no valid expiration: nothing would bound keeping it, dropped
+    const vid = eventId(r);
     const key = `${r.pubkey}:${d}`;
     const a = this.asks.get(key);
-    if (exp !== undefined && exp <= now && !a) return out; // received expired: dropped
+    if (exp <= now && !a) return out; // received expired: dropped
     if (a && FINAL.includes(a.state)) return [...out, this.status(a, a.version[1], a.state, a.reason)]; // final: answered again, with its reason
     if (a && !newer([r.created_at, vid], a.version)) return out; // older or the same version: ignored
 
     const refuse = (reason: AskReason): Status[] => {
-      if (a) return [...out, { d: a.d, e: vid, state: "refused", reason }]; // a refused later version leaves the ask as it was
+      if (a) return [...out, this.status(a, vid, "refused", reason)]; // a refused later version leaves the ask as it was
       const s: Status = { d, e: vid, state: "refused", reason }; // names the refused rumor
       if (reason !== "queue-full") {
-        // a refused first version is final, except queue-full: not kept, so the owner may send it again
-        this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, progress: 0n, notes: 0 });
+        // a refused first version is final until its expiration, except queue-full: not kept, so the owner may send it again
+        this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, expiration: exp, progress: 0n, notes: 0 });
       }
       return [...out, s];
     };
@@ -110,11 +117,12 @@ export class Rig {
     let held = a;
     if (!held) {
       if (this.queue().length >= (this.cfg.maxQueue ?? 8)) return refuse("queue-full");
-      held = { owner: r.pubkey, d: p.ask.d, arrival: ++this.arrivals, state: "queued", version: [r.created_at, vid], progress: 0n, notes: 0 };
+      held = { owner: r.pubkey, d: p.ask.d, arrival: ++this.arrivals, state: "queued", version: [r.created_at, vid], expiration: exp, progress: 0n, notes: 0 };
       this.asks.set(key, held);
     }
     held.version = [r.created_at, vid];
     held.ask = resolved;
+    held.expiration = resolved.expiration;
     held.want = resolved.want ? weight(resolved.want) : undefined;
     if (resolved.expiration <= now) {
       this.end(held, "expired", out); // cancelled
@@ -133,7 +141,7 @@ export class Rig {
     const out: Status[] = [];
     let ended = false;
     for (const a of [...this.asks.values()].sort((x, y) => x.arrival - y.arrival))
-      if (LIVE.includes(a.state) && a.ask!.expiration <= now) {
+      if (LIVE.includes(a.state) && a.expiration <= now) {
         this.finish(a, a.want === undefined ? "done" : "expired", out);
         ended = true;
       }
@@ -141,11 +149,14 @@ export class Rig {
     return out;
   }
 
-  /** The running ask's notes add their SNP-01 weight (each proof once); it is `done` when the sum reaches `want`. */
+  /**
+   * The running ask's new notes add their SNP-01 weight (each proof once); it is `done` when the sum reaches `want`.
+   * `notes` notes weigh at least `notes` × 1z00's weight (SNP-01: z ≥ 1); less is no notes and adds nothing.
+   */
   mined(w: bigint, now: number, notes = 1): Status[] {
     const out = this.tick(now); // an expired ask never gains work
     const a = this.head;
-    if (!a || w < 0n) return out;
+    if (!a || !Number.isSafeInteger(notes) || notes < 1 || w < BigInt(notes) * MIN_NOTE_WEIGHT) return out;
     a.progress += w;
     a.notes += notes;
     if (a.want !== undefined && a.progress >= a.want) this.end(a, "done", out);
@@ -184,24 +195,21 @@ export class Rig {
   /** The progress tag of an ask: notes mined and their total read back as a Z-bit (none before the first note). */
   progress(owner: string, d: string): { notes: number; zbit: ZBit } | undefined {
     const a = this.asks.get(`${owner}:${d}`);
-    return a && a.progress > 0n ? { notes: a.notes, zbit: zbitOfWeight(a.progress) } : undefined;
+    return a ? progressOf(a) : undefined;
   }
 
   /**
-   * The periodic status of the running ask (SNP-08 §Status): `running` with its `g` and `z`, and `progress` once it
-   * has notes; `undefined` when nothing runs. The caller adds `rate`, its own measure. State changes never carry
-   * `progress`.
+   * The periodic status of the running ask (SNP-08 §Status): `running` with its `g` and `z`, and, like every status,
+   * `progress` once it has notes; `undefined` when nothing runs. The caller adds `rate`, its own measure.
    */
-  progressStatus(): (Status & StatusExtras) | undefined {
+  progressStatus(): Status | undefined {
     const a = this.head;
-    if (!a) return undefined;
-    const s = this.status(a, a.version[1], "running");
-    return a.notes > 0 && a.progress > 0n ? { ...s, progress: { notes: a.notes, zbit: zbitOfWeight(a.progress) } } : s;
+    return a ? this.status(a, a.version[1], "running") : undefined;
   }
 
   /** Forgets final asks whose expiration has passed: the rig keeps each ask's state until its expiration. */
   forget(now: number): void {
-    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && (a.ask?.expiration ?? -Infinity) < now) this.asks.delete(k);
+    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && a.expiration < now) this.asks.delete(k);
   }
 
   private rank(a: Held): number {
@@ -222,6 +230,8 @@ export class Rig {
       s.z = formatZBit(a.ask!.z);
     }
     if (state === "queued") s.queue = this.queue().indexOf(a) + 1;
+    const progress = progressOf(a); // once it has notes, every status carries progress
+    if (progress) s.progress = progress;
     return s;
   }
 
@@ -253,6 +263,10 @@ export class Rig {
   }
 }
 
+function progressOf(a: Held): { notes: number; zbit: ZBit } | undefined {
+  return a.notes > 0 ? { notes: a.notes, zbit: zbitOfWeight(a.progress) } : undefined;
+}
+
 function newer(v: readonly [number, string], than: readonly [number, string]): boolean {
   return v[0] > than[0] || (v[0] === than[0] && v[1] > than[1]);
 }
@@ -265,6 +279,7 @@ function view(a: Held): HeldAsk {
     version: [a.version[0], a.version[1]],
     ...(a.ask ? { ask: a.ask } : {}),
     ...(a.reason ? { reason: a.reason } : {}),
+    expiration: a.expiration,
     progress: a.progress,
     notes: a.notes,
   };

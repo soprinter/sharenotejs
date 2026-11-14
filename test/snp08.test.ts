@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { getConversationKey, encrypt } from "nostr-tools/nip44";
 import { type UnsignedEvent, makeRumor, signEvent } from "../src/nostr.js";
-import { weight } from "../src/snp01/index.js";
+import { formatZBit, weight } from "../src/snp01/index.js";
 import {
   type Status,
   KIND_ASK,
@@ -42,7 +42,10 @@ describe("snp08 vectors", () => {
       else if (i.kind === "tick") got = rig.tick(i.now);
       else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
       else got = rig.stop(i.owner, i.d, i.now);
-      expect(got, s.case).toEqual(s.expect);
+      // the vectors write progress as [notes, Z-bit]
+      const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
+      expect(got.map(asVector), s.case).toEqual(s.expect);
+      for (const st of got) expect(parseStatus(statusTemplate(st, NOW)), s.case).toEqual(st);
       for (const st of got) {
         if (st.state === "refused") continue;
         if (final.has(st.d!)) expect(st.state, s.case).toBe(final.get(st.d!));
@@ -153,7 +156,7 @@ describe("snp08 rig", () => {
     expect(rig.ask(b3, NOW + 100)).toMatchObject([{ d: D("a"), state: "done" }, { d: D("b"), e: makeRumor(b3, B).id, state: "queued", queue: 1 }, { d: D("b"), state: "running" }]);
   });
 
-  it("the running ask's progress status: progress once it has notes, never on a state change", () => {
+  it("the running ask's progress status: progress once it has notes, on state changes too", () => {
     const rig = mk();
     expect(rig.progressStatus()).toBeUndefined();
     const out = rig.ask(ask(A, NOW, D("a"), [["want", "14z00"]]), NOW);
@@ -164,10 +167,68 @@ describe("snp08 rig", () => {
     rig.mined(weight({ z: 12, cc: 0 }), NOW);
     const ps = rig.progressStatus()!;
     expect(ps).toEqual({ d: D("a"), e, state: "running", g: "scrypt-aux", z: "12z00", progress: { notes: 2, zbit: { z: 13, cc: 0 } } });
-    expect(parseStatus(statusTemplate(ps, NOW, { ...ps, rate: 5n }))).toEqual({ ...ps, rate: 5n });
+    expect(parseStatus(statusTemplate(ps, NOW, { rate: 5n }))).toEqual({ ...ps, rate: 5n });
     const ended = rig.mined(weight({ z: 13, cc: 0 }), NOW);
-    expect(ended).toEqual([{ d: D("a"), e, state: "done" }]);
+    expect(ended).toEqual([{ d: D("a"), e, state: "done", progress: { notes: 3, zbit: { z: 14, cc: 0 } } }]);
     expect(rig.progressStatus()).toBeUndefined();
+  });
+
+  it("once an ask has notes every status carries progress: preempted, refused later version, failed, final again", () => {
+    const rig = mk();
+    const w12 = weight({ z: 12, cc: 0 });
+    const p = (notes: number, z: number, cc = 0) => ({ notes, zbit: { z, cc } });
+    rig.ask(ask(B, NOW, D("a"), [["want", "14z00"]]), NOW);
+    rig.mined(w12, NOW + 1);
+    const pre = rig.ask(ask(A, NOW + 2, D("b")), NOW + 2); // Alice outranks Bob
+    expect(pre).toMatchObject([{ d: D("b"), state: "queued" }, { d: D("a"), state: "queued", progress: p(1, 12) }, { d: D("b"), state: "running" }]);
+    expect(pre[2]).not.toHaveProperty("progress");
+    const refused = rig.ask(ask(B, NOW + 3, D("a"), [["identity", A]]), NOW + 3);
+    expect(refused).toMatchObject([{ d: D("a"), state: "refused", reason: "immutable", progress: p(1, 12) }]);
+    expect(rig.stop(A, D("b"), NOW + 4)).toMatchObject([{ d: D("b"), state: "failed" }, { d: D("a"), state: "running", progress: p(1, 12) }]);
+    const failed = rig.fail(B, D("a"), "unavailable", NOW + 5);
+    expect(failed).toMatchObject([{ d: D("a"), state: "failed", reason: "unavailable", progress: p(1, 12) }]);
+    expect(rig.ask(ask(B, NOW + 6, D("a")), NOW + 6)).toEqual(failed);
+    for (const st of [...pre, ...refused, ...failed]) expect(parseStatus(statusTemplate(st, NOW))).toEqual(st);
+  });
+
+  it("a weight below 1z00's is no note: nothing is added", () => {
+    const rig = mk();
+    const w1 = weight({ z: 1, cc: 0 });
+    rig.ask(ask(A, NOW, D("a")), NOW);
+    expect(rig.mined(1n, NOW)).toEqual([]);
+    expect(rig.mined(w1 - 1n, NOW)).toEqual([]);
+    expect(rig.mined(2n * w1 - 1n, NOW, 2)).toEqual([]);
+    expect(rig.mined(w1, NOW, 0)).toEqual([]);
+    expect(rig.progressStatus()).not.toHaveProperty("progress");
+    expect(rig.progress(A, D("a"))).toBeUndefined();
+    rig.mined(w1, NOW);
+    expect(rig.progress(A, D("a"))).toEqual({ notes: 1, zbit: { z: 1, cc: 0 } });
+    rig.mined(2n * w1, NOW, 2);
+    expect(rig.progress(A, D("a"))).toEqual({ notes: 3, zbit: { z: 2, cc: 58 } });
+  });
+
+  it("a rumor without a valid expiration is dropped without any status, whatever the ask's state", () => {
+    const rig = mk();
+    const bad = (d: string, created: number, exp: string, more: string[][] = []) => rumor(A, created, [["d", d], ["expiration", exp], ["b", BIND], ...more]);
+    for (const exp of ["soon", "+100", "0100", "-1", "", "1.5", String(2 ** 53)]) expect(rig.ask(bad(D("a"), NOW, exp), NOW), exp).toEqual([]);
+    expect(rig.ask(rumor(A, NOW, [["d", D("a")], ["b", BIND]]), NOW)).toEqual([]);
+    expect(rig.get(A, D("a"))).toBeUndefined();
+    expect(rig.ask(ask(A, NOW + 1, D("a"), [], NOW + 10), NOW + 1)).toMatchObject([{ state: "queued" }, { state: "running" }]);
+    expect(rig.ask(bad(D("a"), NOW + 2, "later", [["identity", B]]), NOW + 2)).toEqual([]); // not refused: dropped
+    expect(rig.tick(NOW + 10)).toMatchObject([{ state: "done" }]);
+    expect(rig.ask(bad(D("a"), NOW + 11, "x"), NOW + 11)).toEqual([]); // even a final ask is not answered
+  });
+
+  it("a refused first version is kept, final, until its expiration — even when an invalid tag precedes it", () => {
+    const rig = mk();
+    const r1 = rumor(A, NOW, [["d", D("a")], ["want", "x"], ["expiration", String(NOW + 50)], ["b", BIND]]);
+    const first = rig.ask(r1, NOW);
+    expect(first).toEqual([{ d: D("a"), e: makeRumor(r1, A).id, state: "refused", reason: "invalid-tag" }]);
+    rig.forget(NOW + 49);
+    expect(rig.get(A, D("a"))).toMatchObject({ state: "refused", expiration: NOW + 50 });
+    expect(rig.ask(ask(A, NOW + 1, D("a")), NOW + 1)).toEqual(first);
+    rig.forget(NOW + 51);
+    expect(rig.get(A, D("a"))).toBeUndefined();
   });
 
   it("over-limit and queue-full", () => {

@@ -132,12 +132,14 @@ export interface Status {
   readonly z?: string;
   /** Place in the queue order when queued, the running ask being 1. */
   readonly queue?: number;
+  /** Notes mined so far (at least one), each proof once, and their total read back as a Z-bit; on every status once the ask has notes. */
+  readonly progress?: { readonly notes: number; readonly zbit: ZBit };
   readonly reason?: AskReason;
 }
 
 /** What a status adds beyond the rig's decision. */
 export interface StatusExtras {
-  /** Notes mined so far (at least one), each proof once, and their total read back as a Z-bit. */
+  /** @deprecated The rig now decides progress: set {@link Status.progress}. When given, it replaces that. */
   readonly progress?: { readonly notes: number; readonly zbit: ZBit };
   /** Hashes per second, only while running. */
   readonly rate?: bigint;
@@ -149,7 +151,8 @@ export function statusTemplate(s: Status, createdAt: number, extras: StatusExtra
   if (s.g !== undefined) tags.push(["g", s.g]);
   if (s.z !== undefined) tags.push(["z", s.z]);
   if (s.queue !== undefined) tags.push(["queue", String(s.queue)]);
-  if (extras.progress) tags.push(["progress", String(extras.progress.notes), formatZBit(extras.progress.zbit)]);
+  const progress = extras.progress ?? s.progress;
+  if (progress) tags.push(["progress", String(progress.notes), formatZBit(progress.zbit)]);
   if (extras.rate !== undefined) tags.push(["rate", extras.rate.toString()]);
   if (s.reason !== undefined) tags.push(["reason", s.reason]);
   const t = { kind: KIND_STATUS, created_at: createdAt, tags, content: "" };

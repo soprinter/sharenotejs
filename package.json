@@ -1,6 +1,6 @@
 {
   "name": "@soprinter/sharenotejs",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "TypeScript SDK for the Sharenote Proposals (SNP-01 … SNP-09): proof of energy, z-chain merged notes, offers, receipts, providers, NSP templates, asks and access paid in work",
   "license": "CC0-1.0",
   "type": "module",
