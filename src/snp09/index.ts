@@ -1,0 +1,538 @@
+/**
+ * SNP-09 Access Paid in Work: the `Sharenote-Price` header, the payment binding, the `Sharenote` payment header,
+ * the caller proof, the service checks 1–10 against a spent-set, epochs, sessions and the MCP shapes.
+ *
+ * @module
+ */
+import { bytesEqual, concatBytes, fromHex, isDecimal, isLowerHex, sha256Bytes, sha256Hex, toHex, u32be, utf8ToBytes } from "../bytes.js";
+import { type EventTemplate, type NostrEvent } from "../nostr.js";
+import { checkHttpAuth, decodeHttpAuth, encodeHttpAuth, httpAuthTemplate } from "../nip98.js";
+import { type Registry, type ZBit, formatZBit, isAlgorithmId, parseRecord, parseZBit, weight } from "../snp01/index.js";
+import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
+
+/** Header names. */
+export const HEADER_PRICE = "Sharenote-Price";
+export const HEADER_PAYMENT = "Sharenote";
+export const HEADER_ERROR = "Sharenote-Error";
+export const HEADER_AUTH = "Sharenote-Auth";
+export const HEADER_SESSION = "Sharenote-Session";
+
+/** Smallest `max`. */
+export const MIN_MAX = 16;
+/** Default and smallest `size`, in bytes. */
+export const MIN_SIZE = 256;
+/** Smallest `size` when an `-aux` algorithm is priced. */
+export const MIN_AUX_SIZE = 2048;
+/** Bytes in a payment binding: `SHA-256(origin)` then the epoch. */
+export const BINDING_SIZE = 36;
+
+/** A refusal reason (`Sharenote-Error`). */
+export type SharenoteError = "count" | "size" | "proof" | "binding" | "algorithm" | "duplicate" | "spent" | "amount" | "caller" | "session";
+
+/** One price: an accepted algorithm and the price in it. */
+export interface Price {
+  readonly g: string;
+  readonly z: ZBit;
+}
+
+/** The service fields, identical in every price. */
+export interface ServiceTerms {
+  /** The epoch to mine for, below 2^32. */
+  readonly epoch: number;
+  /** Unix time at which that epoch ends. */
+  readonly until: number;
+  /** The length of every epoch, in seconds, at least 1. */
+  readonly period: number;
+  /** The most notes in one call, at least 16. */
+  readonly max: number;
+  /** The largest record accepted, in bytes, at least 256; absent ⇒ 256. */
+  readonly size?: number;
+  /** Calls must carry a caller proof. */
+  readonly keyed?: boolean;
+  /** Seconds of access one payment buys; absent ⇒ one call. */
+  readonly session?: number;
+}
+
+/** A service's prices: one per accepted algorithm, with the shared service fields. */
+export interface PriceList {
+  readonly prices: readonly Price[];
+  readonly service: ServiceTerms;
+}
+
+/** Why a `Sharenote-Price` header has no usable price. */
+export type PriceHeaderFailure = "syntax" | "missing" | "number" | "range" | "disagree" | "duplicate" | "aux-size";
+
+const OWS = /^[ \t]+|[ \t]+$/g;
+const trim = (s: string) => s.replace(OWS, "");
+
+/** Splits HTTP list header lines (RFC 9110 §5.6.1) into elements, combining repeated lines and dropping empty elements. */
+export function listElements(values: string | readonly string[]): string[] {
+  return (typeof values === "string" ? [values] : values)
+    .flatMap((v) => v.split(","))
+    .map(trim)
+    .filter((x) => x.length > 0);
+}
+
+/** The effective `size` of a price list. */
+export function sizeOf(s: ServiceTerms): number {
+  return s.size ?? MIN_SIZE;
+}
+
+/**
+ * Parses `Sharenote-Price` (SNP-09 §Price): prices separated by `,`, fields `key=value` separated by `;`, whitespace
+ * around both ignored, repeated lines combined, unknown keys ignored. Every service field must be identical in
+ * every price; a priced `-aux` algorithm needs `size` ≥ 2048.
+ */
+export function parsePriceHeader(values: string | readonly string[]): { ok: true; value: PriceList } | { ok: false; reason: PriceHeaderFailure } {
+  const bad = (reason: PriceHeaderFailure) => ({ ok: false as const, reason });
+  const elements = listElements(values);
+  if (elements.length === 0) return bad("missing");
+  const prices: Price[] = [];
+  let service: ServiceTerms | undefined;
+  for (const el of elements) {
+    const fields = new Map<string, string>();
+    for (const part of el.split(";").map(trim)) {
+      const i = part.indexOf("=");
+      if (i <= 0) return bad("syntax");
+      const k = part.slice(0, i);
+      if (fields.has(k)) return bad("duplicate");
+      fields.set(k, part.slice(i + 1));
+    }
+    const g = fields.get("g");
+    const z = fields.get("z");
+    if (g === undefined || z === undefined) return bad("missing");
+    const zbit = parseZBit(z);
+    if (!isAlgorithmId(g) || !zbit) return bad("syntax");
+    const s = readService(fields);
+    if (typeof s === "string") return bad(s);
+    if (service && !sameService(service, s)) return bad("disagree");
+    service = s;
+    if (prices.some((p) => p.g === g)) return bad("duplicate");
+    prices.push({ g, z: zbit });
+  }
+  if (prices.some((p) => isAuxAlgorithm(p.g)) && (service!.size === undefined || service!.size < MIN_AUX_SIZE)) return bad("aux-size");
+  return { ok: true, value: { prices, service: service! } };
+}
+
+function readService(f: Map<string, string>): ServiceTerms | PriceHeaderFailure {
+  const num = (k: string): number | undefined | null => {
+    const v = f.get(k);
+    if (v === undefined) return undefined;
+    return isDecimal(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null;
+  };
+  const [epoch, until, period, max, size, session] = ["epoch", "until", "period", "max", "size", "session"].map(num);
+  if (epoch === undefined || until === undefined || period === undefined || max === undefined) return "missing";
+  if ([epoch, until, period, max, size, session].includes(null)) return "number";
+  if (epoch! >= 2 ** 32 || period! < 1 || max! < MIN_MAX || (size !== undefined && size! < MIN_SIZE) || (session !== undefined && session! < 1)) return "range";
+  const keyed = f.get("keyed");
+  if (keyed !== undefined && keyed !== "1") return "range";
+  return {
+    epoch: epoch!,
+    until: until!,
+    period: period!,
+    max: max!,
+    ...(size !== undefined ? { size: size! } : {}),
+    ...(keyed !== undefined ? { keyed: true } : {}),
+    ...(session !== undefined ? { session: session! } : {}),
+  };
+}
+
+function sameService(a: ServiceTerms, b: ServiceTerms): boolean {
+  return a.epoch === b.epoch && a.until === b.until && a.period === b.period && a.max === b.max && a.size === b.size && !!a.keyed === !!b.keyed && a.session === b.session;
+}
+
+/** Formats `Sharenote-Price`; throws when the list would not parse back. */
+export function formatPriceHeader(list: PriceList): string {
+  const s = list.service;
+  const service = [`epoch=${s.epoch}`, `until=${s.until}`, `period=${s.period}`, `max=${s.max}`];
+  if (s.size !== undefined) service.push(`size=${s.size}`);
+  if (s.keyed) service.push("keyed=1");
+  if (s.session !== undefined) service.push(`session=${s.session}`);
+  const out = list.prices.map((p) => [`g=${p.g}`, `z=${formatZBit(p.z)}`, ...service].join(";")).join(",");
+  const back = parsePriceHeader(out);
+  if (!back.ok) throw new TypeError(`price list does not validate: ${back.reason}`);
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------- paying
+
+/**
+ * The origin as RFC 6454 §6.2 serializes it — lowercase scheme and host, IDNA A-label, default port omitted
+ * (`https://api.example`) — from the URL that returned the `402`.
+ */
+export function serializeOrigin(url: string): string {
+  const u = new URL(url);
+  if (u.protocol !== "https:" && u.protocol !== "http:") throw new TypeError("not an http(s) URL");
+  return u.origin;
+}
+
+/** The payment binding: `SHA-256(origin)` (32 bytes) then the epoch (4 bytes, big-endian). */
+export function paymentBinding(origin: string, epoch: number): Uint8Array {
+  return concatBytes(sha256Bytes(utf8ToBytes(origin)), u32be(epoch));
+}
+
+/** The `Sharenote` header: lowercase hex records separated by `,`. */
+export function formatPaymentHeader(records: readonly Uint8Array[]): string {
+  return records.map(toHex).join(",");
+}
+
+/** The record elements of `Sharenote` header lines, as sent. */
+export function parsePaymentHeader(values: string | readonly string[]): string[] {
+  return listElements(values);
+}
+
+/** The `sharenote` tag value of a caller proof: SHA-256 of the records' bytes concatenated in header order. */
+export function paymentDigest(records: readonly Uint8Array[]): string {
+  return sha256Hex(concatBytes(...records));
+}
+
+/** Inputs of a caller proof (SNP-09 §Caller proof). */
+export interface CallerProofInput {
+  /** The configured origin of the service. */
+  readonly origin: string;
+  /** The request target as sent (`/v1/run?x=1`). */
+  readonly requestTarget: string;
+  readonly method: string;
+  readonly records: readonly Uint8Array[];
+  /** The request body, when the call has one: adds NIP-98's `payload`. */
+  readonly body?: Uint8Array | string;
+  readonly createdAt: number;
+}
+
+/** The NIP-98 event of a caller proof, to be signed by the notes' shared identity. */
+export function callerProofTemplate(c: CallerProofInput): EventTemplate {
+  return httpAuthTemplate({
+    url: c.origin + c.requestTarget,
+    method: c.method,
+    created_at: c.createdAt,
+    ...(c.body !== undefined ? { body: c.body } : {}),
+    tags: [["sharenote", paymentDigest(c.records)]],
+  });
+}
+
+/** The `Sharenote-Auth` header value: padded base64 of the signed event's JSON, no scheme prefix. */
+export function callerProofHeader(signed: NostrEvent): string {
+  return encodeHttpAuth(signed);
+}
+
+// ---------------------------------------------------------------------------------------------- spent-set
+
+/** One spent-set entry: the SHA-256 of a record's bytes (lowercase hex) and the epoch its binding names. */
+export interface SpentEntry {
+  readonly key: string;
+  readonly epoch: number;
+}
+
+/**
+ * The spent-set a service keeps, shared by every acceptor at one origin. `add` is atomic: it records every entry,
+ * or — when any key is already present — none, and returns `false`.
+ */
+export interface SpentSet {
+  has(keys: readonly string[]): boolean | Promise<boolean>;
+  add(entries: readonly SpentEntry[]): boolean | Promise<boolean>;
+}
+
+/** An in-memory spent-set; entries for epoch `e` are dropped by `prune` once the epoch reaches `e + 2`. */
+export class MemorySpentSet implements SpentSet {
+  private readonly entries = new Map<string, number>();
+
+  has(keys: readonly string[]): boolean {
+    return keys.some((k) => this.entries.has(k));
+  }
+
+  add(entries: readonly SpentEntry[]): boolean {
+    if (entries.some((e) => this.entries.has(e.key)) || new Set(entries.map((e) => e.key)).size !== entries.length) return false;
+    for (const e of entries) this.entries.set(e.key, e.epoch);
+    return true;
+  }
+
+  /** Drops entries whose epoch every acceptor has left behind: those below `current - 1`. */
+  prune(current: number): void {
+    for (const [k, e] of this.entries) if (e < current - 1) this.entries.delete(k);
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- service checks
+
+/** What the service checks a payment against. */
+export interface PaymentContext {
+  /** The `Sharenote` header elements, as received. */
+  readonly notes: readonly string[];
+  readonly prices: PriceList;
+  /** The service's configured public origin. */
+  readonly origin: string;
+  /** The epochs accepted now: the current and the previous (see {@link EpochClock.accepted}). */
+  readonly epochs: readonly number[];
+  readonly spent: SpentSet;
+  /** For a `keyed` service: the call as received. */
+  readonly call?: {
+    /** The `Sharenote-Auth` header value. */
+    readonly auth?: string;
+    readonly requestTarget: string;
+    readonly method: string;
+    readonly body?: Uint8Array | string;
+    readonly now: number;
+    /** NIP-98 time window, seconds; default 60. */
+    readonly window?: number;
+  };
+  readonly registry?: Registry;
+}
+
+/** The outcome of the service checks. */
+export type PaymentResult =
+  | { readonly ok: true; readonly algorithm: string; readonly weight: bigint; readonly spent: readonly SpentEntry[] }
+  | { readonly ok: false; readonly error: SharenoteError; readonly check: number; readonly spent: readonly SpentEntry[] };
+
+/**
+ * The service checks (SNP-09 §Service checks), in order, stopping at the first failure; checks 1–9 hash no work.
+ * Records every note as spent atomically when all pass (a note taken by a concurrent call fails the payment with
+ * `spent`); when check 10 fails, records the notes whose work already passed. Nothing is recorded otherwise.
+ */
+export async function checkPayment(ctx: PaymentContext): Promise<PaymentResult> {
+  const reg = ctx.registry ?? REGISTRY;
+  const s = ctx.prices.service;
+  const no = (error: SharenoteError, check: number, spent: SpentEntry[] = []): PaymentResult => ({ ok: false, error, check, spent });
+  if (ctx.notes.length > s.max) return no("count", 1);
+  if (ctx.notes.some((h) => h.length > 2 * sizeOf(s))) return no("size", 2);
+  const recs: { bytes: Uint8Array; algorithm: string; identity: string; zbit: ZBit; binding: Uint8Array }[] = [];
+  for (const h of ctx.notes) {
+    if (!isLowerHex(h)) return no("proof", 3);
+    const bytes = fromHex(h);
+    const p = parseRecord(bytes, reg);
+    if (!p.ok) return no("proof", 3);
+    recs.push({ bytes, algorithm: p.fields.algorithm, identity: toHex(p.fields.identity), zbit: p.fields.zbit, binding: p.fields.binding });
+  }
+  const epochOf = recs.map((r) => ctx.epochs.find((e) => bytesEqual(r.binding, paymentBinding(ctx.origin, e))));
+  if (epochOf.some((e) => e === undefined)) return no("binding", 4);
+  const algorithm = recs[0]?.algorithm;
+  const price = ctx.prices.prices.find((p) => p.g === algorithm);
+  if (!algorithm || recs.some((r) => r.algorithm !== algorithm) || !price) return no("algorithm", 5);
+  const keys = recs.map((r) => sha256Hex(r.bytes));
+  if (new Set(keys).size !== keys.length) return no("duplicate", 6);
+  if (await ctx.spent.has(keys)) return no("spent", 7);
+  const weights = recs.map((r) => weight(r.zbit));
+  const total = weights.reduce((a, b) => a + b, 0n);
+  if (total < weight(price.z)) return no("amount", 8);
+  if (s.keyed) {
+    const c = ctx.call;
+    if (!c || c.auth === undefined || new Set(recs.map((r) => r.identity)).size !== 1) return no("caller", 9);
+    const ev = decodeHttpAuth(c.auth);
+    const auth = checkHttpAuth(ev, { url: ctx.origin + c.requestTarget, method: c.method, now: c.now, ...(c.body !== undefined ? { body: c.body } : {}), ...(c.window !== undefined ? { window: c.window } : {}) });
+    if (!auth.ok || auth.event.pubkey !== recs[0]!.identity) return no("caller", 9);
+    const tags = auth.event.tags.filter((t) => t[0] === "sharenote");
+    if (tags.length !== 1 || tags[0]![1] !== paymentDigest(recs.map((r) => r.bytes))) return no("caller", 9);
+  }
+  const entries = recs.map((_, i) => ({ key: keys[i]!, epoch: epochOf[i]! }));
+  const order = recs.map((_, i) => i).sort((a, b) => (weights[a]! > weights[b]! ? -1 : weights[a]! < weights[b]! ? 1 : a - b));
+  const passed: SpentEntry[] = [];
+  for (const i of order) {
+    const r = recs[i]!;
+    const p = parseRecord(r.bytes, reg);
+    if (!p.ok || !reg.get(r.algorithm)!.work(r.bytes, p.fields).ok) {
+      const recorded = passed.length > 0 && (await ctx.spent.add(passed)) ? passed : [];
+      return no("proof", 10, recorded);
+    }
+    passed.push(entries[i]!);
+  }
+  if (!(await ctx.spent.add(entries))) return no("spent", 7);
+  return { ok: true, algorithm, weight: total, spent: entries };
+}
+
+/** The headers of a refusal: `402` with the price and the reason. */
+export function refusalHeaders(prices: PriceList, error?: SharenoteError): Record<string, string> {
+  return { [HEADER_PRICE]: formatPriceHeader(prices), ...(error ? { [HEADER_ERROR]: error } : {}) };
+}
+
+// ---------------------------------------------------------------------------------------------- epochs
+
+/** An epoch schedule: epoch `e` runs from `E0 + e·period` to `E0 + (e+1)·period`. */
+export interface EpochConfig {
+  /** `E0`, Unix seconds; never changes. */
+  readonly e0: number;
+  /** Seconds; never changes. */
+  readonly period: number;
+  /** The highest epoch issued so far, persisted; the epoch never decreases. */
+  readonly highest?: number;
+  /** After possible loss of spent entries: the highest epoch the service may have accepted in. */
+  readonly lostAfter?: number;
+}
+
+/**
+ * A service's epochs (SNP-09 §Epochs). The epoch never decreases: it holds at the highest issued if the clock steps
+ * back. After a possible loss of spent entries in epochs up to `h`, payments are refused until the epoch reaches
+ * `h + 2`, while `h + 2` is advertised.
+ */
+export class EpochClock {
+  private highest: number;
+  private lostAfter?: number;
+
+  constructor(private readonly cfg: EpochConfig) {
+    if (!Number.isSafeInteger(cfg.e0) || !Number.isSafeInteger(cfg.period) || cfg.period < 1) throw new RangeError("invalid epoch schedule");
+    this.highest = cfg.highest ?? 0;
+    if (cfg.lostAfter !== undefined) this.lostAfter = cfg.lostAfter;
+  }
+
+  /** The current epoch at `now`, never below the highest issued (which it raises). */
+  current(now: number): number {
+    const e = Math.max(Math.floor((now - this.cfg.e0) / this.cfg.period), this.highest, 0);
+    if (e >= 2 ** 32) throw new RangeError("epoch beyond 2^32");
+    this.highest = e;
+    return e;
+  }
+
+  /** When epoch `e` ends. */
+  until(e: number): number {
+    return this.cfg.e0 + (e + 1) * this.cfg.period;
+  }
+
+  /** The highest epoch issued, to persist. */
+  get highestIssued(): number {
+    return this.highest;
+  }
+
+  /** Records a possible loss of spent entries up to epoch `h` (data loss, a restore, a lagging replica). */
+  lost(h: number): void {
+    this.lostAfter = Math.max(h, this.lostAfter ?? h);
+  }
+
+  /** The `epoch` and `until` to advertise. */
+  advertised(now: number): { epoch: number; until: number } {
+    const e = this.current(now);
+    if (this.lostAfter !== undefined && e < this.lostAfter + 2) return { epoch: this.lostAfter + 2, until: this.until(this.lostAfter + 2) };
+    return { epoch: e, until: this.until(e) };
+  }
+
+  /** The epochs whose notes are accepted now: the current and the previous; none while recovering. */
+  accepted(now: number): number[] {
+    const e = this.current(now);
+    if (this.lostAfter !== undefined && e < this.lostAfter + 2) return [];
+    return e > 0 ? [e, e - 1] : [e];
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- sessions
+
+/** Whether `s` is a session token: an opaque, non-empty string of visible ASCII. */
+export function isSessionToken(s: string): boolean {
+  return /^[\x21-\x7e]+$/.test(s);
+}
+
+/** The service's session tokens. */
+export interface SessionStore {
+  /** Issues a token covering every charged call at the origin until `expiresAt`. */
+  issue(expiresAt: number): string | Promise<string>;
+  /** Whether a token is known and unexpired at `now`. */
+  valid(token: string, now: number): boolean | Promise<boolean>;
+}
+
+/** A charged call as the service sees it. */
+export interface ChargedCall extends Omit<PaymentContext, "notes"> {
+  readonly notes: readonly string[];
+  /** The `Sharenote-Session` token the call carries. */
+  readonly session?: string;
+  readonly sessions?: SessionStore;
+  readonly now: number;
+}
+
+/** The answer to a charged call: serve (with a new session token, when one was bought), or `402`. */
+export type CallAnswer =
+  | { readonly status: 200; readonly session?: string; readonly payment?: PaymentResult }
+  | { readonly status: 402; readonly error?: SharenoteError; readonly payment?: PaymentResult };
+
+/**
+ * Answers a charged call (SNP-09 §Sessions, §Service checks): a valid token is served and its notes are ignored,
+ * not spent; otherwise notes go through the service checks, and a successful payment buys a session when the
+ * service sells them; with no notes, an expired or unknown token gets `session`, and no token gets the price.
+ */
+export async function answerCall(c: ChargedCall): Promise<CallAnswer> {
+  const sessionTerms = c.prices.service.session;
+  if (c.session !== undefined && sessionTerms !== undefined && c.sessions && isSessionToken(c.session) && (await c.sessions.valid(c.session, c.now)))
+    return { status: 200 };
+  if (c.notes.length === 0) return c.session !== undefined ? { status: 402, error: "session" } : { status: 402 };
+  const payment = await checkPayment(c);
+  if (!payment.ok) return { status: 402, error: payment.error, payment };
+  if (sessionTerms !== undefined && c.sessions) return { status: 200, session: await c.sessions.issue(c.now + sessionTerms), payment };
+  return { status: 200, payment };
+}
+
+// ---------------------------------------------------------------------------------------------- MCP
+
+/** A price as MCP's `data.prices` carries it: the §Price fields except `keyed` and `session`. */
+export interface McpPrice {
+  readonly g: string;
+  readonly z: string;
+  readonly epoch: number;
+  readonly until: number;
+  readonly period: number;
+  readonly max: number;
+  readonly size?: number;
+}
+
+/** The JSON-RPC error of an unpaid (or refused) MCP call. */
+export interface McpPaymentError {
+  readonly code: 402;
+  readonly message: "Payment Required";
+  readonly data: { readonly origin: string; readonly prices: readonly McpPrice[]; readonly error?: SharenoteError };
+}
+
+/** The MCP `402` error for a price list. */
+export function mcpPaymentError(origin: string, list: PriceList, error?: SharenoteError): McpPaymentError {
+  const s = list.service;
+  const prices = list.prices.map((p) => ({
+    g: p.g,
+    z: formatZBit(p.z),
+    epoch: s.epoch,
+    until: s.until,
+    period: s.period,
+    max: s.max,
+    ...(s.size !== undefined ? { size: s.size } : {}),
+  }));
+  return { code: 402, message: "Payment Required", data: { origin, prices, ...(error ? { error } : {}) } };
+}
+
+/** Reads an MCP `402` error's prices back into a price list, through the same rules as the header. */
+export function parseMcpPaymentError(e: unknown): { origin: string; prices: PriceList; error?: SharenoteError } | undefined {
+  if (typeof e !== "object" || e === null) return undefined;
+  const x = e as { code?: unknown; data?: { origin?: unknown; prices?: unknown; error?: unknown } };
+  if (x.code !== 402 || !x.data || typeof x.data.origin !== "string" || !Array.isArray(x.data.prices)) return undefined;
+  const els: string[] = [];
+  for (const p of x.data.prices as Record<string, unknown>[]) {
+    if (typeof p !== "object" || p === null) return undefined;
+    const { g, z, epoch, until, period, max, size } = p;
+    if (typeof g !== "string" || typeof z !== "string" || [epoch, until, period, max].some((n) => typeof n !== "number")) return undefined;
+    if (size !== undefined && typeof size !== "number") return undefined;
+    if (/[;,=\s]/.test(g + z)) return undefined;
+    els.push(`g=${g};z=${z};epoch=${epoch};until=${until};period=${period};max=${max}${size !== undefined ? `;size=${size}` : ""}`);
+  }
+  const r = parsePriceHeader(els);
+  if (!r.ok) return undefined;
+  const errors: readonly string[] = ["count", "size", "proof", "binding", "algorithm", "duplicate", "spent", "amount", "caller", "session"];
+  if (x.data.error !== undefined && !(typeof x.data.error === "string" && errors.includes(x.data.error))) return undefined;
+  return { origin: x.data.origin, prices: r.value, ...(x.data.error !== undefined ? { error: x.data.error as SharenoteError } : {}) };
+}
+
+/** The `params._meta` of an MCP retry carrying notes. */
+export function mcpPaymentMeta(records: readonly Uint8Array[]): { sharenote: string[] } {
+  return { sharenote: records.map(toHex) };
+}
+
+/** The notes of an MCP call, from `params._meta.sharenote`; `undefined` when absent or not an array of strings. */
+export function mcpPaymentNotes(params: unknown): string[] | undefined {
+  const s = (params as { _meta?: { sharenote?: unknown } } | undefined)?._meta?.sharenote;
+  return Array.isArray(s) && s.every((x) => typeof x === "string") ? [...s] : undefined;
+}
+
+/**
+ * The origin a stdio MCP client binds notes to (SNP-09 §MCP): the one in its own configuration, never one the
+ * server reports. Without a configured origin, or when the server reports another, it must not pay.
+ */
+export function mcpPayOrigin(configured: string | undefined, reported: string): { ok: true; origin: string } | { ok: false; reason: "no-origin" | "mismatch" } {
+  if (configured === undefined) return { ok: false, reason: "no-origin" };
+  const origin = serializeOrigin(configured);
+  return origin === reported ? { ok: true, origin } : { ok: false, reason: "mismatch" };
+}
+

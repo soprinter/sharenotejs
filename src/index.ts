@@ -13,6 +13,7 @@
  * | `snp06` | Mining Providers — orders, cost, quotes, delivery checks |
  * | `snp07` | Node Service Providers — template types, jobs, client checks |
  * | `snp08` | Ask — ask/status/report rumors, the rig state machine, gift wraps |
+ * | `snp09` | Access Paid in Work — price header, binding, caller proof, service checks, epochs |
  *
  * plus the shared `nostr` (NIP-01 events), `nip98` (HTTP Auth) and `bytes` helpers.
  *
@@ -29,3 +30,4 @@ export * as snp05 from "./snp05/index.js";
 export * as snp06 from "./snp06/index.js";
 export * as snp07 from "./snp07/index.js";
 export * as snp08 from "./snp08/index.js";
+export * as snp09 from "./snp09/index.js";
