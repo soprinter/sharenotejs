@@ -190,6 +190,8 @@ describe("snp05 destination request", () => {
     expect(checkInvoiceAnswer({ request, answer: answer("lnbc2230n1pjexample"), alreadyPaid: false })).toEqual({ pay: false, reason: "amount" });
     expect(checkInvoiceAnswer({ request, answer: answer("lntb2220n1pjexample"), alreadyPaid: false })).toEqual({ pay: false, reason: "amount" });
     expect(checkInvoiceAnswer({ request, answer: answer("lntb2220n1pjexample"), network: "tb", alreadyPaid: false })).toMatchObject({ pay: true });
+    expect(checkInvoiceAnswer({ request, answer: answer("lnbcrt2220n1pjexample"), alreadyPaid: false })).toEqual({ pay: false, reason: "amount" }); // regtest is not on lnbc
+    expect(checkInvoiceAnswer({ request, answer: answer("lnbcrt2220n1pjexample"), network: "bcrt", alreadyPaid: false })).toMatchObject({ pay: true });
     expect(checkInvoiceAnswer({ request, answer: answer(inv, pk(SK.MALLORY)), alreadyPaid: false })).toEqual({ pay: false, reason: "author" });
     expect(checkInvoiceAnswer({ request, answer: answer(inv, carol, "00".repeat(32)), alreadyPaid: false })).toEqual({ pay: false, reason: "reference" });
     expect(checkInvoiceAnswer({ request, answer: answer(inv, carol, request.id, 4), alreadyPaid: false })).toEqual({ pay: false, reason: "kind" });
@@ -205,6 +207,11 @@ describe("snp05 destination request", () => {
     expect(hrpAmountMsat("lnbcrt100n")).toBeUndefined();
     expect(hrpAmountMsat("lnbcrt100n", "bcrt")).toBe(10_000n);
     expect(hrpAmountMsat("lnbc100x")).toBeUndefined();
+    expect(hrpAmountMsat("lnbc0100n")).toBeUndefined(); // leading zero
+    expect(hrpAmountMsat("lnbc0")).toBeUndefined();
+    expect(hrpAmountMsat("lntb2220n")).toBeUndefined(); // testnet is not on lnbc
+    expect(hrpAmountMsat("lntb2220n", "tb")).toBe(222_000n);
+    expect(hrpAmountMsat("lnbc2220n", "bcrt")).toBeUndefined();
     expect(invoiceHrp("lnbc2220n1abc1def")).toBe("lnbc2220n1abc");
     expect(invoiceHrp("1abc")).toBeUndefined();
   });

@@ -265,12 +265,13 @@ const PICO_PER_UNIT: Record<string, bigint> = { m: 10n ** 9n, u: 10n ** 6n, n: 1
 
 /**
  * The amount of a BOLT11 human-readable part in millisatoshi, for the network prefix `ln<network>` (`bc` for
- * mainnet); `undefined` when it has no amount, another network, or an amount that is not a whole msat.
+ * mainnet, `tb` testnet, `bcrt` regtest): a decimal without leading zeros and an optional multiplier. `undefined`
+ * when it has no amount, is on another network (`lnbcrt…` is not on `lnbc`), or is not a whole msat.
  */
 export function hrpAmountMsat(hrp: string, network = "bc"): bigint | undefined {
   const prefix = `ln${network}`;
   if (!hrp.startsWith(prefix)) return undefined;
-  const m = /^([0-9]+)([munp]?)$/.exec(hrp.slice(prefix.length));
+  const m = /^([1-9][0-9]*)([munp]?)$/.exec(hrp.slice(prefix.length));
   if (!m) return undefined;
   const pico = BigInt(m[1]!) * (m[2] ? PICO_PER_UNIT[m[2]]! : 10n ** 12n);
   return pico % 10n === 0n ? pico / 10n : undefined;
@@ -287,14 +288,14 @@ export interface InvoiceAnswerCheck {
   readonly answer: Rumor;
   /** BOLT11 network prefix after `ln`; default `bc`. */
   readonly network?: string;
-  /** Whether this request's amount was already paid. */
+  /** Whether an invoice was already paid for this request: at most one is. */
   readonly alreadyPaid: boolean;
 }
 
 /**
  * Whether to pay an invoice answer (SNP-05 §Asking for a destination): a `kind:14` from the requested identity,
  * tagged `["e", <request rumor id>]`, whose `content` is a BOLT11 invoice for exactly the requested amount on the
- * payer's network, not paid before.
+ * network the issuer pays on, when no invoice was paid for that request before.
  */
 export function checkInvoiceAnswer(c: InvoiceAnswerCheck): { pay: true; invoice: string } | { pay: false; reason: InvoiceRefusal } {
   const no = (reason: InvoiceRefusal) => ({ pay: false as const, reason });
