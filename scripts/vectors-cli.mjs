@@ -437,7 +437,7 @@ async function extraCase(c) {
     case "price": {
       const r = snp09.parsePriceHeader(c.header);
       if (!r.ok) return { valid: false };
-      return { ...priceOut(r.value), mcp: snp09.mcpPaymentError("https://api.example", r.value).data.prices };
+      return { ...priceOut(r.value), header: snp09.formatPriceHeader(r.value), mcp: snp09.mcpPaymentError("https://api.example", r.value).data.prices };
     }
     case "provider":
       return { valid: snp03.parseProvider(c.event, REG).ok };
