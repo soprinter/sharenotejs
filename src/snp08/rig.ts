@@ -22,7 +22,10 @@ export interface RigConfig {
    * bound, the queue is unbounded (as go-sharenote and sharenotelib).
    */
   readonly maxQueue?: number;
-  /** Furthest `expiration` ahead the rig accepts, in seconds; further is refused `over-limit`. Default unbounded. */
+  /**
+   * Furthest `expiration` ahead the rig accepts, in seconds; further is refused `over-limit` (SNP-08 §Expiration).
+   * Absent, 0 or less: no bound, any expiration (as go-sharenote and sharenotelib).
+   */
   readonly maxAhead?: number;
   /** Where the rig keeps its asks; absent ⇒ a fresh {@link MemoryRigStore}. */
   readonly store?: RigStore;
@@ -208,7 +211,8 @@ export class Rig {
     if (!this.cfg.algorithms.includes(g)) return refuse("unsupported-algorithm");
     const resolved = { ...p.ask, g, z: p.ask.z ?? parseZBit(this.cfg.defaultZ)!, identity: p.ask.identity ?? r.pubkey };
     if (a?.ask && (resolved.b !== a.ask.b || resolved.g !== a.ask.g || resolved.identity !== a.ask.identity)) return refuse("immutable");
-    if (this.cfg.maxAhead !== undefined && resolved.expiration - now > this.cfg.maxAhead) return refuse("over-limit");
+    const ahead = this.cfg.maxAhead ?? 0;
+    if (ahead > 0 && resolved.expiration - now > ahead) return refuse("over-limit");
 
     let held = a;
     if (!held) {

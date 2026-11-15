@@ -621,3 +621,20 @@ describe("R3-A-15 queue bounds", () => {
     }
   });
 });
+
+// R4-A-07: a rig with no expiration bound set (absent, 0 or less) accepts any expiration; one with a bound refuses past
+// it with over-limit (SNP-08 §Expiration), as go and py.
+describe("R4-A-07 expiration bounds", () => {
+  it("replays ahead_bounds; absent, 0 and -1 are no bound", () => {
+    expect(V.ahead_bounds.length).toBe(3);
+    for (const c of V.ahead_bounds) {
+      const rig = new Rig({ owners: c.rig.owners, algorithms: c.rig.algorithms, defaultZ: c.rig.default_z, ...(c.rig.max_ahead != null ? { maxAhead: c.rig.max_ahead } : {}) });
+      for (const s of c.steps) expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(s.expect);
+    }
+    const u = V.ahead_bounds[0];
+    for (const maxAhead of [undefined, 0, -1]) {
+      const rig = new Rig({ owners: u.rig.owners, algorithms: u.rig.algorithms, defaultZ: u.rig.default_z, ...(maxAhead !== undefined ? { maxAhead } : {}) });
+      for (const s of u.steps) for (const st of rig.ask(s.input.rumor, s.input.now)) expect(st.state, `${maxAhead}: ${s.case}`).not.toBe("refused");
+    }
+  });
+});

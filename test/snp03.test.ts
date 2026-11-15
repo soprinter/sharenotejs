@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { MAX_RELAYS, validRelays } from "../src/snp03/index.js";
+import { MAX_RELAYS, RelayListError, checkRelays, validRelays } from "../src/snp03/index.js";
+import { snp03 } from "../src/index.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
 import {
   KIND_DELETION,
@@ -382,5 +383,39 @@ describe("R3-A-03 pay relays", () => {
     const eight = parsePay(edge("pay: 8 relays, the most"));
     expect(eight.ok && eight.value.relays.length).toBe(8);
     expect(parsePay(edge("pay: 9 relays"))).toEqual({ ok: false, reason: "relay" });
+  });
+});
+
+// R4-A-09: checkRelays throws why a list is refused (as go's CheckRelays and py's check_relays); validRelays stays the
+// yes-or-no check.
+describe("R4-A-09 checkRelays", () => {
+  const rs = (n: number) => Array.from({ length: n }, (_, i) => `wss://r${i}.example`);
+  it("passes a list within the bound and throws RelayListError saying why otherwise", () => {
+    expect(snp03.checkRelays).toBe(checkRelays);
+    expect(() => checkRelays([])).not.toThrow();
+    expect(() => checkRelays(rs(8))).not.toThrow();
+    expect(() => checkRelays(rs(9))).toThrow(RelayListError);
+    expect(() => checkRelays(rs(9))).toThrow("9 relay tags, at most 8");
+    expect(() => checkRelays(["wss://a.example", "https://r.example"])).toThrow('relay "https://r.example" is not a wss:// URL');
+    expect(() => checkRelays(["WSS://r.example"])).toThrow(RelayListError);
+    try {
+      checkRelays(rs(9));
+    } catch (e) {
+      expect(e).toBeInstanceOf(TypeError);
+      expect((e as RelayListError).reason).toBe("relay");
+    }
+  });
+  it("agrees with validRelays", () => {
+    fc.assert(
+      fc.property(fc.array(fc.oneof(fc.constant("wss://r.example"), fc.constant("ws://r.example"), fc.string()), { maxLength: 12 }), (list) => {
+        let threw = false;
+        try {
+          checkRelays(list);
+        } catch {
+          threw = true;
+        }
+        expect(threw).toBe(!validRelays(list));
+      }),
+    );
   });
 });

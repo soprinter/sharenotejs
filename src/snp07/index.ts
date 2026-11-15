@@ -249,8 +249,11 @@ export function buildJob(t: Template, fields: JobFields, extranonce: Uint8Array)
 export interface ClientContext {
   /** The payout script of the `WorkRequest`. */
   readonly payoutScript: Uint8Array;
-  /** The NSP announcement version a template names, by event id; `undefined` when the client does not hold it. */
-  readonly announcement: (eventId: string) => Pick<Nsp, "fee"> | undefined;
+  /**
+   * The NSP announcement version the client accepted for the stream — the one it subscribed under, or a newer version
+   * it has since accepted: its event `id` and its `fee`. A template naming any other version is dropped (check 3).
+   */
+  readonly accepted: Pick<Nsp, "fee"> & { readonly id: string };
   /** The tip the client knows from `ChainEvents`, display order (64 lowercase hex). */
   readonly tip: string;
 }
@@ -263,12 +266,13 @@ export interface Dropped {
 
 /**
  * The client checks, in order (SNP-07 §Client checks):
- * 1. it is well-formed — every field has its size (32-byte hashes, branches ≤ 30, extra-nonce 4–16 bytes), and the
- *    assembled coinbase (any commitment, any extra-nonce) parses as in SNP-02 §Commitment with the commitment and
+ * 1. it is well-formed — every field has its size (32-byte hashes, branches ≤ 30, extra-nonce 4–16 bytes), `bits`
+ *    encodes a target above zero ({@link bitsToTarget}: not negative, not past 256 bits, not 0), and the assembled coinbase (any commitment, any extra-nonce) parses as in SNP-02 §Commitment with the commitment and
  *    the extra-nonce inside the first input's script;
  * 2. `FA BE 6D 6D` occurs only in the commitment — once in the whole coinbase, inside the first input's script —
  *    with `tree_size = 2^len(aux_branch)` and `slot` the z-chain's slot for `merkle_nonce`;
- * 3. the outputs pay as the NSP must, against the announcement version the template names: every non-zero output
+ * 3. the template names the version the client accepted (`ctx.accepted.id`, else `version`, whatever it pays), and
+ *    the outputs pay as the NSP must against it: every non-zero output
  *    pays `payout_script`, except at most one — the NSP output, no NSP script needed — worth at most `fee` ppm of the
  *    sum of all outputs;
  * 4. `prev_block` is the client's tip (`ChainEvents` ids are display order: compared after byte-reversing).
@@ -280,6 +284,7 @@ export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefi
   if (!is32(t.prevBlock) || !t.coinbaseBranch.every(is32) || !t.auxBranch.every(is32)) return drop(1, "hash-size");
   if (t.coinbaseBranch.length > MAX_BRANCH || t.auxBranch.length > MAX_BRANCH) return drop(1, "branch-length");
   if (!Number.isInteger(t.extranonceSize) || t.extranonceSize < 4 || t.extranonceSize > 16) return drop(1, "extranonce-size");
+  if (!hasTarget(t.bits)) return drop(1, "bits");
   const probe = concatBytes(MARKER, new Uint8Array(COMMITMENT_SIZE - MARKER.length));
   const coinbase = assembleCoinbase(t, probe, new Uint8Array(t.extranonceSize));
   const cb = parseCoinbase(coinbase);
@@ -294,8 +299,8 @@ export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefi
   if (t.treeSize !== 2 ** h) return drop(2, "tree-size");
   if (t.slot !== slot(t.merkleNonce, h)) return drop(2, "slot");
 
-  const ann = ctx.announcement(t.announcement);
-  if (!ann) return drop(3, "announcement");
+  if (t.announcement !== ctx.accepted.id) return drop(3, "version");
+  const ann = ctx.accepted;
   const total = cb.outputs.reduce((s, o) => s + o.value, 0n);
   const payout = toHex(ctx.payoutScript);
   const others = cb.outputs.filter((o) => o.value > 0n && toHex(o.script) !== payout);
@@ -314,6 +319,15 @@ function firstScriptRange(cb: Uint8Array): { start: number; end: number } {
 }
 
 // ---------------------------------------------------------------------------------------------- blocks and tips
+
+/** Whether compact `bits` encode a target above zero: {@link bitsToTarget} neither throws nor gives 0. */
+function hasTarget(bits: number): boolean {
+  try {
+    return bitsToTarget(bits) > 0n;
+  } catch {
+    return false;
+  }
+}
 
 /** The parent target of compact `bits`; throws on a negative or overflowing encoding. */
 export function bitsToTarget(bits: number): bigint {

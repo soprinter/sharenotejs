@@ -319,14 +319,21 @@ export class OrderBook {
     return [this.status(e, now)];
   }
 
-  /** One note mined for an order being mined (its record, bytes or lowercase hex); with `count` notes it is `done`. Publish each note to the order's relays as `kind:1723` too. */
+  /**
+   * One note mined for an order being mined (its record, bytes or lowercase hex): its status lists only that note,
+   * `from` its index; with `count` notes it is `done`, and the done status lists every note (SNP-06 §Statuses).
+   * Publish each note to the order's relays as `kind:1723` too. A status not yet sent may be replaced by a later one
+   * in the same state with `mergeStatus`.
+   */
   mined(id: string, record: Uint8Array | string, now: number): ProviderMessage[] {
     const e = this.orders.get(id);
     if (!e || e.state !== "mining") return [];
     e.notes.push(typeof record === "string" ? record : toHex(record));
     if (e.notes.length >= e.order!.count) return [this.end(e, "done", now)];
     this.save(e);
-    return [this.status(e, now)];
+    const from = e.notes.length - 1;
+    const s: Status = { order: e.id, state: e.state, notes: e.notes.slice(from), ...(from ? { from } : {}) };
+    return [{ type: "status", status: s, createdAt: now }];
   }
 
   /** Ends a taken order that is not ended: `failed` with `stopped` (its operator stopped it) or `unavailable` (it can no longer mine it). */

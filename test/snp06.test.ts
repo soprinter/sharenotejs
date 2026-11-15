@@ -40,6 +40,9 @@ import {
   MemoryProviderStore,
   MemoryReceived,
   invoiceExpiry,
+  mergeStatus,
+  statusEnd,
+  StatusMergeError,
 } from "../src/snp06/index.js";
 import { NOW, bolt11, SK, pk, pkBytes, vector } from "./helpers.js";
 
@@ -63,7 +66,7 @@ const order: Order = (() => {
 /** A provider message as the vectors write it. */
 function compact(m: ProviderMessage): Record<string, unknown> {
   if (m.type === "quote") return { kind: KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
-  return { kind: KIND_STATUS, e: m.status.order, state: m.status.state, notes: [...m.status.notes], ...(m.status.reason ? { reason: m.status.reason } : {}) };
+  return { kind: KIND_STATUS, e: m.status.order, state: m.status.state, notes: [...m.status.notes], ...(m.status.from ? { from: m.status.from } : {}), ...(m.status.reason ? { reason: m.status.reason } : {}) };
 }
 
 /** A delivery outcome as the vectors write it. */
@@ -183,7 +186,7 @@ describe("snp06 vectors", () => {
         got = { state: c.phase };
       } else {
         const r = c.status(i.rumor);
-        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}) };
+        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
       }
       expect(got, st.case).toEqual(st.expect);
     }
@@ -215,7 +218,7 @@ describe("snp06 vectors", () => {
         got = { state: c.phase };
       } else {
         const r = c.status(i.rumor);
-        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}) };
+        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
       }
       expect(got, st.case).toEqual(st.expect);
     }
@@ -507,5 +510,72 @@ describe("R3-A-09 terms of the order's version", () => {
     }
     for (const bad of [{ ...MAIN, version: undefined }, { ...MAIN, address: undefined }, { ...MAIN, address: `${order.service}x` }])
       expect(() => new Customer({ order, orderId: V.order_id, terms: bad, ledger: new DeliveryLedger(), network: "lnbc" })).toThrow(TermsVersionError);
+  });
+});
+
+// R4-B-04: a status that is not final lists only the notes not yet listed (from); final statuses and answers list every
+// note; the customer holds notes by index and a status past them is a gap that applies nothing and asks for a resend.
+describe("R4-B-04 status deltas", () => {
+  const notes: string[] = V.delivered.map((d: { record: string }) => d.record);
+  it("the provider lists only the note mined; done and an answer list every note", async () => {
+    const book = new OrderBook({ pubkey: P, services: SERVICES, quoteTtl: 600 });
+    const free = orderRumor({ ...order, service: `31724:${P}:free`, version: V.announcement_free.id, count: 3, expiration: NOW + 600 }, O.pubkey, NOW);
+    await book.receive(free, NOW, () => undefined);
+    book.start(free.id, NOW + 1);
+    const a = book.mined(free.id, notes[0]!, NOW + 2).map(compact);
+    const b = book.mined(free.id, notes[1]!, NOW + 3).map(compact);
+    const c = book.mined(free.id, notes[2]!, NOW + 4).map(compact);
+    expect(a).toEqual([{ kind: KIND_STATUS, e: free.id, state: "mining", notes: [notes[0]] }]);
+    expect(b).toEqual([{ kind: KIND_STATUS, e: free.id, state: "mining", notes: [notes[1]], from: 1 }]);
+    expect(c).toEqual([{ kind: KIND_STATUS, e: free.id, state: "done", notes }]);
+    expect((await book.receive(free, NOW + 5, () => undefined)).map(compact)).toEqual(c);
+  });
+
+  it("the customer holds notes by index; a gap applies nothing, across a restart", () => {
+    const received = new MemoryReceived();
+    const checked = new MemoryChecked();
+    const phases = new MemoryPhases();
+    const open = () => new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(undefined, { received, checked }), network: "lnbc", store: phases });
+    const st = (state: "mining" | "done", from: number, ns: string[]) => makeRumor(statusTemplate({ order: V.order_id, state, notes: ns, ...(from ? { from } : {}) }, NOW), P);
+    expect(open().status(st("mining", 0, [notes[0]!]))?.resend).toBeUndefined();
+    expect(open().held).toBe(1);
+    const gap = open().status(st("mining", 2, [notes[2]!]));
+    expect(gap).toEqual({ phase: "mining", notes: [], resend: true });
+    expect(open().held).toBe(1);
+    expect(open().counted().length).toBe(1);
+    const c = open();
+    expect(c.status(st("mining", 1, [notes[1]!, notes[2]!]))?.resend).toBeUndefined();
+    expect(c.held).toBe(3);
+    expect(open().held).toBe(3);
+  });
+
+  it("each part carries the from of its own first note; a final status or first part with another from is not valid", () => {
+    const s = { order: V.order_id, state: "mining" as const, notes, from: 5 };
+    const one = statusRumors(s, P, NOW);
+    const parts = statusRumors(s, P, NOW, JSON.stringify(one[0]).length - 100);
+    expect(parts.length).toBeGreaterThan(1);
+    let want = 5;
+    for (const r of parts) {
+      const p = parseStatus(r)!;
+      expect(p.from ?? 0).toBe(want);
+      want = statusEnd(p);
+    }
+    expect(want).toBe(5 + notes.length);
+    const t = (tags: string[][]) => ({ kind: KIND_STATUS, tags: [["e", V.order_id], ...tags] });
+    expect(parseStatus(t([["state", "done"], ["note", notes[1]!], ["from", "1"]]))).toBeUndefined();
+    expect(parseStatus(t([["state", "failed"], ["reason", "stopped"], ["from", "2"]]))).toBeUndefined();
+    expect(parseStatus(t([["state", "done"], ["note", notes[1]!], ["from", "1"], ["part", "1", "2"]]))).toBeUndefined();
+    expect(parseStatus(t([["state", "done"], ["note", notes[1]!], ["from", "1"], ["part", "2", "2"]]))?.from).toBe(1);
+  });
+
+  it("mergeStatus replaces an unsent status by a later one listing every note either lists", () => {
+    const a = { order: "o", state: "mining" as const, notes: ["aa", "bb"], from: 3 };
+    const b = { order: "o", state: "mining" as const, notes: ["cc"], from: 5 };
+    expect(mergeStatus(a, b)).toEqual({ order: "o", state: "mining", notes: ["aa", "bb", "cc"], from: 3 });
+    expect(mergeStatus(b, a)).toEqual({ order: "o", state: "mining", notes: ["aa", "bb", "cc"], from: 3 });
+    expect(mergeStatus(a, { order: "o", state: "mining", notes: ["00", "11", "22", "aa", "bb", "cc"] })).toEqual({ order: "o", state: "mining", notes: ["00", "11", "22", "aa", "bb", "cc"] });
+    expect(() => mergeStatus(a, { order: "o", state: "mining", notes: ["ee"], from: 6 })).toThrow(StatusMergeError);
+    expect(() => mergeStatus(a, { ...b, order: "p" })).toThrow(StatusMergeError);
+    expect(() => mergeStatus(a, { order: "o", state: "queued", notes: [], from: 5 })).toThrow(StatusMergeError);
   });
 });

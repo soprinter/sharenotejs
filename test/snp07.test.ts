@@ -58,7 +58,7 @@ function template(j: any): Template {
 const T = template(V.template);
 const ctx: ClientContext = {
   payoutScript: fromHex(V.payout_script),
-  announcement: (id) => (id === V.template.announcement ? { fee: V.announcement_fee_ppm } : undefined),
+  accepted: { id: V.accepted_announcement, fee: V.announcement_fee_ppm },
   tip: V.tip, // display order, as ChainEvents gives it
 };
 const J = V.job;
@@ -75,6 +75,20 @@ describe("snp07 vectors", () => {
 
   it.each<{ case: string; check: number; template: unknown }>(V.dropped)("dropped: $case (check $check)", (c) => {
     expect(checkTemplate(template(c.template), ctx)?.check).toBe(c.check);
+  });
+
+  // R4-C-10: check 3 against the version the client accepted for the stream, never another one the template names
+  it.each<{ case: string; accepted: string; fee_ppm: number; template: unknown; check: number | null }>(V.versions)("R4-C-10 versions: $case", (c) => {
+    const got = checkTemplate(template(c.template), { ...ctx, accepted: { id: c.accepted, fee: c.fee_ppm } });
+    expect(got?.check ?? null).toBe(c.check);
+    if (c.check === 3 && (c.template as { announcement: string }).announcement !== c.accepted) expect(got?.reason).toBe("version");
+  });
+
+  // R4-A-08: bits that encode no target fail check 1, so no template with them reaches shareTarget or classifyHeader
+  it("R4-A-08: bits with no target are dropped at check 1", () => {
+    const bits = V.dropped.filter((c: { check: number }) => c.check === 1);
+    expect(bits).toHaveLength(5);
+    for (const c of bits) expect(checkTemplate(template(c.template), ctx)).toEqual({ check: 1, reason: "bits" });
   });
 
   it("the job rebuilds from the template", () => {
@@ -118,7 +132,7 @@ describe("snp07 client checks", () => {
     ["a marker in an output script", withTail([[5000000000n, concatBytes(MARKER, PAY)]]), 2, "marker"],
     ["tree size 1 with a branch", { ...T, treeSize: 1 }, 2, "tree-size"],
     ["two NSP outputs", withTail([[4900000000n, PAY], [50000000n, NSP], [50000000n, NSP]]), 3, "outputs"],
-    ["an unknown announcement version", { ...T, announcement: "ff".repeat(32) }, 3, "announcement"],
+    ["another announcement version than the accepted one", { ...T, announcement: "ff".repeat(32) }, 3, "version"],
     ["a stale previous block", { ...T, prevBlock: new Uint8Array(32) }, 4, "stale"],
   ])("drops %s (check %d, %s)", (_n, t, check, reason) => {
     expect(checkTemplate(t, ctx)).toEqual({ check, reason });
@@ -131,7 +145,7 @@ describe("snp07 client checks", () => {
   });
 
   it("without a fee the NSP gets nothing", () => {
-    const noFee = { ...ctx, announcement: () => ({}) };
+    const noFee = { ...ctx, accepted: { id: V.accepted_announcement } };
     expect(checkTemplate(T, noFee)).toEqual({ check: 3, reason: "fee" });
     expect(checkTemplate(withTail([[5000000000n, PAY]]), noFee)).toBeUndefined();
   });

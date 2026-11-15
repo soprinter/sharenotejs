@@ -55,6 +55,26 @@ export function validRelays(relays: readonly string[]): boolean {
   return relays.length <= MAX_RELAYS && relays.every(isWssUrl);
 }
 
+/** A relay list {@link checkRelays} refuses: `reason` is `"relay"`, the message says why. */
+export class RelayListError extends TypeError {
+  readonly reason = "relay" as const;
+  constructor(message: string) {
+    super(`snp03: ${message}`);
+    this.name = "RelayListError";
+  }
+}
+
+/**
+ * Checks a relay list as the `relay` tags of a pay announcement (and of an SNP-04 offer or an SNP-06 order) are
+ * bounded: at most {@link MAX_RELAYS}, each a `wss://` URL. Throws {@link RelayListError} saying why — too many, or
+ * which relay is not a `wss://` URL. An event whose list breaks it is not valid: refuse it, never truncate the list.
+ * {@link validRelays} is the same check as a yes or no.
+ */
+export function checkRelays(relays: readonly string[]): void {
+  if (relays.length > MAX_RELAYS) throw new RelayListError(`${relays.length} relay tags, at most ${MAX_RELAYS}`);
+  for (const r of relays) if (!isWssUrl(r)) throw new RelayListError(`relay ${JSON.stringify(r)} is not a wss:// URL`);
+}
+
 /** Whether `s` names a chain: its genesis block id, 64 lowercase hex characters. */
 export function isChainId(s: string): boolean {
   return isLowerHexOf(s, 32);
