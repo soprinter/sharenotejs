@@ -33,8 +33,13 @@ import {
   statusTemplate,
   termsOf,
   validateOrder,
+  MemoryChecked,
+  MemoryPhases,
+  MemoryProviderStore,
+  MemoryReceived,
+  invoiceExpiry,
 } from "../src/snp06/index.js";
-import { NOW, SK, pk, pkBytes, vector } from "./helpers.js";
+import { NOW, bolt11, SK, pk, pkBytes, vector } from "./helpers.js";
 
 const V = vector("snp06.json");
 const terms = (ev: unknown): Terms => {
@@ -93,6 +98,44 @@ describe("snp06 vectors", () => {
     }
   });
 
+  it("provider_script: a book restarted from its store after every step answers the same", async () => {
+    const s = V.provider_script;
+    const store = new MemoryProviderStore();
+    const make = () => new OrderBook({ pubkey: P, services: SERVICES, maxOpen: s.max_open, quoteTtl: s.quote_ttl, store });
+    for (const st of s.steps) {
+      const book = make();
+      const i = st.input;
+      let got: ProviderMessage[] = [];
+      if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
+      else if (i.kind === "paid") got = book.paid(i.order, i.now);
+      else if (i.kind === "start") got = book.start(i.order, i.now);
+      else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
+      else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
+      else if (i.kind === "tick") got = book.expire(i.now);
+      else book.forget(i.now);
+      expect(got.map(compact), st.case).toEqual(st.expect);
+      expect(make().entries(), st.case).toEqual(book.entries());
+    }
+  });
+
+  it.each<{ case: string; invoice: string; now: number; quote_ttl: number; expiry: number | null; ok: boolean }>(V.provider_invoices)(
+    "provider invoice: $case → $ok",
+    async (c) => {
+      expect(invoiceExpiry(c.invoice) ?? null).toBe(c.expiry);
+      const book = new OrderBook({ pubkey: P, services: SERVICES, quoteTtl: c.quote_ttl });
+      const r = orderRumor({ ...order, expiration: c.now + 3600 }, O.pubkey, c.now);
+      const got = await book.receive(r, c.now, () => c.invoice).then(
+        (m) => m,
+        (e: unknown) => e,
+      );
+      if (c.ok) expect((got as ProviderMessage[]).map(compact)).toEqual([{ kind: KIND_QUOTE, e: r.id, invoice: c.invoice, expiration: c.now + c.quote_ttl }]);
+      else {
+        expect(got).toBeInstanceOf(IssueError);
+        expect(book.get(r.id)).toBeUndefined();
+      }
+    },
+  );
+
   it.each<{ case: string; quote: Rumor; announcement: unknown; now: number; network: string; margin: number; paid_before: boolean; expect: { pay: boolean; reason: string | null } }>(V.quotes)(
     "quote: $case",
     (c) => {
@@ -131,6 +174,38 @@ describe("snp06 vectors", () => {
       expect(got, st.case).toEqual(st.expect);
     }
     expect(customers.get("O")!.counted().length).toBe(3);
+  });
+
+  it("customer_script: customers and a ledger restarted from their stores after every step answer the same", () => {
+    const s = V.customer_script;
+    const received = new MemoryReceived();
+    const checked = new MemoryChecked();
+    const phases = new MemoryPhases();
+    const orders = new Map<string, { order: Order; id: string }>();
+    for (const [name, r] of Object.entries(s.orders as Record<string, Rumor>)) {
+      const p = parseOrder(r);
+      if (!p.ok) throw new Error(p.error);
+      orders.set(name, { order: p.order, id: eventId(r) });
+    }
+    for (const st of s.steps) {
+      const ledger = new DeliveryLedger(undefined, { received, checked });
+      const o = orders.get(st.order)!;
+      const c = new Customer({ order: o.order, orderId: o.id, terms: MAIN, ledger, network: s.network, margin: s.margin, store: phases });
+      const i = st.input;
+      let got: unknown;
+      if (i.kind === "quote") {
+        const q = c.quote(i.rumor, i.now);
+        got = { pay: q.pay, state: c.phase, ...(q.pay ? {} : { reason: q.reason }) };
+      } else if (i.kind === "paid") {
+        c.paid();
+        got = { state: c.phase };
+      } else {
+        const r = c.status(i.rumor);
+        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}) };
+      }
+      expect(got, st.case).toEqual(st.expect);
+    }
+    expect(new DeliveryLedger(undefined, { received, checked }).counted(orders.get("O")!.id).length).toBe(3);
   });
 
   it("delivered notes pass and count; rejected notes fail their check", () => {
@@ -235,18 +310,18 @@ describe("snp06 orders", () => {
 
 describe("snp06 quotes", () => {
   it("templates round-trip; invoices read from the HRP", () => {
-    const q = { order: V.order_id, invoice: "lnbc10n1qqq", expiration: NOW + 600 };
+    const q = { order: V.order_id, invoice: bolt11(), expiration: NOW + 600 };
     expect(parseQuote(quoteTemplate(q, NOW))).toEqual(q);
     expect(() => quoteTemplate({ ...q, invoice: "" }, NOW)).toThrow(TypeError);
     expect(parseQuote({ kind: KIND_STATUS, tags: quoteTemplate(q, NOW).tags })).toBeUndefined();
-    expect(invoiceMsat("lnbc10n1qqq", "lnbc")).toBe(1000n);
+    expect(invoiceMsat(bolt11(), "lnbc")).toBe(1000n);
     expect(invoiceMsat("LNTBS25U1QQQ", "lntbs")).toBe(2_500_000n);
-    expect(invoiceMsat("lnbc10n1qqq", "bc")).toBeUndefined();
+    expect(invoiceMsat(bolt11(), "bc")).toBeUndefined();
     expect(invoiceMsat("lnbc10n", "lnbc")).toBeUndefined();
   });
 
   it("the default margin is 60 s", () => {
-    const q = makeRumor(quoteTemplate({ order: V.order_id, invoice: "lnbc10n1qqq", expiration: NOW + 60 }, NOW), P);
+    const q = makeRumor(quoteTemplate({ order: V.order_id, invoice: bolt11("lnbc10n", NOW, 60), expiration: NOW + 60 }, NOW), P);
     const c = { quote: q, order, orderId: V.order_id, terms: MAIN, network: "lnbc", paidBefore: false };
     expect(checkQuote({ ...c, now: NOW })).toEqual({ pay: false, reason: "expiring" });
     expect(checkQuote({ ...c, now: NOW - 1 })).toMatchObject({ pay: true });
@@ -285,14 +360,15 @@ describe("snp06 order book", () => {
   it("refuses a bad config", () => {
     expect(() => new OrderBook({ ...cfg, pubkey: "x" })).toThrow(TypeError);
     expect(() => new OrderBook({ ...cfg, quoteTtl: -1 })).toThrow(TypeError);
+    expect(() => new OrderBook({ ...cfg, quoteTtl: 0 })).toThrow(TypeError);
   });
 
   it("an issuer without an invoice leaves the order unheld; one that throws carries the messages so far", async () => {
     const book = new OrderBook(cfg);
     expect(await book.receive(O, NOW, () => undefined)).toEqual([]);
     expect(book.get(V.order_id)).toBeUndefined();
-    await book.receive(O, NOW, async () => "lnbc10n1qqq");
-    expect(book.get(V.order_id)).toMatchObject({ taken: true, quote: { invoice: "lnbc10n1qqq", expiration: NOW + 600 }, paid: false });
+    await book.receive(O, NOW, async () => bolt11());
+    expect(book.get(V.order_id)).toMatchObject({ taken: true, quote: { invoice: bolt11(), expiration: NOW + 600 }, paid: false });
     const other = makeRumor({ ...O, created_at: NOW + 1 }, O.pubkey);
     const err = await book.receive(other, NOW + 600, () => {
       throw new Error("wallet down");
@@ -304,7 +380,7 @@ describe("snp06 order book", () => {
   it("concurrent receives of one order make one order", async () => {
     const book = new OrderBook(cfg);
     let n = 0;
-    const issue = async () => `lnbc10n1q${n++}`;
+    const issue = async () => bolt11("lnbc10n", NOW, 600, "qpzry"[n++ % 5]);
     const [a, b] = await Promise.all([book.receive(O, NOW, issue), book.receive(O, NOW, issue)]);
     expect(a.map(compact)).toEqual(b.map(compact));
     expect(book.open()).toBe(1);
@@ -312,8 +388,8 @@ describe("snp06 order book", () => {
 
   it("a resent quote keeps its rumor; a stop needs a taken order and a stop reason", async () => {
     const book = new OrderBook(cfg);
-    const [q1] = await book.receive(O, NOW, () => "lnbc10n1qqq");
-    const [q2] = await book.receive(O, NOW + 5, () => "lnbc10n1other");
+    const [q1] = await book.receive(O, NOW, () => bolt11());
+    const [q2] = await book.receive(O, NOW + 5, () => bolt11("lnbc10n", NOW, 600, "z"));
     expect(makeRumor(messageTemplate(q2!), P).id).toBe(makeRumor(messageTemplate(q1!), P).id);
     expect(book.stop(V.order_id, "busy" as never, NOW + 6)).toEqual([]);
     expect(book.stop("00".repeat(32), "stopped", NOW + 6)).toEqual([]);
@@ -327,7 +403,7 @@ describe("snp06 order book", () => {
 
   it("mined takes bytes too", async () => {
     const book = new OrderBook(cfg);
-    const free = orderRumor({ ...order, service: `31724:${P}:free`, version: V.announcement_free.id, count: 1 }, O.pubkey, NOW);
+    const free = orderRumor({ ...order, service: `31724:${P}:free`, version: V.announcement_free.id, count: 1, expiration: NOW + 600 }, O.pubkey, NOW);
     await book.receive(free, NOW, () => undefined);
     book.start(free.id, NOW + 1);
     const done = book.mined(free.id, fromHex(V.delivered[0].record), NOW + 2);

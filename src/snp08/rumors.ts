@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { isDecimal, isLowerHex, isLowerHexOf } from "../bytes.js";
+import { isDecimal, isLowerHex, isLowerHexOf, parseNumber } from "../bytes.js";
 import { type EventTemplate, type Tag, isWssUrl, isXOnlyHex, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, isAlgorithmId, parseZBit } from "../snp01/index.js";
 
@@ -21,10 +21,11 @@ export const MAX_EXPIRATION = Number.MAX_SAFE_INTEGER;
 
 /** An `expiration` tag value: unix seconds as a decimal without leading zeros, at most {@link MAX_EXPIRATION}; else undefined. */
 export function parseExpiration(s: string | undefined): number | undefined {
-  if (s === undefined || !isDecimal(s)) return undefined;
-  const n = Number(s);
-  return n <= MAX_EXPIRATION ? n : undefined; // a decimal above 2^53 − 1 reads as at least 2^53
+  return parseNumber(s);
 }
+
+/** The longest binding an ask may carry, in bytes: a record's binding length is a u16 (SNP-01). */
+export const MAX_ASK_BINDING = 65_535;
 
 /** An ask's tags (SNP-08 §The ask). */
 export interface Ask {
@@ -32,7 +33,7 @@ export interface Ask {
   readonly d: string;
   /** Unix seconds at which the ask ends. */
   readonly expiration: number;
-  /** The binding, lowercase hex. */
+  /** The binding, lowercase hex of even length, at most {@link MAX_ASK_BINDING} bytes; empty for unbound notes. */
   readonly b: string;
   readonly relays: readonly string[];
   /** Total work wanted. */
@@ -43,11 +44,9 @@ export interface Ask {
   readonly g?: string;
   /** The key the notes credit (x-only hex). */
   readonly identity?: string;
-  /** Order among the owner's own asks, higher first; default 0. */
+  /** Order among the owner's own asks, higher first: 0 to 2^53 − 1; default 0. */
   readonly priority: number;
 }
-
-const INTEGER = /^-?(?:0|[1-9][0-9]*)$/;
 
 /** The unsigned ask rumor template. Throws on a field the ask cannot carry. */
 export function askTemplate(a: Ask, createdAt: number): EventTemplate {
@@ -85,7 +84,7 @@ export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask
   if (typeof d !== "string" || !isLowerHexOf(d, 32)) return bad;
   const expiration = parseExpiration(exp ?? undefined);
   if (expiration === undefined) return bad;
-  if (typeof b !== "string" || !isLowerHex(b)) return bad;
+  if (typeof b !== "string" || !isLowerHex(b) || b.length > 2 * MAX_ASK_BINDING) return bad;
   const relays = tagsNamed(r.tags, "relay").map((t) => t[0] ?? "");
   if (!relays.every(isWssUrl)) return bad;
   const [want, z, g, identity, priority] = ["want", "z", "g", "identity", "priority"].map(one);
@@ -96,7 +95,8 @@ export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask
   if (z !== undefined && !zZ) return bad;
   if (g !== undefined && !isAlgorithmId(g)) return bad;
   if (identity !== undefined && !isXOnlyHex(identity)) return bad;
-  if (priority !== undefined && (!INTEGER.test(priority) || !Number.isSafeInteger(Number(priority)))) return bad;
+  const prio = priority === undefined ? 0 : parseNumber(priority);
+  if (prio === undefined) return bad;
   return {
     ok: true,
     ask: {
@@ -108,7 +108,7 @@ export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask
       ...(zZ ? { z: zZ } : {}),
       ...(g !== undefined ? { g } : {}),
       ...(identity !== undefined ? { identity } : {}),
-      priority: priority === undefined ? 0 : Number(priority),
+      priority: prio,
     },
   };
 }
@@ -202,13 +202,13 @@ export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusE
   if (live && (!isAlgorithmId(g!) || !parseZBit(z!))) return undefined;
   const queue = one("queue");
   if ((queue !== undefined) !== (state === "queued")) return undefined;
-  if (queue !== undefined && (!/^[1-9][0-9]*$/.test(queue) || Number(queue) > 2 ** 31)) return undefined;
+  if (queue !== undefined && parseNumber(queue, 1) === undefined) return undefined;
   const progress = all("progress")[0];
   let p: StatusExtras["progress"];
   if (progress) {
     const [notes, zs] = progress;
     const pz = parseZBit(zs ?? "");
-    if (notes === undefined || !/^[1-9][0-9]*$/.test(notes) || !Number.isSafeInteger(Number(notes)) || !pz) return undefined;
+    if (parseNumber(notes, 1) === undefined || !pz) return undefined;
     p = { notes: Number(notes), zbit: pz };
   }
   const rateTags = all("rate");
@@ -256,8 +256,9 @@ export function parseReportRequest(r: { kind: number; tags: Tag[] }): ReportRequ
   const every = tagsNamed(r.tags, "every");
   const expiration = exp.length === 1 ? parseExpiration(exp[0]![0]) : undefined;
   if (expiration === undefined || every.length > 1) return undefined;
-  if (every.length === 1 && (!isDecimal(every[0]![0] ?? "") || Number(every[0]![0]) < MIN_EVERY)) return undefined;
-  return { expiration, ...(every.length === 1 ? { every: Number(every[0]![0]) } : {}) };
+  const e = every.length === 1 ? parseNumber(every[0]![0], MIN_EVERY) : undefined;
+  if (every.length === 1 && e === undefined) return undefined;
+  return { expiration, ...(e !== undefined ? { every: e } : {}) };
 }
 
 /** One worker in a report. */
@@ -303,32 +304,45 @@ export function reportTemplates(r: Report, createdAt: number, maxWorkersPerPart?
   });
 }
 
-/** Reads one report rumor (or part `["part", i, n]`, 1 ≤ i ≤ n); `undefined` when it is not one. */
-export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { part?: { i: number; n: number } }) | undefined {
+/**
+ * Reads one report rumor (or part `["part", i, n]`, 1 ≤ i ≤ n); `undefined` when it is not one. Exactly one `e`,
+ * `workers`, `mining` and `queue`, at most one `d` and `part`; one `rate` per algorithm; numbers — `workers`,
+ * `queue`, last shares, `part` — at most 2^53 − 1, rates unbounded. `workers` equals the worker tags, or, in one of
+ * several parts, counts the workers of all parts (at least this part's).
+ */
+export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { workerCount: number; part?: { i: number; n: number } }) | undefined {
   if (r.kind !== KIND_REPORT) return undefined;
-  const e = tagsNamed(r.tags, "e");
-  const mining = tagsNamed(r.tags, "mining")[0]?.[0];
-  const queue = tagsNamed(r.tags, "queue")[0]?.[0];
-  if (e.length !== 1 || !isLowerHexOf(e[0]![0] ?? "", 32)) return undefined;
+  const all = (n: string) => tagsNamed(r.tags, n);
+  for (const n of ["e", "workers", "mining", "queue"]) if (all(n).length !== 1) return undefined;
+  if (all("d").length > 1 || all("part").length > 1) return undefined;
+  const e = all("e")[0]![0] ?? "";
+  const mining = all("mining")[0]![0];
+  const queue = parseNumber(all("queue")[0]![0]);
+  const count = parseNumber(all("workers")[0]![0]);
+  if (!isLowerHexOf(e, 32) || queue === undefined || count === undefined) return undefined;
   if (mining !== "ask" && mining !== "usual" && mining !== "standby") return undefined;
-  if (queue === undefined || !isDecimal(queue)) return undefined;
-  const rates = tagsNamed(r.tags, "rate").map(([algorithm, rate]) => ({ algorithm: algorithm ?? "", rate: rate ?? "" }));
-  const workers = tagsNamed(r.tags, "worker").map(([name, algorithm, rate, last]) => ({ name: name ?? "", algorithm: algorithm ?? "", rate: rate ?? "", last: last ?? "" }));
-  if (!rates.every((x) => isAlgorithmId(x.algorithm) && isDecimal(x.rate))) return undefined;
-  if (!workers.every((w) => w.name && isAlgorithmId(w.algorithm) && isDecimal(w.rate) && isDecimal(w.last))) return undefined;
-  const d = tagsNamed(r.tags, "d")[0]?.[0];
-  const parts = tagsNamed(r.tags, "part");
-  const part = parts[0];
-  if (parts.length > 1) return undefined;
-  if (part && !(/^[1-9][0-9]*$/.test(part[0] ?? "") && /^[1-9][0-9]*$/.test(part[1] ?? "") && Number(part[0]) <= Number(part[1]) && Number(part[1]) <= 2 ** 20))
-    return undefined; // 1 ≤ i ≤ n
+  const rates = all("rate").map(([algorithm, rate]) => ({ algorithm: algorithm ?? "", rate: rate ?? "" }));
+  if (!rates.every((x) => isAlgorithmId(x.algorithm) && isDecimal(x.rate)) || new Set(rates.map((x) => x.algorithm)).size !== rates.length) return undefined;
+  const workers = all("worker").map(([name, algorithm, rate, last]) => ({ name: name ?? "", algorithm: algorithm ?? "", rate: rate ?? "", last: parseNumber(last) }));
+  if (!workers.every((w) => w.name && isAlgorithmId(w.algorithm) && isDecimal(w.rate) && w.last !== undefined)) return undefined;
+  const d = all("d")[0]?.[0];
+  const p = all("part")[0];
+  let part: { i: number; n: number } | undefined;
+  if (p) {
+    const i = parseNumber(p[0], 1);
+    const n = parseNumber(p[1], 1);
+    if (i === undefined || n === undefined || i > n) return undefined; // 1 ≤ i ≤ n
+    part = { i, n };
+  }
+  if (part && part.n > 1 ? count < workers.length : count !== workers.length) return undefined;
   return {
-    e: e[0]![0]!,
+    e,
     rates: rates.map((x) => ({ algorithm: x.algorithm, rate: BigInt(x.rate) })),
-    workers: workers.map((w) => ({ name: w.name, algorithm: w.algorithm, rate: BigInt(w.rate), lastShare: Number(w.last) })),
+    workers: workers.map((w) => ({ name: w.name, algorithm: w.algorithm, rate: BigInt(w.rate), lastShare: w.last! })),
+    workerCount: count,
     mining,
     ...(d !== undefined ? { d } : {}),
-    queue: Number(queue),
-    ...(part ? { part: { i: Number(part[0]), n: Number(part[1]) } } : {}),
+    queue,
+    ...(part ? { part } : {}),
   };
 }

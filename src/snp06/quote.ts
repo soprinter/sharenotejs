@@ -13,7 +13,7 @@ export interface Quote {
   /** The order's id (`e`). */
   readonly order: string;
   readonly invoice: string;
-  /** Unix seconds; at most the invoice's own expiry. */
+  /** Unix seconds; the invoice's own expiry is at most this. */
   readonly expiration: number;
 }
 
@@ -46,6 +46,66 @@ export function invoiceMsat(invoice: string, network: string): bigint | undefine
   return hrpAmountMsat(hrp, network.slice(2));
 }
 
+const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+/** BOLT11 words: a 7-word timestamp, tagged fields, a 104-word signature. */
+const TIMESTAMP_WORDS = 7;
+const SIGNATURE_WORDS = 104;
+/** The `x` (expiry) field type, and the expiry without one, seconds. */
+const FIELD_X = 6;
+const DEFAULT_EXPIRY = 3600;
+
+function polymod(values: number[]): number {
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = (((chk & 0x1ffffff) << 5) ^ v) >>> 0;
+    for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk = (chk ^ GEN[i]!) >>> 0;
+  }
+  return chk;
+}
+
+function wordsValue(ws: readonly number[]): bigint {
+  let v = 0n;
+  for (const w of ws) v = (v << 5n) | BigInt(w);
+  return v;
+}
+
+/**
+ * A BOLT11 invoice's own expiry, Unix seconds (SNP-06 §Paying, step 1): its `timestamp` plus its first `x` field,
+ * 3600 seconds without one. `undefined` when it is not in form — mixed case, no separator, a bech32 checksum that
+ * fails, a data part shorter than the timestamp and the 104-word signature, or a tagged field overrunning the
+ * signature — or when the expiry is above 2^53 − 1. The signature itself is the wallet's and is not checked.
+ */
+export function invoiceExpiry(invoice: string): number | undefined {
+  const s = invoice.toUpperCase() === invoice ? invoice.toLowerCase() : invoice;
+  if (s.toLowerCase() !== s) return undefined;
+  const sep = s.lastIndexOf("1");
+  if (sep < 1) return undefined;
+  const hrp = s.slice(0, sep);
+  const words: number[] = [];
+  for (const c of s.slice(sep + 1)) {
+    const w = BECH32.indexOf(c);
+    if (w < 0) return undefined;
+    words.push(w);
+  }
+  if (words.length < TIMESTAMP_WORDS + SIGNATURE_WORDS + 6) return undefined;
+  const expand = [...hrp].map((c) => c.charCodeAt(0) >> 5).concat([0], [...hrp].map((c) => c.charCodeAt(0) & 31));
+  if (polymod([...expand, ...words]) !== 1) return undefined;
+  const data = words.slice(0, -6);
+  const end = data.length - SIGNATURE_WORDS;
+  let x: bigint | undefined;
+  for (let i = TIMESTAMP_WORDS; i < end; ) {
+    if (i + 3 > end) return undefined;
+    const n = data[i + 1]! * 32 + data[i + 2]!;
+    if (i + 3 + n > end) return undefined;
+    if (data[i] === FIELD_X && x === undefined) x = wordsValue(data.slice(i + 3, i + 3 + n));
+    i += 3 + n;
+  }
+  const at = wordsValue(data.slice(0, TIMESTAMP_WORDS)) + (x ?? BigInt(DEFAULT_EXPIRY));
+  return at <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(at) : undefined;
+}
+
 /** Why a customer does not pay a quote, in the order it checks (SNP-06 §Paying, step 2). */
 export type QuoteRefusal =
   /** Another author than the order's provider, another kind, or naming another order. */
@@ -56,7 +116,7 @@ export type QuoteRefusal =
   | "paid-before"
   /** Within the margin of, or past, its expiration. */
   | "expiring"
-  /** No amount, another network, or malformed. */
+  /** No amount, another network, not BOLT11 in form, or expiring after the quote. */
   | "invoice"
   /** Priced in a unit other than `sat` or `msat`. */
   | "unit"
@@ -85,7 +145,7 @@ export interface QuoteCheck {
 /**
  * Whether to pay a quote (SNP-06 §Paying, step 2): from the order's provider and naming the order; a valid quote; no
  * quote paid for the order before; not within `margin` seconds of its expiration or past it; an invoice with an
- * amount on `network`; and, when the terms price the order's algorithm, a price in `sat` or `msat` and an amount of
+ * amount on `network`, in form and expiring no later than the quote ({@link invoiceExpiry}); and, when the terms price the order's algorithm, a price in `sat` or `msat` and an amount of
  * at most the cap. The amount is read from the invoice's human-readable part.
  */
 export function checkQuote(c: QuoteCheck): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
@@ -98,6 +158,8 @@ export function checkQuote(c: QuoteCheck): { pay: true; quote: Quote } | { pay: 
   if (c.now + (c.margin ?? 60) >= q.expiration) return no("expiring");
   const msat = invoiceMsat(q.invoice, c.network);
   if (msat === undefined) return no("invoice");
+  const expiry = invoiceExpiry(q.invoice);
+  if (expiry === undefined || expiry > q.expiration) return no("invoice");
   const cap = orderCap(c.terms, c.order);
   if (cap) {
     if (cap.unit !== "sat" && cap.unit !== "msat") return no("unit");

@@ -70,6 +70,50 @@ describe("snp09 vectors", () => {
   });
 });
 
+describe("snp09 vectors: keyed calls and sessions", () => {
+  const header = (h: string): PriceList => {
+    const r = parsePriceHeader(h);
+    if (!r.ok) throw new Error(r.reason);
+    return r.value;
+  };
+
+  it("keyed calls in order on one spent-set, each by its caller proof", async () => {
+    const prices = header(V.keyed.price_header);
+    expect(prices.service.keyed).toBe(true);
+    const spent = new MemorySpentSet();
+    for (const c of V.keyed.calls) {
+      const call = { ...(c.auth !== "" ? { auth: c.auth } : {}), requestTarget: c.target, method: c.method, now: c.now, ...(c.body !== null ? { body: fromHex(c.body) } : {}) };
+      const r = await checkPayment({ notes: c.notes, prices, origin: ORIGIN, epochs: [7, 6], spent, call });
+      expect(r.ok ? [200, null, null] : [402, r.error, r.check], c.case).toEqual([c.status, c.error, c.check]);
+    }
+  });
+
+  it("a service with sessions: tokens issued, covering, expired, unknown", async () => {
+    const prices = header(V.sessions.price_header);
+    const spent = new MemorySpentSet();
+    const live = new Map<string, number>();
+    let n = 0;
+    const sessions: SessionStore = {
+      issue: (expiresAt) => {
+        const t = `t${n++}`;
+        live.set(t, expiresAt);
+        return t;
+      },
+      valid: (token, now) => (live.get(token) ?? -1) > now,
+    };
+    const issued: (string | undefined)[] = [];
+    for (const c of V.sessions.calls) {
+      const token: string | undefined = c.token_from !== null ? issued[c.token_from] : (c.token ?? undefined);
+      const a = await answerCall({ notes: c.notes, prices, origin: ORIGIN, epochs: [7, 6], spent, sessions, now: c.now, ...(token !== undefined ? { session: token } : {}) });
+      const session = a.status === 200 ? a.session : undefined;
+      issued.push(session);
+      const error = a.status === 402 ? (a.error ?? null) : null;
+      const covered = a.status === 200 && a.payment === undefined;
+      expect([a.status, error, session !== undefined, covered], c.case).toEqual([c.status, c.error, c.issued, c.covered]);
+    }
+  });
+});
+
 describe("snp09 price header", () => {
   const base = "g=sha256d;z=12z00;epoch=7;until=1731003600;period=3600;max=16";
   it("whitespace, repeated lines, unknown keys, order, optional fields", () => {
@@ -301,11 +345,14 @@ describe("snp09 epochs", () => {
 
   it("after data loss: refuses until h + 2, advertising h + 2", () => {
     const c = new EpochClock({ e0: E0, period: 3600 });
+    expect(c.recoveringFrom).toBeUndefined();
     c.lost(7);
+    expect(c.recoveringFrom).toBe(7);
     expect(c.accepted(1731000000)).toEqual([]);
     expect(c.advertised(1731000000)).toEqual({ epoch: 9, until: E0 + 10 * 3600 });
     expect(c.accepted(E0 + 8 * 3600)).toEqual([]);
     expect(c.accepted(E0 + 9 * 3600)).toEqual([9, 8]);
+    expect(c.recoveringFrom).toBeUndefined();
     expect(c.advertised(E0 + 9 * 3600)).toEqual({ epoch: 9, until: E0 + 10 * 3600 });
     expect(new EpochClock({ e0: E0, period: 3600, lostAfter: 7 }).accepted(1731000000)).toEqual([]);
     expect(() => new EpochClock({ e0: E0, period: 0 })).toThrow(RangeError);

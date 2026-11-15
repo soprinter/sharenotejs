@@ -7,7 +7,7 @@
 import { isDecimal, isLowerHex, isLowerHexOf } from "../bytes.js";
 import { type EventTemplate, type Rumor, type Tag, isWssUrl, isXOnlyHex, makeRumor, tagsNamed } from "../nostr.js";
 import { type ZBit, parseZBit, target, weight } from "../snp01/index.js";
-import { KIND_PROVIDER, type Price, type Provider } from "../snp03/index.js";
+import { DEFAULT_HORIZON, KIND_PROVIDER, type Price, type Provider } from "../snp03/index.js";
 
 /** The order kind: customer → provider. Every SNP-06 rumor travels as a NIP-59 gift wrap to the recipient's `kind:10050` inbox relays. */
 export const KIND_ORDER = 1724;
@@ -18,6 +18,8 @@ export const KIND_STATUS = 1731;
 
 /** Largest binding an order may ask for, in bytes. */
 export const MAX_BINDING = 1024;
+/** The most `relay` tags an order may carry (SNP-06 §The order, check 8). */
+export const MAX_RELAYS = 8;
 /** The largest `count` or `expiration`: 2^53 − 1, exact in every common integer type. */
 export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 
@@ -31,6 +33,7 @@ export const REFUSALS = [
   "invalid-identity",
   "invalid-binding",
   "invalid-relays",
+  "over-limit",
   "busy",
 ] as const;
 
@@ -152,14 +155,17 @@ export interface Terms {
   readonly max: number;
   /** The price per algorithm, when priced. */
   readonly prices: ReadonlyMap<string, Price>;
+  /** How far ahead of its receipt an order's `expiration` may be, seconds (SNP-03 `horizon`); absent ⇒ 86400. */
+  readonly horizon?: number;
 }
 
 /** The terms of a parsed provider announcement. */
-export function termsOf(p: Pick<Provider, "algorithms" | "max" | "prices">): Terms {
+export function termsOf(p: Pick<Provider, "algorithms" | "max" | "prices" | "horizon">): Terms {
   return {
     largest: new Map(p.algorithms.map((a) => [a.algorithm, a.max])),
     max: p.max,
     prices: new Map(p.prices.map((x) => [x.algorithm, x])),
+    horizon: p.horizon ?? DEFAULT_HORIZON,
   };
 }
 
@@ -179,7 +185,7 @@ export function orderCap(t: Terms, o: Pick<Order, "g" | "z" | "count">): { amoun
 }
 
 /**
- * Checks 2–8 of SNP-06 §The order for the provider key `provider` running `services` (its live ones, by `d`): the
+ * Checks 2–8 of SNP-06 §The order (check 9, {@link isOverLimit}, needs the time; check 10, `busy`, the order book) for the provider key `provider` running `services` (its live ones, by `d`): the
  * order's service, algorithm, Z-bit, count, identity, binding and relays, in that order. Returns the first refusal,
  * or `undefined` when the order passes.
  */
@@ -200,8 +206,13 @@ export function validateOrderTerms(o: Order, t: Terms): Refusal | undefined {
   if (o.count < 1 || o.count > t.max) return "count-out-of-range";
   if (!isXOnlyHex(o.identity)) return "invalid-identity";
   if (o.binding !== undefined && !isBinding(o.binding)) return "invalid-binding";
-  if (!o.relays.every(isWssUrl)) return "invalid-relays";
+  if (o.relays.length > MAX_RELAYS || !o.relays.every(isWssUrl)) return "invalid-relays";
   return undefined;
+}
+
+/** Check 9 of SNP-06 §The order: whether the order's `expiration` is more than `horizon` seconds after `now`, when the provider receives it. */
+export function isOverLimit(o: Pick<Order, "expiration">, t: Pick<Terms, "horizon">, now: number): boolean {
+  return o.expiration - now > (t.horizon ?? DEFAULT_HORIZON);
 }
 
 /** Whether `s` is a binding an order may ask for: lowercase hex of even length, 1 to 1024 bytes. */

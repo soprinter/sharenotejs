@@ -120,6 +120,19 @@ export function isDecimal(s: string): boolean {
   return /^(?:0|[1-9][0-9]*)$/.test(s);
 }
 
+/** The largest number that counts seconds or items in the SNPs: 2^53 − 1, which every common integer type holds exactly. */
+export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
+
+/**
+ * An SNP number that counts seconds or items: a decimal without sign or leading zeros, from `min` to 2^53 − 1;
+ * `undefined` otherwise (an amount, unbounded, is read with {@link isDecimal} and `BigInt`).
+ */
+export function parseNumber(s: string | undefined, min = 0): number | undefined {
+  if (s === undefined || !isDecimal(s) || s.length > 16) return undefined;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n >= min ? n : undefined;
+}
+
 /** Whether `s` is a positive decimal integer without sign or leading zeros. */
 export function isPositiveDecimal(s: string): boolean {
   return /^[1-9][0-9]*$/.test(s);

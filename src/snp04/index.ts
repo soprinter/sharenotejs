@@ -4,7 +4,7 @@
  *
  * @module
  */
-import { bytesToBigInt, fromHex, isLowerHexOf, isPositiveDecimal, isDecimal, toHex } from "../bytes.js";
+import { bytesToBigInt, fromHex, isLowerHexOf, isPositiveDecimal, isDecimal, parseNumber, toHex } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import {
   type Filter,
@@ -149,8 +149,9 @@ function readOffer(e: EventTemplate, reg: Registry): { ok: true; offer: Offer } 
   let closes: number | undefined;
   if (cl!.length === 1) {
     const c = cl![0]![0] ?? "";
-    if (!isDecimal(c) || !Number.isSafeInteger(Number(c))) return bad("well-formed");
-    closes = Number(c);
+    const v = parseNumber(c); // Unix seconds: at most 2^53 − 1
+    if (v === undefined) return bad("well-formed");
+    closes = v;
   }
   const target = tg!.length === 1 ? (tg![0]![0] ?? "") : undefined;
   if (target !== undefined && !isLowerHexOf(target, 32)) return bad("well-formed");

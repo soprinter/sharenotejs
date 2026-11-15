@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { isDecimal, isLowerHexOf, isPositiveDecimal } from "../bytes.js";
+import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, isHttpsUrl, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
 import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
@@ -20,6 +20,8 @@ export const KIND_PAY = 31726;
 export const LIGHTNING = "lightning";
 /** Parts per million: the largest NSP `fee`. */
 export const PPM = 1_000_000;
+/** How far ahead of its receipt an order's `expiration` may be when a provider announces no `horizon`, seconds. */
+export const DEFAULT_HORIZON = 86_400;
 
 /** Why an announcement is invalid: the tag (or property) at fault. */
 export type AnnouncementFailure =
@@ -29,6 +31,7 @@ export type AnnouncementFailure =
   | "url"
   | "g"
   | "max"
+  | "horizon"
   | "price"
   | "c"
   | "fee"
@@ -98,6 +101,8 @@ export interface Provider {
   readonly algorithms: readonly { readonly algorithm: string; readonly max: ZBit }[];
   /** The most notes in one order. */
   readonly max: number;
+  /** How far ahead of its receipt an order's `expiration` may be, seconds; absent ⇒ {@link DEFAULT_HORIZON}. */
+  readonly horizon?: number;
   readonly prices: readonly Price[];
   readonly content: string;
   /** When the announcement expires, Unix seconds; absent ⇒ never. */
@@ -115,6 +120,7 @@ export function providerTemplate(p: Provider, createdAt: number): EventTemplate 
     ["d", p.d],
     ...p.algorithms.map((a) => ["g", a.algorithm, formatZBit(a.max)]),
     ["max", String(p.max)],
+    ...(p.horizon === undefined ? [] : [["horizon", String(p.horizon)]]),
     ...p.prices.map((x) => ["price", x.amount.toString(), x.unit, x.algorithm, formatZBit(x.zbit)]),
   ];
   const t = { kind: KIND_PROVIDER, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content };
@@ -148,8 +154,11 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     algorithms.push({ algorithm: g[0]!, max });
   }
   if (algorithms.length === 0) return { ok: false, reason: "g" };
-  const max = one(e.tags, "max"); // at least 1
-  if (max === undefined || !isPositiveDecimal(max) || !Number.isSafeInteger(Number(max))) return { ok: false, reason: "max" };
+  const max = parseNumber(one(e.tags, "max"), 1); // exactly one, 1 to 2^53 − 1
+  if (max === undefined) return { ok: false, reason: "max" };
+  const hs = tagsNamed(e.tags, "horizon");
+  const horizon = hs.length === 1 ? parseNumber(hs[0]![0], 1) : undefined;
+  if (hs.length > 1 || (hs.length === 1 && horizon === undefined)) return { ok: false, reason: "horizon" };
   const prices: Price[] = [];
   for (const p of tagsNamed(e.tags, "price")) {
     const [amount, unit, algorithm, z] = p;
@@ -159,7 +168,10 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     if (prices.some((x) => x.algorithm === algorithm) || !algorithms.some((a) => a.algorithm === algorithm)) return { ok: false, reason: "price" };
     prices.push({ amount: BigInt(amount), unit, algorithm, zbit });
   }
-  return { ok: true, value: { d, algorithms, max: Number(max), prices, content: e.content, ...expirationOf(exp.value) } };
+  return {
+    ok: true,
+    value: { d, algorithms, max, ...(horizon === undefined ? {} : { horizon }), prices, content: e.content, ...expirationOf(exp.value) },
+  };
 }
 
 /** The query for providers mining `algorithm`. */
@@ -224,7 +236,7 @@ function readNsp(e: EventTemplate): Parsed<Nsp> {
   let fee: number | undefined;
   if (fees.length === 1) {
     const f = fees[0]![0] ?? "";
-    if (!isDecimal(f) || Number(f) > PPM) return { ok: false, reason: "fee" };
+    if (!isDecimal(f) || f.length > 7 || Number(f) > PPM) return { ok: false, reason: "fee" };
     fee = Number(f);
   }
   return { ok: true, value: { d, chains, algorithms, url, ...(fee === undefined ? {} : { fee }), content: e.content, ...expirationOf(exp.value) } };

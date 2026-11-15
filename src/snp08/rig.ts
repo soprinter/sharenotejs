@@ -21,6 +21,8 @@ export interface RigConfig {
   readonly maxQueue?: number;
   /** Furthest `expiration` ahead the rig accepts, in seconds; further is refused `over-limit`. Default unbounded. */
   readonly maxAhead?: number;
+  /** Where the rig keeps its asks; absent ⇒ a fresh {@link MemoryRigStore}. */
+  readonly store?: RigStore;
 }
 
 /** An ask as the rig holds it. */
@@ -61,6 +63,67 @@ interface Held {
 }
 
 /**
+ * An ask as a {@link RigStore} keeps it: everything the rig needs to resume it — its state (the `running` one is the
+ * head), the version applied, the resolved ask, its `want` weight, progress and its arrival (0 for a refused first
+ * version), which orders the queue.
+ */
+export interface RigEntry {
+  readonly owner: string;
+  readonly d: string;
+  readonly arrival: number;
+  readonly state: AskState;
+  readonly version: readonly [number, string];
+  readonly ask?: Ask & { readonly g: string; readonly z: ZBit; readonly identity: string };
+  readonly want?: bigint;
+  readonly reason?: AskReason;
+  readonly expiration: number;
+  readonly progress: bigint;
+  readonly notes: number;
+}
+
+/**
+ * Where a rig keeps its asks, so a new {@link Rig} over the same store resumes where the old one stopped (SNP-08
+ * §Expiration: a replayed wrap of an older version still does nothing). Synchronous: `save` is called after every
+ * change of an ask, `delete` when it is forgotten.
+ */
+export interface RigStore {
+  /** Every ask, read once when the rig is made. */
+  load(): Iterable<RigEntry>;
+  save(e: RigEntry): void;
+  delete(owner: string, d: string): void;
+}
+
+/** An in-memory {@link RigStore}, the default. */
+export class MemoryRigStore implements RigStore {
+  private readonly asks = new Map<string, RigEntry>();
+  load(): RigEntry[] {
+    return [...this.asks.values()].map(entryOf);
+  }
+  save(e: RigEntry): void {
+    this.asks.set(`${e.owner}:${e.d}`, entryOf(e));
+  }
+  delete(owner: string, d: string): void {
+    this.asks.delete(`${owner}:${d}`);
+  }
+}
+
+function entryOf(a: RigEntry | Held): RigEntry {
+  return {
+    owner: a.owner,
+    d: a.d,
+    arrival: a.arrival,
+    state: a.state,
+    version: [a.version[0], a.version[1]],
+    ...(a.ask ? { ask: a.ask } : {}),
+    ...(a.want !== undefined ? { want: a.want } : {}),
+    ...(a.reason ? { reason: a.reason } : {}),
+    expiration: a.expiration,
+    progress: a.progress,
+    notes: a.notes,
+  };
+}
+
+/**
  * The rig's ask state machine. Each input returns the statuses the rig sends, in order; before handling any input
  * at `now` the rig ends the asks whose expiration has passed (never starting an expired ask). Rumors arrive already
  * unwrapped (NIP-59) with their seal checked.
@@ -68,17 +131,46 @@ interface Held {
 export class Rig {
   private readonly owners: ReadonlyMap<string, number>;
   private readonly asks = new Map<string, Held>();
+  private readonly store: RigStore;
+  private readonly dirty = new Set<Held>();
   private arrivals = 0;
   private head?: Held;
 
+  /** A rig for `cfg`, resuming from `cfg.store` when given. */
   constructor(private readonly cfg: RigConfig) {
     this.owners = cfg.owners instanceof Map ? cfg.owners : new Map(Object.entries(cfg.owners));
     if (!parseZBit(cfg.defaultZ)) throw new TypeError("defaultZ must be a Z-bit");
+    this.store = cfg.store ?? new MemoryRigStore();
+    for (const e of this.store.load()) {
+      const h: Held = { ...entryOf(e), version: [e.version[0], e.version[1]] } as Held;
+      this.asks.set(`${h.owner}:${h.d}`, h);
+      this.arrivals = Math.max(this.arrivals, h.arrival);
+      if (h.state === "running") this.head = h;
+    }
+  }
+
+  /** Every ask the rig holds, as its store keeps it, in arrival order. */
+  entries(): RigEntry[] {
+    return [...this.asks.values()].sort((x, y) => x.arrival - y.arrival).map(entryOf);
+  }
+
+  private touch(a: Held): void {
+    this.dirty.add(a);
+  }
+
+  private flush<T>(out: T): T {
+    for (const a of this.dirty) if (this.asks.get(`${a.owner}:${a.d}`) === a) this.store.save(entryOf(a));
+    this.dirty.clear();
+    return out;
   }
 
   /** A `kind:1728` rumor received at `now`. */
   ask(r: UnsignedEvent, now: number): Status[] {
-    const out = this.tick(now); // expired asks end before any message
+    return this.flush(this.apply(r, now));
+  }
+
+  private apply(r: UnsignedEvent, now: number): Status[] {
+    const out = this.expire(now); // expired asks end before any message
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
     const d = tagsNamed(r.tags, "d")[0]?.[0];
     if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
@@ -96,7 +188,9 @@ export class Rig {
       const s: Status = { d, e: vid, state: "refused", reason }; // names the refused rumor
       if (reason !== "queue-full") {
         // a refused first version is final until its expiration, except queue-full: not kept, so the owner may send it again
-        this.asks.set(key, { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, expiration: exp, progress: 0n, notes: 0 });
+        const h: Held = { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, expiration: exp, progress: 0n, notes: 0 };
+        this.asks.set(key, h);
+        this.touch(h);
       }
       return [...out, s];
     };
@@ -119,6 +213,7 @@ export class Rig {
       held = { owner: r.pubkey, d: p.ask.d, arrival: ++this.arrivals, state: "queued", version: [r.created_at, vid], expiration: exp, progress: 0n, notes: 0 };
       this.asks.set(key, held);
     }
+    this.touch(held);
     held.version = [r.created_at, vid];
     held.ask = resolved;
     held.expiration = resolved.expiration;
@@ -137,6 +232,10 @@ export class Rig {
    * order, and only then the queue's head runs, so an expired ask is never started or resumed.
    */
   tick(now: number): Status[] {
+    return this.flush(this.expire(now));
+  }
+
+  private expire(now: number): Status[] {
     const out: Status[] = [];
     let ended = false;
     for (const a of [...this.asks.values()].sort((x, y) => x.arrival - y.arrival))
@@ -153,13 +252,14 @@ export class Rig {
    * `notes` notes weigh at least `notes` × 1z00's weight (SNP-01: z ≥ 1); less is no notes and adds nothing.
    */
   mined(w: bigint, now: number, notes = 1): Status[] {
-    const out = this.tick(now); // an expired ask never gains work
+    const out = this.expire(now); // an expired ask never gains work
     const a = this.head;
-    if (!a || !Number.isSafeInteger(notes) || notes < 1 || w < BigInt(notes) * MIN_NOTE_WEIGHT) return out;
+    if (!a || !Number.isSafeInteger(notes) || notes < 1 || w < BigInt(notes) * MIN_NOTE_WEIGHT) return this.flush(out);
     a.progress += w;
     a.notes += notes;
+    this.touch(a);
     if (a.want !== undefined && a.progress >= a.want) this.end(a, "done", out);
-    return out;
+    return this.flush(out);
   }
 
   /** The operator stops an ask: `failed`, `stopped`. */
@@ -169,10 +269,10 @@ export class Rig {
 
   /** The rig can no longer mine an ask (`unavailable`), or its operator stopped it (`stopped`). */
   fail(owner: string, d: string, reason: "unavailable" | "stopped", now: number): Status[] {
-    const out = this.tick(now);
+    const out = this.expire(now);
     const a = this.asks.get(`${owner}:${d}`);
     if (a && LIVE.includes(a.state)) this.end(a, "failed", out, reason);
-    return out;
+    return this.flush(out);
   }
 
   /** The running ask, if any. */
@@ -208,7 +308,11 @@ export class Rig {
 
   /** Forgets final asks whose expiration has come (at or before `now`): the rig keeps each ask's state until its expiration and may forget it from then on. */
   forget(now: number): void {
-    for (const [k, a] of this.asks) if (FINAL.includes(a.state) && a.expiration <= now) this.asks.delete(k);
+    for (const [k, a] of this.asks)
+      if (FINAL.includes(a.state) && a.expiration <= now) {
+        this.asks.delete(k);
+        this.store.delete(a.owner, a.d);
+      }
   }
 
   private rank(a: Held): number {
@@ -238,11 +342,13 @@ export class Rig {
     const next = this.queue()[0];
     if (next === this.head) return;
     if (this.head && this.head.state === "running") {
+      this.touch(this.head);
       this.head.state = "queued";
       out.push(this.status(this.head, this.head.version[1], "queued"));
     }
     this.head = next;
     if (next) {
+      this.touch(next);
       next.state = "running";
       out.push(this.status(next, next.version[1], "running"));
     }
@@ -255,6 +361,7 @@ export class Rig {
 
   /** Ends an ask without moving the queue. */
   private finish(a: Held, state: AskState, out: Status[], reason?: AskReason): void {
+    this.touch(a);
     a.state = state;
     out.push(this.status(a, a.version[1], state, reason));
     if (a.reason === undefined && reason) a.reason = reason;

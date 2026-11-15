@@ -40,6 +40,32 @@ export interface CustomerConfig {
   readonly network: string;
   /** Quotes within this many seconds of their expiration are not paid; default 60. */
   readonly margin?: number;
+  /** Where the order's phase is kept; absent ⇒ a fresh {@link MemoryPhases}. The ledger keeps the checked notes. */
+  readonly store?: PhaseStore;
+}
+
+/** An order's phase as a {@link PhaseStore} keeps it. */
+export interface StoredPhase {
+  readonly phase: Phase;
+  readonly reason?: Reason;
+}
+
+/** Where customers keep each order's phase, so a new {@link Customer} over the same store resumes the order. */
+export interface PhaseStore {
+  /** The order's phase; `undefined` before any is set (`placed`). */
+  phase(orderId: string): StoredPhase | undefined;
+  setPhase(orderId: string, phase: Phase, reason?: Reason): void;
+}
+
+/** An in-memory {@link PhaseStore}, the default. */
+export class MemoryPhases implements PhaseStore {
+  private readonly phases = new Map<string, StoredPhase>();
+  phase(orderId: string): StoredPhase | undefined {
+    return this.phases.get(orderId);
+  }
+  setPhase(orderId: string, phase: Phase, reason?: Reason): void {
+    this.phases.set(orderId, { phase, ...(reason ? { reason } : {}) });
+  }
 }
 
 /**
@@ -50,9 +76,23 @@ export interface CustomerConfig {
 export class Customer {
   private current: Phase = "placed";
   private why?: Reason;
+  private readonly store: PhaseStore;
 
+  /** The customer's view of `cfg.order`, resuming its phase from `cfg.store` when given. */
   constructor(private readonly cfg: CustomerConfig) {
     if (!/^[0-9a-f]{64}$/.test(cfg.orderId) || orderProvider(cfg.order) === undefined) throw new TypeError("snp06: an order with its id and a provider service");
+    this.store = cfg.store ?? new MemoryPhases();
+    const p = this.store.phase(cfg.orderId);
+    if (p) {
+      this.current = p.phase;
+      if (p.reason) this.why = p.reason;
+    }
+  }
+
+  private set(phase: Phase, reason?: Reason): void {
+    this.current = phase;
+    this.why = reason;
+    this.store.setPhase(this.cfg.orderId, phase, reason);
   }
 
   /** Where the order stands. */
@@ -72,23 +112,20 @@ export class Customer {
   quote(r: UnsignedEvent, now: number): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
     const c = this.cfg;
     const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, network: c.network, margin: c.margin ?? 60, paidBefore: this.current !== "placed" });
-    if (res.pay) this.current = "quoted";
+    if (res.pay) this.set("quoted");
     return res;
   }
 
   /** The wallet paid the accepted quote: `paid`, until a status shows the payment matched. */
   paid(): void {
-    if (this.current === "quoted") this.current = "paid";
+    if (this.current === "quoted") this.set("paid");
   }
 
   /** A status rumor; `undefined` when dropped: not a valid status, not from the order's provider, or naming another order. */
   status(r: UnsignedEvent): StatusResult | undefined {
     const s = parseStatus(r);
     if (!s || r.pubkey !== orderProvider(this.cfg.order) || s.order !== this.cfg.orderId) return undefined;
-    if (rank(this.current) < 3 && rank(s.state) >= rank(this.current)) {
-      this.current = s.state;
-      this.why = s.reason;
-    }
+    if (rank(this.current) < 3 && rank(s.state) >= rank(this.current)) this.set(s.state, s.reason);
     const notes = this.cfg.ledger.receive(this.cfg.orderId, this.cfg.order, s.notes);
     return { phase: this.current, ...(this.why ? { reason: this.why } : {}), notes };
   }

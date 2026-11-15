@@ -282,6 +282,52 @@ export function callerProofTemplate(c: CallerProofInput): EventTemplate {
   });
 }
 
+/** What a service checks a caller proof against (SNP-09 §Caller proof). */
+export interface CallerProofCheck {
+  /** The `Sharenote-Auth` header value; absent ⇒ no proof. */
+  readonly auth?: string;
+  /** The service's configured origin. */
+  readonly origin: string;
+  readonly requestTarget: string;
+  readonly method: string;
+  /** The request body, when the call has one: `payload` must then cover it. */
+  readonly body?: Uint8Array | string;
+  /** The payment's records, in header order. */
+  readonly records: readonly Uint8Array[];
+  /** Unix seconds. */
+  readonly now: number;
+  /** NIP-98 time window, seconds; default 60. */
+  readonly window?: number;
+  readonly registry?: Registry;
+}
+
+/**
+ * Whether a call carries a valid caller proof for its payment (SNP-09 §Caller proof, check 9): every record parses
+ * and all share one `identity`; `Sharenote-Auth` is a NIP-98 `kind:27235` event signed by it, `created_at` within the
+ * window of `now`, `u` the origin and request target, `method`, `payload` with a body, and exactly one `sharenote`
+ * tag over the records.
+ */
+export function verifyCallerProof(c: CallerProofCheck): boolean {
+  const reg = c.registry ?? REGISTRY;
+  const ids = new Set<string>();
+  for (const r of c.records) {
+    const p = parseRecord(r, reg);
+    if (!p.ok) return false;
+    ids.add(toHex(p.fields.identity));
+  }
+  if (c.auth === undefined || ids.size !== 1) return false;
+  const auth = checkHttpAuth(decodeHttpAuth(c.auth), {
+    url: c.origin + c.requestTarget,
+    method: c.method,
+    now: c.now,
+    ...(c.body !== undefined ? { body: c.body } : {}),
+    ...(c.window !== undefined ? { window: c.window } : {}),
+  });
+  if (!auth.ok || auth.event.pubkey !== [...ids][0]) return false;
+  const tags = auth.event.tags.filter((t) => t[0] === "sharenote");
+  return tags.length === 1 && tags[0]![1] === paymentDigest(c.records);
+}
+
 /** The `Sharenote-Auth` header value: padded base64 of the signed event's JSON, no scheme prefix. */
 export function callerProofHeader(signed: NostrEvent): string {
   return encodeHttpAuth(signed);
@@ -393,12 +439,7 @@ export async function checkPayment(ctx: PaymentContext): Promise<PaymentResult> 
   if (total < weight(price.z)) return no("amount", 8);
   if (s.keyed) {
     const c = ctx.call;
-    if (!c || c.auth === undefined || new Set(recs.map((r) => r.identity)).size !== 1) return no("caller", 9);
-    const ev = decodeHttpAuth(c.auth);
-    const auth = checkHttpAuth(ev, { url: ctx.origin + c.requestTarget, method: c.method, now: c.now, ...(c.body !== undefined ? { body: c.body } : {}), ...(c.window !== undefined ? { window: c.window } : {}) });
-    if (!auth.ok || auth.event.pubkey !== recs[0]!.identity) return no("caller", 9);
-    const tags = auth.event.tags.filter((t) => t[0] === "sharenote");
-    if (tags.length !== 1 || tags[0]![1] !== paymentDigest(recs.map((r) => r.bytes))) return no("caller", 9);
+    if (!c || !verifyCallerProof({ ...c, origin: ctx.origin, records: recs.map((r) => r.bytes), registry: reg })) return no("caller", 9);
   }
   const entries = recs.map((_, i) => ({ key: keys[i]!, epoch: epochOf[i]! }));
   const order = recs.map((_, i) => i).sort((a, b) => (weights[a]! > weights[b]! ? -1 : weights[a]! < weights[b]! ? 1 : a - b));
@@ -492,6 +533,11 @@ export class EpochClock {
   /** The highest epoch issued, to persist. */
   get highestIssued(): number {
     return this.highest;
+  }
+
+  /** While recovering from a possible loss of spent entries, `h`: the highest epoch it may have accepted in (persist it with {@link highestIssued}); `undefined` otherwise. */
+  get recoveringFrom(): number | undefined {
+    return this.lostAfter;
   }
 
   /**

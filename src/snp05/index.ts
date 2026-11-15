@@ -48,6 +48,17 @@ export function cutoff(offer: OfferEvent, r: Receipt): number {
 }
 
 /**
+ * The cutoff an auditor holding several receipts for one offer audits each against (SNP-05 §Auditing): the latest of
+ * their cutoffs, so an earlier cutoff republished turns no omission late. Throws for no receipt.
+ */
+export function latestCutoff(offer: OfferEvent, receipts: Iterable<Receipt>): number {
+  let latest: number | undefined;
+  for (const r of receipts) latest = Math.max(latest ?? 0, cutoff(offer, r));
+  if (latest === undefined) throw new TypeError("latestCutoff needs at least one receipt");
+  return latest;
+}
+
+/**
  * The unsigned receipt for an offer and the contributions the issuer counted: `reward` equal to the offer's, one
  * `pay` per identity with its share of the split, one `n` per counted note, and — for an offer without `closes`,
  * when given — `closed`, when counting stopped (the issuer SHOULD give it).
@@ -96,7 +107,7 @@ export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt
   const rw = tagsNamed(e.tags, "reward");
   if (rw.length !== 1) return bad("reward");
   const [ra, ru] = rw[0]!;
-  if (ra === undefined || !isDecimal(ra) || !ru) return bad("reward");
+  if (ra === undefined || !isPositiveDecimal(ra) || !ru) return bad("reward");
   const pay: PayLine[] = [];
   for (const [identity, amount, w, minH] of tagsNamed(e.tags, "pay")) {
     if (identity === undefined || !isXOnlyHex(identity)) return bad("pay");
@@ -200,6 +211,8 @@ export interface AuditInput {
   readonly records: Iterable<Uint8Array | FoundNote>;
   readonly events?: Iterable<NostrEvent>;
   readonly registry?: Registry;
+  /** The cutoff to audit against; absent ⇒ the receipt's own. With several receipts, {@link latestCutoff}. */
+  readonly cutoff?: number;
 }
 
 /** Recomputes each `pay` amount from the receipt's own weights and tie-breakers (needs no notes). */
@@ -261,7 +274,7 @@ export function audit(input: AuditInput): Audit {
       });
     if (!matches) findings.add("pay");
   }
-  const cut = cutoff(offer, receipt);
+  const cut = input.cutoff ?? cutoff(offer, receipt);
   const left = [...pool].filter(([k, n]) => n.answers && !listed.has(k));
   const omitted = left.filter(([, n]) => n.shown !== undefined && n.shown < cut).map(([k]) => k);
   const late = left.filter(([, n]) => n.shown === undefined || n.shown >= cut).map(([k]) => k);
@@ -271,11 +284,13 @@ export function audit(input: AuditInput): Audit {
 }
 
 /**
- * Whether two well-formed receipts for one offer equivocate: their `reward`, `pay` or `n` tags differ as sets, on
- * their listed elements. Republishing identical tags is not equivocation.
+ * Whether two well-formed receipts for one offer equivocate (SNP-05 §The receipt): their `reward`, `pay` or `n` tags
+ * differ as sets, on their listed elements, or — given the offer — their cutoffs differ. Republishing identical tags
+ * with the same cutoff is not equivocation. Pass the offer: without it only the tags are compared.
  */
-export function equivocates(a: Receipt, b: Receipt): boolean {
+export function equivocates(a: Receipt, b: Receipt, offer?: OfferEvent): boolean {
   if (a.offerId !== b.offerId || a.event.pubkey !== b.event.pubkey) return false;
+  if (offer !== undefined && cutoff(offer, a) !== cutoff(offer, b)) return true;
   const set = (r: Receipt) => ({
     reward: `${r.reward.amount}:${r.reward.unit}`,
     pay: new Set(r.pay.map((p) => `${p.identity}:${p.amount}:${p.weight}:${p.minH}`)),

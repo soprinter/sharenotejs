@@ -63,6 +63,10 @@ describe("snp04 vectors", () => {
     if (!v.ok) expect(OFFER_RULE_TEXT[v.rule]).toBe(c.rule);
   });
 
+  it.each<{ case: string; offer: unknown; valid: boolean }>(V.offer_edges)("offer edge: $case → $valid", (c) => {
+    expect(validateOffer(c.offer).ok).toBe(c.valid);
+  });
+
   it.each<{ worker: string; record: string; H: string }>(V.notes)("$worker's note answers", (c) => {
     const a = answers(offer, fromHex(c.record));
     expect(a.ok).toBe(true);

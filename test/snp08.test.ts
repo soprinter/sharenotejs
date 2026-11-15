@@ -5,6 +5,7 @@ import { formatZBit, weight } from "../src/snp01/index.js";
 import {
   type Status,
   KIND_ASK,
+  MemoryRigStore,
   ReportSchedule,
   Rig,
   askTemplate,
@@ -62,12 +63,50 @@ describe("snp08 vectors", () => {
   });
 });
 
+describe("snp08 vectors: numbers and reports", () => {
+  it("replays the scripted rig restarted from its store after every step", () => {
+    const cfg = V.rig;
+    const store = new MemoryRigStore();
+    const make = () => new Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue, store });
+    const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
+    for (const s of V.steps) {
+      const rig = make();
+      const i = s.input;
+      let got: Status[];
+      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
+      else if (i.kind === "tick") got = rig.tick(i.now);
+      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
+      else if (i.kind === "forget") {
+        rig.forget(i.now);
+        got = [];
+      } else got = rig.stop(i.owner, i.d, i.now);
+      expect(got.map(asVector), s.case).toEqual(s.expect);
+      const again = make();
+      expect(again.entries(), s.case).toEqual(rig.entries());
+      expect(again.running?.d, s.case).toBe(rig.running?.d);
+    }
+  });
+
+  it.each<{ case: string; rumor: UnsignedEvent; valid: boolean }>(V.ask_edges)("ask edge: $case → $valid", (c) => {
+    expect(parseAsk(c.rumor).ok).toBe(c.valid);
+  });
+
+  it.each<{ case: string; rumor: UnsignedEvent; now: number; expect: string }>(V.report_requests)("report request: $case → $expect", (c) => {
+    const q = parseReportRequest(c.rumor);
+    expect(q === undefined ? "invalid" : q.expiration <= c.now ? "expired" : "valid").toBe(c.expect);
+  });
+
+  it.each<{ case: string; rumor: UnsignedEvent; valid: boolean }>(V.reports)("report: $case → $valid", (c) => {
+    expect(parseReport(c.rumor) !== undefined).toBe(c.valid);
+  });
+});
+
 describe("snp08 ask rumors", () => {
   const base = [["d", D("a")], ["expiration", String(NOW + 60)], ["b", BIND]];
   it("reads every tag; the template round-trips", () => {
-    const tags = [...base, ["relay", "wss://r.example"], ["want", "20z00"], ["z", "12z00"], ["g", "scrypt-aux"], ["identity", B], ["priority", "-3"], ["x", "ignored"]];
+    const tags = [...base, ["relay", "wss://r.example"], ["want", "20z00"], ["z", "12z00"], ["g", "scrypt-aux"], ["identity", B], ["priority", "3"], ["x", "ignored"]];
     const p = parseAsk({ kind: KIND_ASK, tags });
-    expect(p).toEqual({ ok: true, ask: { d: D("a"), expiration: NOW + 60, b: BIND, relays: ["wss://r.example"], want: { z: 20, cc: 0 }, z: { z: 12, cc: 0 }, g: "scrypt-aux", identity: B, priority: -3 } });
+    expect(p).toEqual({ ok: true, ask: { d: D("a"), expiration: NOW + 60, b: BIND, relays: ["wss://r.example"], want: { z: 20, cc: 0 }, z: { z: 12, cc: 0 }, g: "scrypt-aux", identity: B, priority: 3 } });
     if (!p.ok) throw new Error();
     expect(parseAsk(askTemplate(p.ask, NOW))).toEqual(p);
     expect(parseAsk({ kind: KIND_ASK, tags: base })).toMatchObject({ ok: true, ask: { priority: 0, relays: [] } });
@@ -434,7 +473,7 @@ describe("snp08 status and report rumors", () => {
   });
 
   it("report parts are 1-based: 1 ≤ i ≤ n", () => {
-    const rep = (part: string[]) => ({ kind: 1730, tags: [["e", E], ["mining", "usual"], ["queue", "0"], ["part", ...part]] });
+    const rep = (part: string[]) => ({ kind: 1730, tags: [["e", E], ["workers", "0"], ["mining", "usual"], ["queue", "0"], ["part", ...part]] });
     expect(parseReport(rep(["1", "2"]))).toMatchObject({ part: { i: 1, n: 2 } });
     expect(parseReport(rep(["2", "2"]))).toMatchObject({ part: { i: 2, n: 2 } });
     for (const p of [["0", "2"], ["3", "2"], ["1", "0"], ["x", "2"], ["1"], ["01", "2"]]) expect(parseReport(rep(p)), p.join()).toBeUndefined();
@@ -464,7 +503,7 @@ describe("snp08 status and report rumors", () => {
     };
     const one = reportTemplates(rep, NOW);
     expect(one.length).toBe(1);
-    expect(parseReport(one[0]!)).toEqual(rep);
+    expect(parseReport(one[0]!)).toEqual({ ...rep, workerCount: 3 });
     const parts = reportTemplates(rep, NOW, 2);
     expect(parts.length).toBe(2);
     const ps = parts.map((p) => parseReport(p)!);

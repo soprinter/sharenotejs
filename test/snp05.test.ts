@@ -20,6 +20,7 @@ import {
   hrpAmountMsat,
   invoiceHrp,
   isNoteKey,
+  latestCutoff,
   owedMsat,
   parseReceipt,
   receiptTemplate,
@@ -68,8 +69,19 @@ describe("snp05 vectors", () => {
     const o = c.offer ? validateOffer(c.offer) : { ok: true as const, offer };
     if (!o.ok) throw new Error(o.rule);
     const r = parseReceipt(c.receipt, o.offer);
-    expect(r.ok ? undefined : r.reason).toBe(c.malformed ? "closed" : undefined);
-    if (r.ok) expect(r.receipt.closed).toBeDefined();
+    expect(!r.ok).toBe(c.malformed);
+    if (c.case.startsWith("closed") || c.case.includes("closed ")) expect(r.ok ? undefined : r.reason).toBe(c.malformed ? "closed" : undefined);
+  });
+
+  it.each<{ case: string; receipts: NostrEvent[]; equivocation: boolean; cutoff: number; shown_at: (number | null)[]; expect: string[][] }>(
+    V.equivocation_pairs,
+  )("equivocation pair: $case → $equivocation", (c) => {
+    const [a, b] = c.receipts.map((e) => receipt(e)) as [Receipt, Receipt];
+    expect(equivocates(a, b, offer)).toBe(c.equivocation);
+    expect(equivocates(b, a, offer)).toBe(c.equivocation);
+    expect(latestCutoff(offer, [a, b])).toBe(c.cutoff);
+    const shown = foundAt(c.shown_at);
+    expect([a, b].map((r) => findingKinds(audit({ offer, receipt: r, records: shown, cutoff: c.cutoff })))).toEqual(c.expect);
   });
 
   it("the equivocating pair", () => {

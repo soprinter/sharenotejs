@@ -49,6 +49,20 @@ describe("snp03 vectors", () => {
     expect(nspAddress(V.nsp.pubkey, "main")).toBe(V.addresses.nsp);
   });
 
+  it.each<{ case: string; announcement: NostrEvent; valid: boolean }>(V.tag_edges)("tag edge: $case → $valid", (c) => {
+    const a = c.announcement;
+    const r = a.kind === 31724 ? parseProvider(a) : a.kind === 31725 ? parseNsp(a) : parsePay(a);
+    expect(r.ok).toBe(c.valid);
+  });
+
+  it("horizon: read from the announcement, absent when not announced", () => {
+    const h = (V.tag_edges as { case: string; announcement: NostrEvent }[]).find((c) => c.case === "provider: horizon 1, the smallest")!;
+    const r = parseProvider(h.announcement);
+    expect(r.ok && r.value.horizon).toBe(1);
+    const p = parseProvider(V.provider);
+    expect(p.ok && p.value.horizon).toBeUndefined();
+  });
+
   it("provider_url: a provider with a url tag is not valid (an NSP keeps its url)", () => {
     expect(V.provider_url.length).toBeGreaterThan(0);
     for (const c of V.provider_url as { case: string; announcement: NostrEvent; valid: boolean }[]) {

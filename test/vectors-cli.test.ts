@@ -65,6 +65,7 @@ describe("parity CLI over the vectors", () => {
     v.withdrawal.forEach((c: { case: string; withdrawn: boolean; expired: boolean }, i: number) =>
       expect(got.withdrawal[i], c.case).toEqual({ case: c.case, withdrawn: c.withdrawn, expired: c.expired, live: !c.withdrawn && !c.expired }));
     v.expiration_edges.forEach((c: { case: string; valid: boolean }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: c.valid }));
+    expect(got.tag_edges).toEqual(v.tag_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
   });
 
   it("snp04: rules, failing checks and the split", () => {
@@ -75,6 +76,7 @@ describe("parity CLI over the vectors", () => {
     const amounts = want.split.amounts;
     for (const [name, c] of Object.entries<{ identity: string }>(want.contributions)) expect(got.split[c.identity], name).toBe(amounts[name]);
     expect(got.duplicate.counted).toBe(false);
+    expect(got.offer_edges).toEqual(want.offer_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
   });
 
   it("snp05: audit findings and invoices", () => {
@@ -84,6 +86,15 @@ describe("parity CLI over the vectors", () => {
     expect(got.equivocation.second_receipt_alone).toEqual(want.equivocation.second_receipt_alone);
     want.destination_request.invoices.forEach((c: { pay: boolean }, i: number) => expect(got.destination_request.invoices[i].pay).toBe(c.pay));
     expect(got.destination_request.owed_msat).toBe(want.destination_request.owed_msat);
+    expect(got.malformed).toEqual(want.malformed.map((c: { case: string; malformed: boolean }) => ({ case: c.case, malformed: c.malformed })));
+    expect(got.equivocation_pairs).toEqual(
+      want.equivocation_pairs.map((c: { case: string; equivocation: boolean; cutoff: number; expect: string[][] }) => ({
+        case: c.case,
+        equivocation: c.equivocation,
+        cutoff: c.cutoff,
+        findings: c.expect.map((f) => [...f].sort()),
+      })),
+    );
   });
 
   it("snp06: delivery checks and the cost", () => {
@@ -92,6 +103,10 @@ describe("parity CLI over the vectors", () => {
     want.rejected.forEach((r: { case: string; check: number }, i: number) => expect(got.rejected[i].check, r.case).toBe(r.check));
     expect(got.order.cost).toBe(want.cost.amount);
     expect(got.delivered.every((d: { passes: boolean }) => d.passes)).toBe(true);
+    expect(got.provider_invoices).toEqual(want.provider_invoices.map((c: { case: string; expiry: number | null; ok: boolean }) => ({ case: c.case, expiry: c.expiry, ok: c.ok })));
+    want.decisions.forEach((c: { case: string; expect: { action: string; reason: string | null } }, i: number) => expect(got.decisions[i], c.case).toEqual({ case: c.case, ...c.expect }));
+    want.provider_script.steps.forEach((c: { case: string; expect: unknown[] }, i: number) => expect(got.provider_script[i].messages, c.case).toEqual(c.expect));
+    want.quotes.forEach((c: { case: string; expect: { pay: boolean; reason: string | null } }, i: number) => expect(got.quotes[i], c.case).toEqual({ case: c.case, ...c.expect }));
   });
 
   it("snp07: dropped templates and the job", () => {
@@ -105,7 +120,11 @@ describe("parity CLI over the vectors", () => {
 
   it("snp08: every step's statuses", () => {
     const got = outcomes("snp08.json");
-    vector("snp08.json").steps.forEach((s: { case: string; expect: unknown[] }, i: number) => expect(got.steps[i].statuses, s.case).toEqual(s.expect));
+    const want = vector("snp08.json");
+    want.steps.forEach((s: { case: string; expect: unknown[] }, i: number) => expect(got.steps[i].statuses, s.case).toEqual(s.expect));
+    expect(got.ask_edges).toEqual(want.ask_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
+    expect(got.report_requests).toEqual(want.report_requests.map((c: { case: string; expect: string }) => ({ case: c.case, answer: c.expect })));
+    expect(got.reports).toEqual(want.reports.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
   });
 
   it("snp09: payments and the header", () => {
@@ -124,6 +143,16 @@ describe("parity CLI over the vectors", () => {
       ),
     );
     expect(got.binding).toBe(want.binding.hex);
+    expect(got.keyed).toEqual(want.keyed.calls.map((c: { case: string; status: number; error: string | null; check: number | null }) => ({ case: c.case, status: c.status, error: c.error, check: c.check })));
+    expect(got.sessions).toEqual(
+      want.sessions.calls.map((c: { case: string; status: number; error: string | null; issued: boolean; covered: boolean }) => ({
+        case: c.case,
+        status: c.status,
+        error: c.error,
+        issued: c.issued,
+        covered: c.covered,
+      })),
+    );
     expect(want.no_price.calls.length).toBeGreaterThan(0);
     expect(got.no_price).toEqual({
       status: want.no_price.status,
@@ -150,6 +179,17 @@ describe("parity CLI over the vectors", () => {
           { case: "no schedule", kind: "epochs", e0: -1, period: 1, steps: [{ now: 0 }] },
           { case: "no price", kind: "mcp_error", json: '{"code": 503, "message": "Service Unavailable"}' },
           { case: "503.0", kind: "mcp_error", json: '{"code": 503.0, "message": "Service Unavailable"}' },
+          { case: "offer", kind: "offer", event: vector("snp04.json").offer },
+          { case: "offer closes 2^53", kind: "offer", event: vector("snp04.json").offer_edges.find((c: { case: string }) => c.case === "closes 2^53").offer },
+          { case: "ask -0", kind: "ask", rumor: vector("snp08.json").ask_edges.find((c: { case: string }) => c.case === "priority -0").rumor },
+          { case: "ask", kind: "ask", rumor: vector("snp08.json").ask_edges[0].rumor },
+          { case: "report", kind: "report", rumor: vector("snp08.json").reports[0].rumor },
+          { case: "receipt", kind: "receipt", offer: vector("snp05.json").offer, receipt: vector("snp05.json").receipts[0].receipt },
+          { case: "receipt two e", kind: "receipt", offer: vector("snp05.json").offer, receipt: vector("snp05.json").malformed.find((c: { case: string }) => c.case === "two e tags").receipt },
+          ...[0, 7].map((i) => {
+            const k = vector("snp09.json").keyed.calls[i];
+            return { case: `caller proof ${i}`, kind: "caller_proof", notes: k.notes, auth: k.auth, origin: vector("snp09.json").origin, target: k.target, method: k.method, body: k.body, now: k.now };
+          }),
         ],
       }),
     );
@@ -191,6 +231,15 @@ describe("parity CLI over the vectors", () => {
       { case: "no schedule", kind: "epochs", valid: false, steps: [] },
       { case: "no price", kind: "mcp_error", no_price: true, price_header: null, error: null },
       { case: "503.0", kind: "mcp_error", no_price: false, price_header: null, error: null },
+      { case: "offer", kind: "offer", valid: true },
+      { case: "offer closes 2^53", kind: "offer", valid: false },
+      { case: "ask -0", kind: "ask", valid: false },
+      { case: "ask", kind: "ask", valid: true },
+      { case: "report", kind: "report", valid: true },
+      { case: "receipt", kind: "receipt", malformed: false },
+      { case: "receipt two e", kind: "receipt", malformed: true },
+      { case: "caller proof 0", kind: "caller_proof", ok: true },
+      { case: "caller proof 7", kind: "caller_proof", ok: false },
     ]);
   });
 
