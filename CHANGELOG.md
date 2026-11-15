@@ -6,6 +6,41 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-11-15
+
+Follows snps R3, the spec track (`snps` vectors at `r3-spec`: SNP-03 Pay and SNP-04 offer relay lists at most 8;
+SNP-08 no queue bound set is unbounded; new sections `snp01` `one_algorithm`, `snp07` `share_targets` and
+`headers`, `snp08` `queue_bounds`; `snp06` quotes each with its order). **Breaking**: `snp01.tally` throws for a
+note in another algorithm instead of leaving it out; `snp08.Rig`'s queue is unbounded unless `maxQueue` is set (it
+was 8, and `maxQueue: 0` refused every ask); `snp06.termsOf` takes a parsed announcement (with its `event`), and the
+`Customer` and `checkQuote` throw for terms of another version than the order names; Pay announcements and offers
+with more than 8 relays are not valid.
+
+### Added
+
+- `snp03.MAX_RELAYS` (8) and `snp03.validRelays(relays)`: the relay bound of a Pay announcement, an offer and an
+  order — at most 8, each `wss://`. A list past it is refused, never truncated (R3-A-03).
+- `snp04` offer rule `max-relays` ("at most 8 relays"), after `relay` (R3-A-03).
+- `snp06.Terms.version` and `address`, set by `termsOf`; `snp06.termsForOrder(terms, order)` and
+  `TermsVersionError` (R3-A-09).
+- `snp01.MixedAlgorithmsError` (R3-A-14).
+- `snp07.shareTarget(z, bits)`, `Job.shareTarget()` and `snp07.classifyHeader(hash, z, bits)` (`HeaderOutcome`:
+  `share`, `block`, `submit`): a job's share target is the easier of T(z) and the parent target, and every header
+  that clears `bits` is submitted, share or not (R3-A-16).
+
+### Changed
+
+- `snp03.parsePay` refuses more than 8 relay tags; `snp04.validateOffer` more than 8 relays; `snp06.MAX_RELAYS` is
+  `snp03.MAX_RELAYS` (R3-A-03).
+- `snp06.Customer` and `snp06.checkQuote` throw `TermsVersionError` for terms that are not those of the announcement
+  version the order names (its `e` and `a`), before any other check (R3-A-09).
+- `snp01.tally` throws `MixedAlgorithmsError` for an `ATTRIBUTED` note in another algorithm, as go-sharenote and
+  sharenotelib; it no longer leaves the note out silently (R3-A-14).
+- `snp08.RigConfig.maxQueue`: absent, 0 or less is no bound, as SNP-08 §Queue now says and as go-sharenote and
+  sharenotelib do; before, absent was 8 and 0 refused every ask (R3-A-15).
+- `scripts/vectors-cli.mjs` covers `snp01` `one_algorithm`, `snp07` `share_targets`, `headers` and
+  `job.share_target`, `snp08` `queue_bounds`, and takes each `snp06` quote's own `order`.
+
 ## [5.3.0] - 2026-11-15
 
 Follows snps R2 part A (SNP-07 blocks whatever the Z-bit, template ids unique per NSP, a block sent again answers

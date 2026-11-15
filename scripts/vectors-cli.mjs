@@ -71,6 +71,16 @@ function snp01File(v) {
     const rs = c.notes.map((s, i) => ({ key: i, weight: snp01.weight(mustZ(s)), minH: BigInt(i) }));
     return { shares: snp01.split(BigInt(c.reward), rs).map(Number) };
   });
+  // the notes verified and summed in order in the first note's algorithm: a note in another is mixed-algorithms
+  const oneAlgorithm = (v.one_algorithm ?? []).map((c) => {
+    const vs = c.notes.map((n) => snp01.verifyRecord(fromHex(n)));
+    try {
+      return { case: c.case, weight: snp01.tally(vs[0].fields.algorithm, vs).weight.toString(), error: null };
+    } catch (e) {
+      if (e instanceof snp01.MixedAlgorithmsError) return { case: c.case, weight: null, error: "mixed-algorithms" };
+      throw e;
+    }
+  });
   return {
     zbits: list(zbits),
     readback: list(readback),
@@ -79,6 +89,7 @@ function snp01File(v) {
     worked_example: { verdict: w.verdict, H: w.H },
     events: list(events),
     split: list(split),
+    one_algorithm: list(oneAlgorithm),
   };
 }
 
@@ -401,7 +412,16 @@ async function snp06File(v) {
   const quotes = v.quotes.map((c) => ({
     case: c.case,
     ...quoteOut(
-      snp06.checkQuote({ quote: c.quote, order: o, orderId: order.id, terms: termsOf(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before }),
+      snp06.checkQuote({
+        quote: c.quote,
+        order: mustOrder(c.order),
+        orderId: nostr.eventId(c.order),
+        terms: termsOf(c.announcement),
+        now: c.now,
+        network: c.network,
+        margin: c.margin,
+        paidBefore: c.paid_before,
+      }),
     ),
   }));
   const statuses = v.statuses.map((c) => ({ case: c.case, valid: snp06.parseStatus(c.rumor) !== undefined }));
@@ -493,8 +513,22 @@ function snp07File(v) {
       verdict: n.verdict,
       H: n.H,
       is_block: n.H !== null && snp07.isBlock(fromHex(n.H), t.bits),
+      share_target: hex64(job.shareTarget()),
     },
     nsp: nspOutcomes(v.nsp?.templates ?? {}, v.nsp?.submissions ?? []),
+    share_targets: list(
+      (v.share_targets ?? []).map((c) => ({
+        case: c.case,
+        share_target: hex64(snp07.shareTarget(mustZ(c.zbit), c.bits)),
+        block_target: hex64(snp07.bitsToTarget(c.bits)),
+      })),
+    ),
+    headers: list(
+      (v.headers ?? []).map((c) => {
+        const o = snp07.classifyHeader(fromHex(c.H), mustZ(c.zbit), c.bits);
+        return { case: c.case, share: o.share, block: o.block, submit: o.submit };
+      }),
+    ),
   };
 }
 
@@ -533,8 +567,8 @@ function statusOut(s) {
 }
 
 function runRig(cfg, steps) {
-  // an absent max_queue is unbounded
-  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue ?? Number.POSITIVE_INFINITY });
+  // an absent (null) max_queue is no bound
+  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, ...(cfg.max_queue != null ? { maxQueue: cfg.max_queue } : {}) });
   return list(
     steps.map((s) => {
       const i = s.input;
@@ -567,6 +601,7 @@ function snp08File(v) {
     ask_edges: list((v.ask_edges ?? []).map((c) => ({ case: c.case, valid: snp08.parseAsk(c.rumor).ok }))),
     report_requests: list((v.report_requests ?? []).map((c) => ({ case: c.case, answer: requestAnswer(c.rumor, c.now) }))),
     reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor) !== undefined }))),
+    queue_bounds: list((v.queue_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) }))),
   };
 }
 
