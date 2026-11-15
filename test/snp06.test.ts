@@ -86,12 +86,17 @@ describe("snp06 vectors", () => {
     for (const st of s.steps) {
       const i = st.input;
       let got: ProviderMessage[] = [];
+      if (i.kind === "expired") {
+        // the ids of the orders to look up, not messages
+        expect(book.expired(i.now), st.case).toEqual(st.expect);
+        continue;
+      }
       if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
-      else if (i.kind === "paid") got = book.paid(i.order, i.now);
+      else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
       else if (i.kind === "start") got = book.start(i.order, i.now);
       else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
       else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
-      else if (i.kind === "tick") got = book.expire(i.now);
+      else if (i.kind === "unpaid") got = book.unpaid(i.order, i.now);
       else book.forget(i.now);
       expect(got.map(compact), st.case).toEqual(st.expect);
       for (const m of got) expect(makeRumor(messageTemplate(m), P).kind).toBe(m.type === "quote" ? KIND_QUOTE : KIND_STATUS);
@@ -106,12 +111,17 @@ describe("snp06 vectors", () => {
       const book = make();
       const i = st.input;
       let got: ProviderMessage[] = [];
+      if (i.kind === "expired") {
+        // the ids of the orders to look up, not messages
+        expect(book.expired(i.now), st.case).toEqual(st.expect);
+        continue;
+      }
       if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
-      else if (i.kind === "paid") got = book.paid(i.order, i.now);
+      else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
       else if (i.kind === "start") got = book.start(i.order, i.now);
       else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
       else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
-      else if (i.kind === "tick") got = book.expire(i.now);
+      else if (i.kind === "unpaid") got = book.unpaid(i.order, i.now);
       else book.forget(i.now);
       expect(got.map(compact), st.case).toEqual(st.expect);
       expect(make().entries(), st.case).toEqual(book.entries());
@@ -363,7 +373,7 @@ describe("snp06 order book", () => {
     expect(() => new OrderBook({ ...cfg, quoteTtl: 0 })).toThrow(TypeError);
   });
 
-  it("an issuer without an invoice leaves the order unheld; one that throws carries the messages so far", async () => {
+  it("an issuer without an invoice leaves the order unheld; one that throws sends nothing and ends no order", async () => {
     const book = new OrderBook(cfg);
     expect(await book.receive(O, NOW, () => undefined)).toEqual([]);
     expect(book.get(V.order_id)).toBeUndefined();
@@ -374,7 +384,9 @@ describe("snp06 order book", () => {
       throw new Error("wallet down");
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(IssueError);
-    expect((err as IssueError).messages.map(compact)).toEqual([{ kind: KIND_STATUS, e: V.order_id, state: "failed", reason: "unpaid", notes: [] }]);
+    expect(book.get(other.id)).toBeUndefined();
+    expect(book.get(V.order_id)?.state).toBeUndefined(); // expired, not ended before its lookup
+    expect(book.expired(NOW + 600)).toEqual([V.order_id]);
   });
 
   it("concurrent receives of one order make one order", async () => {
@@ -394,7 +406,7 @@ describe("snp06 order book", () => {
     expect(book.stop(V.order_id, "busy" as never, NOW + 6)).toEqual([]);
     expect(book.stop("00".repeat(32), "stopped", NOW + 6)).toEqual([]);
     expect(book.stop(V.order_id, "stopped", NOW + 6).map(compact)).toEqual([{ kind: KIND_STATUS, e: V.order_id, state: "failed", reason: "stopped", notes: [] }]);
-    expect(book.paid(V.order_id, NOW + 7)).toEqual([]);
+    expect(book.paid(V.order_id, NOW + 7, NOW + 7)).toEqual([]);
     book.forget(NOW + 6 + KEEP - 1);
     expect(book.get(V.order_id)).toBeDefined();
     book.forget(Math.max(NOW + 6 + KEEP, order.expiration));

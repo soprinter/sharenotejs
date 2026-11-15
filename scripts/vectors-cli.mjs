@@ -343,15 +343,17 @@ async function providerStep(book, i) {
     case "order":
       return book.receive(i.rumor, i.now, () => i.invoice);
     case "paid":
-      return book.paid(i.order, i.now);
+      return book.paid(i.order, i.settled_at, i.now);
     case "start":
       return book.start(i.order, i.now);
     case "mined":
       return book.mined(i.order, fromHex(i.record), i.now);
     case "stop":
       return book.stop(i.order, i.reason, i.now);
-    case "tick":
-      return book.expire(i.now);
+    case "expired":
+      return book.expired(i.now);
+    case "unpaid":
+      return book.unpaid(i.order, i.now);
     case "forget":
       book.forget(i.now);
       return [];
@@ -392,7 +394,10 @@ async function snp06File(v) {
   const ps = v.provider_script;
   const book = new snp06.OrderBook({ ...cfg, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
   const providerScript = [];
-  for (const s of ps.steps) providerScript.push({ case: s.case, messages: (await providerStep(book, s.input)).map(message) });
+  for (const s of ps.steps) {
+    const out = await providerStep(book, s.input);
+    providerScript.push({ case: s.case, messages: s.input.kind === "expired" ? out : out.map(message) }); // expired: the ids
+  }
   const quotes = v.quotes.map((c) => ({
     case: c.case,
     ...quoteOut(

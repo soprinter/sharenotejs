@@ -153,12 +153,12 @@ type Held = { -readonly [K in keyof ProviderEntry]: ProviderEntry[K] } & { notes
 /** Makes the invoice of a quote due for `d.order` (`d.cap` when the service prices it); `undefined` when none can be issued: the order is then not held, and the customer's resend tries again. */
 export type InvoiceIssuer = (d: Decision) => string | undefined | Promise<string | undefined>;
 
-/** An invoice issuer that threw: `messages` are those the call produced before it (orders ended unpaid), still to be sent. */
+/** An order quoted and not paid or ended. */
+const quoted = (e: Held): boolean => Boolean(e.quote) && !e.paid && e.state === undefined;
+
+/** An invoice issuer that threw, or an invoice not in BOLT11 form or expiring after its quote: nothing is sent and the order is not held. */
 export class IssueError extends Error {
-  constructor(
-    readonly messages: ProviderMessage[],
-    readonly cause: unknown,
-  ) {
+  constructor(readonly cause: unknown) {
     super(`snp06: issue an invoice: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.name = "IssueError";
   }
@@ -166,10 +166,10 @@ export class IssueError extends Error {
 
 /**
  * A provider's order book (SNP-06 §The order, §Paying, §Statuses, §Answers): it applies received orders through
- * {@link decide}, issues quotes, matches payments, records notes and answers resends with the latest message. Each
- * method returns the messages to send, each gift-wrapped to its order's customer; before handling any input at `now`
- * it ends the orders whose quote expired unpaid (`failed`, `unpaid`). Rumors arrive already unwrapped (NIP-59) with
- * their seal author checked.
+ * {@link decide}, issues quotes, matches payments by their settle time, lists the expired quotes whose payment to look
+ * up ({@link expired}), records notes and answers resends with the latest message. Each method returns the messages to
+ * send, each gift-wrapped to its order's customer; no method ends an order `unpaid` but {@link unpaid}. Rumors arrive
+ * already unwrapped (NIP-59) with their seal author checked.
  */
 export class OrderBook {
   private readonly orders = new Map<string, Held>();
@@ -239,19 +239,30 @@ export class OrderBook {
     return h;
   }
 
-  /** Ends, at `now`, every order whose quote expired unpaid: `failed`, `unpaid`. Every other method runs it first. */
-  expire(now: number): ProviderMessage[] {
-    const due = [...this.orders.values()].filter((e) => e.quote && !e.paid && e.state === undefined && e.quote.expiration <= now);
-    return due.sort((a, b) => a.arrival - b.arrival).map((e) => this.end(e, "failed", now, "unpaid"));
+  /**
+   * The orders whose quote has expired unpaid at `now`, in arrival order. Nothing ends them: look up each one's payment
+   * (by its invoice's payment hash), then call {@link paid} with its settle time if one was found, else {@link unpaid}
+   * (SNP-06 §Paying, step 4). Until then each stays quoted, counts as open and is answered with its quote.
+   */
+  expired(now: number): string[] {
+    const due = [...this.orders.values()].filter((e) => quoted(e) && e.quote!.expiration <= now);
+    return due.sort((a, b) => a.arrival - b.arrival).map((e) => e.id);
+  }
+
+  /** Ends an order whose quote has expired unpaid at `now` — its lookup found no payment settled by the quote's expiration: `failed`, `unpaid`, which is final. Any other order changes nothing. */
+  unpaid(id: string, now: number): ProviderMessage[] {
+    const e = this.orders.get(id);
+    if (!e || !quoted(e) || e.quote!.expiration > now) return [];
+    return [this.end(e, "failed", now, "unpaid")];
   }
 
   /**
    * A received `kind:1724` rumor at `now`. When a quote is due, `issue` makes its invoice; the decision is taken again
-   * once it is issued, so concurrent calls never make a second order. An issuer that throws rejects with an
-   * {@link IssueError} carrying the messages produced so far.
+   * once it is issued, so concurrent calls never make a second order. An issuer that throws, or an invoice not in
+   * BOLT11 form or expiring after its quote, rejects with an {@link IssueError}: nothing is sent and the order is not
+   * held.
    */
   async receive(r: UnsignedEvent, now: number, issue: InvoiceIssuer): Promise<ProviderMessage[]> {
-    const out = this.expire(now);
     const id = eventId(r);
     let d = decide(this.cfg, this.orders.has(id), r, now, this.open());
     let invoice: string | undefined;
@@ -259,70 +270,70 @@ export class OrderBook {
       try {
         invoice = await issue(d);
       } catch (cause) {
-        throw new IssueError(out, cause);
+        throw new IssueError(cause);
       }
-      if (invoice === undefined) return out;
+      if (invoice === undefined) return [];
       const at = invoiceExpiry(invoice);
       if (at === undefined || at > d.quoteExpiration!)
-        throw new IssueError(out, new Error("the invoice is not BOLT11 in form, or expires after its quote (SNP-06 §Paying, step 1)"));
-      out.push(...this.expire(now));
+        throw new IssueError(new Error("the invoice is not BOLT11 in form, or expires after its quote (SNP-06 §Paying, step 1)"));
       d = decide(this.cfg, this.orders.has(id), r, now, this.open()); // the book may have changed meanwhile
     }
     const fresh = { id, customer: r.pubkey, expiration: rumorExpiration(r) ?? 0, taken: false, paid: false, notes: [] as string[] };
     switch (d.action) {
       case "drop":
-        return out;
+        return [];
       case "repeat":
-        return [...out, this.latest(this.orders.get(id)!, now)];
+        return [this.latest(this.orders.get(id)!, now)];
       case "refuse":
-        return [...out, this.end(this.add(fresh), "failed", now, d.reason)];
+        return [this.end(this.add(fresh), "failed", now, d.reason)];
       case "take":
-        return [...out, this.status(this.add({ ...fresh, order: d.order!, taken: true, state: "queued" }), now)];
+        return [this.status(this.add({ ...fresh, order: d.order!, taken: true, state: "queued" }), now)];
       case "quote": {
         const quote: Quote = { order: id, invoice: invoice!, expiration: d.quoteExpiration! };
-        return [...out, this.latest(this.add({ ...fresh, order: d.order!, taken: true, quote, quotedAt: now }), now)];
+        return [this.latest(this.add({ ...fresh, order: d.order!, taken: true, quote, quotedAt: now }), now)];
       }
     }
   }
 
-  /** A payment matched to the order's invoice (by its payment hash): `queued`. A payment for an order not quoted, already paid or ended changes nothing. */
-  paid(id: string, now: number): ProviderMessage[] {
-    const out = this.expire(now);
+  /**
+   * A payment matched, at `now`, to the order's invoice (by its payment hash), settled at `settledAt`: one settled at
+   * or before the quote's expiration makes the order `queued`, even when `now` is past it (a restart, a lookup in
+   * flight). A payment settled later, or for an order not quoted, already paid or ended, changes nothing (SNP-06
+   * §Paying, step 3).
+   */
+  paid(id: string, settledAt: number, now: number): ProviderMessage[] {
     const e = this.orders.get(id);
-    if (!e || !e.quote || e.paid || e.state !== undefined) return out;
+    if (!e || !quoted(e) || settledAt > e.quote!.expiration) return [];
     e.paid = true;
     e.state = "queued";
     this.save(e);
-    return [...out, this.status(e, now)];
+    return [this.status(e, now)];
   }
 
   /** A queued order starts being mined: `mining`. */
   start(id: string, now: number): ProviderMessage[] {
-    const out = this.expire(now);
     const e = this.orders.get(id);
-    if (!e || e.state !== "queued") return out;
+    if (!e || e.state !== "queued") return [];
     e.state = "mining";
     this.save(e);
-    return [...out, this.status(e, now)];
+    return [this.status(e, now)];
   }
 
   /** One note mined for an order being mined (its record, bytes or lowercase hex); with `count` notes it is `done`. Publish each note to the order's relays as `kind:1723` too. */
   mined(id: string, record: Uint8Array | string, now: number): ProviderMessage[] {
-    const out = this.expire(now);
     const e = this.orders.get(id);
-    if (!e || e.state !== "mining") return out;
+    if (!e || e.state !== "mining") return [];
     e.notes.push(typeof record === "string" ? record : toHex(record));
-    if (e.notes.length >= e.order!.count) return [...out, this.end(e, "done", now)];
+    if (e.notes.length >= e.order!.count) return [this.end(e, "done", now)];
     this.save(e);
-    return [...out, this.status(e, now)];
+    return [this.status(e, now)];
   }
 
   /** Ends a taken order that is not ended: `failed` with `stopped` (its operator stopped it) or `unavailable` (it can no longer mine it). */
   stop(id: string, reason: "stopped" | "unavailable", now: number): ProviderMessage[] {
-    const out = this.expire(now);
     const e = this.orders.get(id);
-    if (!e || !e.taken || (e.state && isFinal(e.state)) || (reason !== "stopped" && reason !== "unavailable")) return out;
-    return [...out, this.end(e, "failed", now, reason)];
+    if (!e || !e.taken || (e.state && isFinal(e.state)) || (reason !== "stopped" && reason !== "unavailable")) return [];
+    return [this.end(e, "failed", now, reason)];
   }
 
   /**

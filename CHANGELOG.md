@@ -10,8 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Follows snps R2 part A (SNP-07 blocks whatever the Z-bit, template ids unique per NSP, a block sent again answers
 its earlier result; SNP-08 `want` lowered below the progress; SNP-03 newest version and `min` units; `snps` vectors
-at `r2-spec`). **Breaking**: `selectPayAnnouncement` takes events, not parsed announcements (a type error, not a
-silent change).
+at `r2-spec`) and R2-B-02 (SNP-06: a payment settled by the quote's expiration counts whenever it is matched).
+**Breaking**: `selectPayAnnouncement` takes events, not parsed announcements, and `OrderBook.paid` takes the
+settle time, `expire` is gone and `IssueError` has no `messages` (type errors in TypeScript, not silent changes).
 
 ### Added
 
@@ -25,6 +26,9 @@ silent change).
   of a `BlockSubmission` — a merged record passing SNP-02 checks 1–3 whose header clears `bits` and lies in the
   rolling range, share or not; `Block.id` finds a block already submitted before the template lookup (R2-A-01,
   R2-A-03).
+- `snp06.OrderBook.expired(now)` and `unpaid(id, now)`: `expired` lists the orders whose quote has expired unpaid, in
+  arrival order, and ends none; the caller looks each payment up, then calls `paid` with its settle time or
+  `unpaid`, which ends the order `failed` `unpaid` (R2-B-02).
 
 ### Changed
 
@@ -35,8 +39,17 @@ silent change).
   before, it stayed live until its next note and, queued, ended `expired` at its expiration (R2-A-05).
 - `snp07.maxZBitForBits` and `clampZBit` are for a Z-bit the client chooses itself; `isBlock` holds for any header
   clearing `bits`, share or not.
+- `snp06.OrderBook.paid(id, settledAt, now)` takes the payment's settle time and queues the order when it settled at
+  or before the quote's expiration, even when `now` is past it; a payment settled later changes nothing. Before,
+  `paid(id, now)` expired quotes first, so a payment made in time but matched after the expiration — a restart, a
+  lookup in flight — ended the order `failed` `unpaid` and the customer paid for nothing (R2-B-02).
+- `snp06.OrderBook.expire` is removed, and no method expires quotes first any more: an order ends `unpaid` only by
+  `unpaid`, after its lookup. An expired quote not yet looked up stays quoted, counts toward `maxOpen` and is the
+  answer to a resend; `unpaid` stays final. `IssueError` loses `messages` (it only ever held orders ended `unpaid`
+  on the way in): nothing is sent when an issuer fails (R2-B-02).
 - `scripts/vectors-cli.mjs`: `snp03` `versions` and `min_payments`, `snp07` `nsp`, and the `versions`, `min_due` and
-  `submissions` extra kinds.
+  `submissions` extra kinds; `snp06` `provider_script` steps `paid` (with `settled_at`), `expired` (the ids) and
+  `unpaid`, `tick` gone.
 
 ## [5.2.0] - 2026-11-15
 
