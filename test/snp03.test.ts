@@ -25,6 +25,11 @@ import {
   parsePay,
   parseProvider,
   payFilter,
+  currentAnnouncement,
+  isVersion,
+  minDue,
+  newestVersion,
+  parseAnnouncement,
   payTemplate,
   providerTemplate,
   providersFilter,
@@ -214,26 +219,53 @@ describe("snp03 pay", () => {
     expect(chooseDestination(p.value, ["ecash"])).toBeUndefined();
   });
 
-  it("selects the chain's announcement first, then lightning; only the payee's, latest version", () => {
-    const parse = (e: unknown) => {
-      const r = parsePay(e);
-      if (!r.ok) throw new Error(r.reason);
-      return r.value;
-    };
-    const chain = parse(V.pay);
-    const ln = parse(V.pay_lightning);
-    const newer = parse(resign(V.pay, [["d", GENESIS], ["pay", "onchain", "fc1qnew"]], ""));
-    const forged = parse(signEvent({ kind: KIND_PAY, created_at: NOW + 99, tags: [["d", GENESIS], ["pay", "onchain", "evil"]], content: "" }, sk(SK.MALLORY)));
+  it("selects the chain's announcement first, then lightning; only the payee's, newest version", () => {
+    const chain = V.pay as NostrEvent;
+    const ln = V.pay_lightning as NostrEvent;
+    const newer = resign(V.pay, [["d", GENESIS], ["pay", "onchain", "fc1qnew"]], "");
+    const forged = signEvent({ kind: KIND_PAY, created_at: NOW + 99, tags: [["d", GENESIS], ["pay", "onchain", "evil"]], content: "" }, sk(SK.MALLORY));
     const alice = pk(SK.ALICE);
-    expect(selectPayAnnouncement(alice, [chain, ln], GENESIS)).toBe(chain);
-    expect(selectPayAnnouncement(alice, [ln], GENESIS)).toBe(ln);
-    expect(selectPayAnnouncement(alice, [chain, ln])).toBe(ln);
+    expect(selectPayAnnouncement(alice, [chain, ln], GENESIS)?.event).toBe(chain);
+    expect(selectPayAnnouncement(alice, [ln], GENESIS)?.event).toBe(ln);
+    expect(selectPayAnnouncement(alice, [chain, ln])?.event).toBe(ln);
     expect(selectPayAnnouncement(alice, [chain])).toBeUndefined();
-    expect(selectPayAnnouncement(alice, [forged, ln], GENESIS)).toBe(ln);
+    expect(selectPayAnnouncement(alice, [forged, ln], GENESIS)?.event).toBe(ln);
     // same created_at: the lower id is kept (NIP-01 replaceable events)
     const pick = selectPayAnnouncement(alice, [chain, newer], GENESIS)!;
-    expect(pick.event.id).toBe([chain.event.id, newer.event.id].sort()[0]);
+    expect(pick.event.id).toBe([chain.id, newer.id].sort()[0]);
+    // an invalid newest version voids its address: no fallback to the older one (R2-A-06)
+    const broken = signEvent({ kind: KIND_PAY, created_at: NOW + 10, tags: [...chain.tags, ["min", "2", "sat"]], content: "" }, sk(SK.ALICE));
+    expect(selectPayAnnouncement(alice, [chain, broken], GENESIS)).toBeUndefined();
+    expect(selectPayAnnouncement(alice, [chain, broken, ln], GENESIS)?.event).toBe(ln);
     expect(payFilter(alice, GENESIS)).toEqual({ kinds: [31726], authors: [alice], "#d": [GENESIS, "lightning"] });
+  });
+});
+
+describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
+  it("the newest signed version of an address is the announcement; an invalid newest leaves none", () => {
+    expect(V.versions.length).toBeGreaterThan(0);
+    for (const c of V.versions) {
+      expect(newestVersion(c.events, c.address)?.id ?? null, c.case).toBe(c.newest);
+      const cur = currentAnnouncement(c.events, c.address);
+      expect(cur?.ok ?? false, c.case).toBe(c.valid);
+    }
+  });
+
+  it("min is compared in the payment's unit or between sat and msat; any other is not paid by it", () => {
+    expect(V.min_payments.length).toBeGreaterThan(0);
+    for (const c of V.min_payments) {
+      const p = parsePay(c.announcement);
+      if (!p.ok) throw new Error(c.case);
+      expect(minDue(p.value, BigInt(c.payment[0]), c.payment[1]), c.case).toBe(c.expect);
+    }
+    expect(minDue({ d: "lightning", pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n, "sat")).toBe("none");
+  });
+
+  it("parses an announcement by its kind", () => {
+    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(parseAnnouncement(V[k]).ok, k).toBe(true);
+    expect(parseAnnouncement({ ...V.pay, kind: 1 })).toEqual({ ok: false, reason: "kind" });
+    expect(isVersion(V.pay, V.addresses.pay)).toBe(true);
+    expect(isVersion({ ...V.pay, content: "altered" }, V.addresses.pay)).toBe(false);
   });
 });
 

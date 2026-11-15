@@ -164,7 +164,7 @@ export class Rig {
     return out;
   }
 
-  /** A `kind:1728` rumor received at `now`. */
+  /** A `kind:1728` rumor received at `now`. A version lowering `want` to or below the progress ends the ask `done`. */
   ask(r: UnsignedEvent, now: number): Status[] {
     return this.flush(this.apply(r, now));
   }
@@ -220,6 +220,10 @@ export class Rig {
     held.want = resolved.want ? weight(resolved.want) : undefined;
     if (resolved.expiration <= now) {
       this.end(held, "expired", out); // cancelled
+      return out;
+    }
+    if (held.want !== undefined && held.progress >= held.want) {
+      this.end(held, "done", out); // want at or below the progress made: done at once, running or queued
       return out;
     }
     out.push(this.status(held, vid, held.state));

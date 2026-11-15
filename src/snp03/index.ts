@@ -353,24 +353,92 @@ export function payFilter(identity: string, chain: string): Filter {
   return { kinds: [KIND_PAY], authors: [identity], "#d": [chain, LIGHTNING] };
 }
 
+/** What a payer does with a payment to a pay announcement, by its `min` (SNP-03 §Pay): `pay` it, `carry` it over to
+ * the next payment (below `min`), or `none` — `min` is in a unit it cannot compare, and it does not pay by it. */
+export type Due = "pay" | "carry" | "none";
+
+const MSAT_PER: Readonly<Record<string, bigint>> = { sat: 1000n, msat: 1n };
+
 /**
- * Of an identity's pay announcements, the one a payer uses (SNP-03 §Pay): for work on a chain, that chain's
- * announcement first, then the `lightning` one; for anything not tied to a chain (`chain` undefined), the
- * `lightning` one. Announcements by another key are ignored; of several versions, the latest wins.
+ * Compares a payment of `amount` in `unit` with `p`'s `min` (SNP-03 §Pay): only in the same unit, or between `sat`
+ * and `msat` (1 sat = 1000 msat); any other unit is `none`. Units are compared exactly (`SAT` is not `sat`). A
+ * negative amount is no payment: `none`.
  */
-export function selectPayAnnouncement(
-  identity: string,
-  announcements: Iterable<PayAnnouncement>,
-  chain?: string,
-): PayAnnouncement | undefined {
-  const latest = new Map<string, PayAnnouncement>();
-  for (const a of announcements) {
-    if (a.event.pubkey !== identity) continue;
-    const cur = latest.get(a.d);
-    if (!cur || a.event.created_at > cur.event.created_at || (a.event.created_at === cur.event.created_at && a.event.id < cur.event.id))
-      latest.set(a.d, a);
+export function minDue(p: Pay, amount: bigint, unit: string): Due {
+  if (amount < 0n) return "none";
+  if (!p.min) return "pay";
+  let [m, a] = [p.min.amount, amount];
+  if (p.min.unit !== unit) {
+    const mu = Object.hasOwn(MSAT_PER, p.min.unit) ? MSAT_PER[p.min.unit] : undefined;
+    const au = Object.hasOwn(MSAT_PER, unit) ? MSAT_PER[unit] : undefined;
+    if (mu === undefined || au === undefined) return "none";
+    [m, a] = [m * mu, a * au];
   }
-  return (chain !== undefined ? latest.get(chain) : undefined) ?? latest.get(LIGHTNING);
+  return a < m ? "carry" : "pay";
+}
+
+// ---------------------------------------------------------------------------------------------- versions
+
+/** A parsed announcement of any of the three kinds. */
+export type Announcement = ProviderAnnouncement | NspAnnouncement | PayAnnouncement;
+
+/** Validates a signed announcement by its kind: {@link parseProvider}, {@link parseNsp} or {@link parsePay}. */
+export function parseAnnouncement(e: unknown, reg: Registry = REGISTRY): Parsed<Announcement> {
+  const kind = (e as { kind?: unknown } | null)?.kind;
+  if (kind === KIND_PROVIDER) return parseProvider(e, reg);
+  if (kind === KIND_NSP) return parseNsp(e);
+  if (kind === KIND_PAY) return parsePay(e);
+  return { ok: false, reason: "kind" };
+}
+
+/**
+ * Whether `e` is a version of the announcement at `addr` (SNP-03 §Common rules): an event of its kind, by its
+ * author, whose first `d` value is its `d` (empty without one, as NIP-01), with a valid id and signature. Any other
+ * event — a forged one above all — is no version: it can neither replace nor void the announcement.
+ */
+export function isVersion(e: unknown, addr: string): e is NostrEvent {
+  if (!verifyEvent(e)) return false;
+  const d = e.tags.find((t) => t[0] === "d")?.[1] ?? "";
+  return `${e.kind}:${e.pubkey}:${d}` === addr;
+}
+
+/**
+ * The version that is the announcement at `addr`: of the versions among `events` ({@link isVersion}), the one with
+ * the greatest `created_at`, then the lowest id; `undefined` when there is none. It is the announcement whether or
+ * not it is valid: see {@link currentAnnouncement}.
+ */
+export function newestVersion(events: Iterable<NostrEvent>, addr: string): NostrEvent | undefined {
+  let best: NostrEvent | undefined;
+  for (const e of events) {
+    if (!isVersion(e, addr)) continue;
+    if (!best || e.created_at > best.created_at || (e.created_at === best.created_at && e.id < best.id)) best = e;
+  }
+  return best;
+}
+
+/**
+ * The announcement at `addr`: its {@link newestVersion} parsed, `undefined` when `events` hold no version. When the
+ * newest version breaks a rule of its kind the result is not ok: the address has no valid announcement, and no
+ * older version is used in its place. Withdrawal and expiration are separate checks ({@link isLive}).
+ */
+export function currentAnnouncement(events: Iterable<NostrEvent>, addr: string, reg: Registry = REGISTRY): Parsed<Announcement> | undefined {
+  const e = newestVersion(events, addr);
+  return e === undefined ? undefined : parseAnnouncement(e, reg);
+}
+
+/**
+ * Of an identity's pay announcement events, the one a payer uses (SNP-03 §Pay): for work on a chain, that chain's
+ * announcement first, then the `lightning` one; for anything not tied to a chain (`chain` undefined), the
+ * `lightning` one. Each is the address's {@link currentAnnouncement}: events by another key or forged are no
+ * version, and an address whose newest version is invalid has none (no older version stands in).
+ */
+export function selectPayAnnouncement(identity: string, events: Iterable<NostrEvent>, chain?: string): PayAnnouncement | undefined {
+  const all = [...events];
+  for (const d of chain !== undefined ? [chain, LIGHTNING] : [LIGHTNING]) {
+    const cur = currentAnnouncement(all, `${KIND_PAY}:${identity}:${d}`);
+    if (cur?.ok) return cur.value as PayAnnouncement;
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------------------------- withdrawal

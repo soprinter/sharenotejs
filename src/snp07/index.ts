@@ -8,20 +8,23 @@
 import { bytesToBigInt, concatBytes, occurrences, reversed, toHex } from "../bytes.js";
 import { type EventTemplate } from "../nostr.js";
 import { httpAuthTemplate } from "../nip98.js";
-import { type RecordFields, type ZBit, isZBit, sha256d, target } from "../snp01/index.js";
+import { type RecordFields, type ZBit, isZBit, sha256d, target, verifyRecord } from "../snp01/index.js";
 import {
   COMMITMENT_SIZE,
   MARKER,
   MAX_BRANCH,
   PARENT_POW,
+  REGISTRY,
   branchRoot,
   buildMergedNote,
+  isAuxAlgorithm,
   commitment,
   encodeHeader,
   parentHash,
   parseCoinbase,
   readCompactSize,
   slot,
+  unpackProof,
   zchainHash,
 } from "../snp02/index.js";
 import type { Nsp } from "../snp03/index.js";
@@ -40,6 +43,7 @@ export interface WorkRequest {
 
 /** `snp07.v1.Template`. Hashes in raw byte order. */
 export interface Template {
+  /** Unique across all the NSP's streams, never reused (SNP-07 §Blocks). */
   readonly id: string;
   /** Event id of the `kind:31725` version in effect. */
   readonly announcement: string;
@@ -64,7 +68,7 @@ export interface Template {
 /** `snp07.v1.BlockSubmission`. */
 export interface BlockSubmission {
   readonly templateId: string;
-  /** The SN4U merged note record. */
+  /** The SN4U merged record: a block, and a share only when `H ≤ T(z)`. */
   readonly note: Uint8Array;
 }
 
@@ -317,10 +321,11 @@ export function bitsToTarget(bits: number): bigint {
 }
 
 /**
- * The largest Z-bit whose target is at least the parent target of compact `bits` — the client rule of SNP-07
- * §Blocks: a client mines at a Z-bit whose target is at least the parent target, so every block is also a share.
+ * The largest Z-bit whose target is at least the parent target of compact `bits`: mining at it or below, every block
+ * is also a share. SNP-07 §Blocks lets a client that chooses its own Z-bit lower it so; a job whose Z-bit is fixed —
+ * an ask's or an order's `z` — is not clamped, and every header that clears `bits` is still a block, share or not.
  * `1z00` on regtest (`0x207fffff`); `undefined` for bits whose target no Z-bit reaches (zero, negative,
- * overflowing, or above `T(1z00) = 2^255`). Clamp a chosen Z-bit with {@link clampZBit} before building the job.
+ * overflowing, or above `T(1z00) = 2^255`).
  */
 export function maxZBitForBits(bits: number): ZBit | undefined {
   let t: bigint;
@@ -340,7 +345,8 @@ export function maxZBitForBits(bits: number): ZBit | undefined {
 
 /**
  * `z` when its target is at least the parent target of `bits`, else {@link maxZBitForBits}: the Z-bit to mine at
- * for a wanted `z`. On regtest every wanted Z-bit above `1z00` clamps to `1z00`; on mainnet-like bits it is kept.
+ * for a Z-bit the client chooses itself (never an ask's or order's `z`). On regtest every wanted Z-bit above `1z00`
+ * clamps to `1z00`; on mainnet-like bits it is kept.
  * `undefined` when no Z-bit reaches the target; throws a `RangeError` for an invalid `z`.
  */
 export function clampZBit(z: ZBit, bits: number): ZBit | undefined {
@@ -350,9 +356,65 @@ export function clampZBit(z: ZBit, bits: number): ZBit | undefined {
   return target(z) < target(m) ? m : z;
 }
 
-/** Whether a merged note's `H` (big-endian) also clears the parent's `bits`: a block, to submit at once. */
+/** Whether a merged record's `H` (big-endian) clears the parent's `bits`: a block, to submit at once, share or not. */
 export function isBlock(hash: Uint8Array, bits: number): boolean {
   return bytesToBigInt(hash) <= bitsToTarget(bits);
+}
+
+/**
+ * A `BlockSubmission`'s record as the NSP checks it (SNP-07 §Blocks): a merged record that passes SNP-02
+ * §Verification checks 1–3, its parent header, its block id and `H`. A client submits every header that clears
+ * `bits`, whatever its job's Z-bit, so a block is a share — a note at its Z-bit — only when `share`.
+ */
+export interface Block {
+  readonly fields: RecordFields;
+  /** The 80-byte parent header. */
+  readonly header: Uint8Array;
+  /** The parent proof of work, big-endian. */
+  readonly hash: Uint8Array;
+  /** The parent block id, SHA-256d of the header, display order (64 lowercase hex). */
+  readonly id: string;
+  /** Whether `H ≤ T(z)` of the record's Z-bit: the block is also a share. */
+  readonly share: boolean;
+}
+
+/** A submission the NSP refuses: `INVALID_ARGUMENT`, with why. */
+export type SubmissionCheck = { readonly ok: true; readonly block: Block } | { readonly ok: false; readonly code: "INVALID_ARGUMENT"; readonly reason: string };
+
+/**
+ * A `BlockSubmission`'s record checked without its template: SNP-01 record checks 1–4 and SNP-02 §Verification
+ * checks 1–3 in an `-aux` algorithm, `H` computed but not compared with the record's target. An NSP finds a block
+ * it already submitted by its `id` before it looks the template up: a repeated `SubmitBlock` answers the block's
+ * earlier result, whether or not its template is still known.
+ */
+export function parseBlock(record: Uint8Array): SubmissionCheck {
+  const v = verifyRecord(record, REGISTRY);
+  const structural = v.verdict === "ATTRIBUTED" || (v.verdict === "REJECT" && v.reason === "5.4");
+  if (!structural || !v.fields || !v.hash) return { ok: false, code: "INVALID_ARGUMENT", reason: `not a merged record: ${v.reason ?? v.verdict}` };
+  if (!isAuxAlgorithm(v.fields.algorithm)) return { ok: false, code: "INVALID_ARGUMENT", reason: `not a merged record (${v.fields.algorithm})` };
+  const header = unpackProof(v.fields.nonce)!.header; // checked by verifyRecord
+  return { ok: true, block: { fields: v.fields, header, hash: v.hash, id: toHex(reversed(sha256d(header))), share: v.verdict === "ATTRIBUTED" } };
+}
+
+/**
+ * The NSP's check of a `BlockSubmission`'s record for the template `t` it names (SNP-07 §Blocks): {@link parseBlock},
+ * the header clears `t.bits`, and its time lies in `t`'s rolling range, where the NSP MUST accept a block. The
+ * record need not be a share: the NSP checks the parent's proof of work against `bits`, not `H ≤ T(z)`. An unknown or
+ * expired template (`NOT_FOUND`) is the caller's lookup.
+ */
+export function checkSubmission(t: Pick<Template, "bits" | "time">, record: Uint8Array): SubmissionCheck {
+  const p = parseBlock(record);
+  if (!p.ok) return p;
+  let parent: bigint;
+  try {
+    parent = bitsToTarget(t.bits);
+  } catch {
+    parent = 0n; // bits that encode no target: nothing clears them
+  }
+  if (parent <= 0n || bytesToBigInt(p.block.hash) > parent) return { ok: false, code: "INVALID_ARGUMENT", reason: "the header does not clear bits" };
+  const time = new DataView(p.block.header.buffer, p.block.header.byteOffset).getUint32(68, true);
+  if (!inRollingRange(t, time)) return { ok: false, code: "INVALID_ARGUMENT", reason: "header time outside the template's rolling range" };
+  return p;
 }
 
 /** The parent proof-of-work `H` of a header in an `-aux` algorithm (byte-reversed, big-endian). */

@@ -18,9 +18,11 @@ import {
   buildJob,
   callAuthTemplate,
   callUrl,
+  checkSubmission,
   checkTemplate,
   headerHash,
   isBlock,
+  parseBlock,
 } from "../src/snp07/index.js";
 import { NOW, vector } from "./helpers.js";
 
@@ -280,5 +282,38 @@ describe("snp07 transport, blocks, tips", () => {
     expect(tip.tip).toBe("b1");
     tip.apply({ type: ChainEventType.TYPE_UNSPECIFIED, height: 0n, block: "x", prevBlock: "y" });
     expect(tip.tip).toBe("b1");
+  });
+});
+
+describe("snp07 NSP answers (R2-A-01, -02, -03)", () => {
+  it("answers each submission: every header clearing bits is a block, share or not; a block sent again answers its earlier result", () => {
+    const n = V.nsp;
+    const ids = n.streams.flatMap((st: { templates: string[] }) => st.templates);
+    expect(new Set(ids).size).toBe(ids.length);
+    const submitted = new Set<string>();
+    let noShare = false;
+    for (const c of n.submissions) {
+      const rec = fromHex(c.record);
+      let got: { answer: string; block: string | null; share: boolean | null } = { answer: "INVALID_ARGUMENT", block: null, share: null };
+      const p = parseBlock(rec);
+      if (p.ok && submitted.has(p.block.id)) got = { answer: "earlier", block: p.block.id, share: p.block.share };
+      else if (p.ok && (!c.served.includes(c.template_id) || !n.templates[c.template_id])) got = { ...got, answer: "NOT_FOUND" };
+      else if (p.ok) {
+        const r = checkSubmission(template(n.templates[c.template_id]), rec);
+        if (r.ok) {
+          submitted.add(r.block.id);
+          got = { answer: "submit", block: r.block.id, share: r.block.share };
+          if (!r.block.share) noShare = true;
+        }
+      }
+      expect(got, c.case).toEqual({ answer: c.expect, block: c.block, share: c.share });
+    }
+    expect(noShare).toBe(true);
+  });
+
+  it("refuses records that are not merged ones, and bits that encode no target", () => {
+    expect(parseBlock(new Uint8Array([1, 2, 3])).ok).toBe(false);
+    expect(checkSubmission({ bits: 0x01800000, time: T.time }, fromHex(V.note.record)).ok).toBe(false);
+    expect(checkSubmission(T, fromHex(V.note.record))).toMatchObject({ ok: true, block: { share: true } });
   });
 });
