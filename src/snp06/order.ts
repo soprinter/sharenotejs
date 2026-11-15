@@ -7,7 +7,8 @@
 import { isDecimal, isLowerHex, isLowerHexOf } from "../bytes.js";
 import { type EventTemplate, type Rumor, type Tag, isWssUrl, isXOnlyHex, makeRumor, tagsNamed } from "../nostr.js";
 import { type ZBit, parseZBit, target, weight } from "../snp01/index.js";
-import { DEFAULT_HORIZON, KIND_PROVIDER, type Price, type Provider } from "../snp03/index.js";
+import * as snp03 from "../snp03/index.js";
+import { DEFAULT_HORIZON, KIND_PROVIDER, type Price, type ProviderAnnouncement } from "../snp03/index.js";
 
 /** The order kind: customer → provider. Every SNP-06 rumor travels as a NIP-59 gift wrap to the recipient's `kind:10050` inbox relays. */
 export const KIND_ORDER = 1724;
@@ -18,8 +19,8 @@ export const KIND_STATUS = 1731;
 
 /** Largest binding an order may ask for, in bytes. */
 export const MAX_BINDING = 1024;
-/** The most `relay` tags an order may carry (SNP-06 §The order, check 8). */
-export const MAX_RELAYS = 8;
+/** The most `relay` tags an order may carry (SNP-06 §The order, check 8), as for an SNP-03 pay announcement and an SNP-04 offer. */
+export const MAX_RELAYS = snp03.MAX_RELAYS;
 /** The largest `count` or `expiration`: 2^53 − 1, exact in every common integer type. */
 export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 
@@ -149,6 +150,14 @@ export function parseService(a: string): { provider: string; d: string } | undef
 
 /** What a provider announces for one service (SNP-03 `kind:31724`). */
 export interface Terms {
+  /**
+   * The id of the announcement version the terms are read from, and its address `31724:<provider>:<d>`;
+   * {@link termsOf} sets both. An order relies on one version, its `e` and `a`: a customer checks its quotes against
+   * that version's terms only, so {@link Customer} and {@link checkQuote} refuse terms of another
+   * ({@link termsForOrder}). A provider's own terms need neither.
+   */
+  readonly version?: string;
+  readonly address?: string;
   /** The largest Z-bit per algorithm (`g`). */
   readonly largest: ReadonlyMap<string, ZBit>;
   /** The most notes per order. */
@@ -159,14 +168,29 @@ export interface Terms {
   readonly horizon?: number;
 }
 
-/** The terms of a parsed provider announcement. */
-export function termsOf(p: Pick<Provider, "algorithms" | "max" | "prices" | "horizon">): Terms {
+/** The terms of a parsed provider announcement ({@link snp03.parseProvider}), with its version and address. */
+export function termsOf(p: Pick<ProviderAnnouncement, "d" | "algorithms" | "max" | "prices" | "horizon" | "event">): Terms {
   return {
+    version: p.event.id,
+    address: `${KIND_PROVIDER}:${p.event.pubkey}:${p.d}`,
     largest: new Map(p.algorithms.map((a) => [a.algorithm, a.max])),
     max: p.max,
     prices: new Map(p.prices.map((x) => [x.algorithm, x])),
     horizon: p.horizon ?? DEFAULT_HORIZON,
   };
+}
+
+/** Thrown for terms that are not those of the announcement version an order names (its `e` and `a`). */
+export class TermsVersionError extends TypeError {
+  constructor(t: Pick<Terms, "version" | "address">, o: Pick<Order, "version" | "service">) {
+    super(`snp06: the terms are not those of the announcement version the order names: terms of ${t.version} at ${t.address}, the order names ${o.version} at ${o.service}`);
+    this.name = "TermsVersionError";
+  }
+}
+
+/** Whether the terms are those of the announcement version `o` names: `version` is its `e` and `address` its `a`. */
+export function termsForOrder(t: Pick<Terms, "version" | "address">, o: Pick<Order, "version" | "service">): boolean {
+  return t.version === o.version && t.address === o.service;
 }
 
 /** The cap on an order's cost (SNP-06 §Pricing): `⌈amount · count · w(z) / w(price Z-bit)⌉`, exactly. A provider must not ask more. */

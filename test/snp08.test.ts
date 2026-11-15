@@ -604,3 +604,20 @@ describe("snp08 gift wraps", () => {
     expect(inboxRelaysFilter(B)).toEqual({ kinds: [10050], authors: [B] });
   });
 });
+
+// R3-A-15: a rig with no queue bound set (absent, or 0) takes every ask; one with a bound refuses past it with
+// queue-full (SNP-08 §Queue), as go and py.
+describe("R3-A-15 queue bounds", () => {
+  it("replays queue_bounds; absent and 0 are no bound", () => {
+    expect(V.queue_bounds.length).toBe(2);
+    for (const c of V.queue_bounds) {
+      const rig = new Rig({ owners: c.rig.owners, algorithms: c.rig.algorithms, defaultZ: c.rig.default_z, ...(c.rig.max_queue != null ? { maxQueue: c.rig.max_queue } : {}) });
+      for (const s of c.steps) expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(s.expect);
+    }
+    const u = V.queue_bounds[0];
+    for (const maxQueue of [undefined, 0]) {
+      const rig = new Rig({ owners: u.rig.owners, algorithms: u.rig.algorithms, defaultZ: u.rig.default_z, ...(maxQueue !== undefined ? { maxQueue } : {}) });
+      for (const s of u.steps) for (const st of rig.ask(s.input.rumor, s.input.now)) expect(st.state, `${maxQueue}: ${s.case}`).not.toBe("refused");
+    }
+  });
+});

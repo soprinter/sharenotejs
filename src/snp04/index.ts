@@ -21,6 +21,7 @@ import {
   weight,
 } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
+import { MAX_RELAYS } from "../snp03/index.js";
 
 /** The offer kind. */
 export const KIND_OFFER = 1726;
@@ -61,6 +62,7 @@ export type OfferRule =
   | "g"
   | "z"
   | "relay"
+  | "max-relays"
   | "reward"
   | "closes"
   | "target"
@@ -76,6 +78,7 @@ export const OFFER_RULE_TEXT: Readonly<Record<OfferRule, string>> = Object.freez
   g: "exactly one g",
   z: "exactly one z",
   relay: "at least one relay",
+  "max-relays": "at most 8 relays",
   reward: "at most one reward",
   closes: "at most one closes",
   target: "at most one target",
@@ -130,6 +133,7 @@ function readOffer(e: EventTemplate, reg: Registry): { ok: true; offer: Offer } 
   if (g!.length !== 1) return bad("g");
   if (z!.length !== 1) return bad("z");
   if (relays!.length < 1) return bad("relay");
+  if (relays!.length > MAX_RELAYS) return bad("max-relays");
   if (rw!.length > 1) return bad("reward");
   if (cl!.length > 1) return bad("closes");
   if (tg!.length > 1) return bad("target");

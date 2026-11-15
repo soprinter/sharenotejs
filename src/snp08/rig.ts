@@ -17,7 +17,10 @@ export interface RigConfig {
   readonly algorithms: readonly string[];
   /** The rig's share size: the Z-bit of each note when an ask has no `z`. */
   readonly defaultZ: string;
-  /** Most asks queued or running; more are refused `queue-full`. Default 8. */
+  /**
+   * Most asks queued or running; a new ask past it is refused `queue-full` (SNP-08 §Queue). Absent, 0 or less: no
+   * bound, the queue is unbounded (as go-sharenote and sharenotelib).
+   */
   readonly maxQueue?: number;
   /** Furthest `expiration` ahead the rig accepts, in seconds; further is refused `over-limit`. Default unbounded. */
   readonly maxAhead?: number;
@@ -209,7 +212,8 @@ export class Rig {
 
     let held = a;
     if (!held) {
-      if (this.queue().length >= (this.cfg.maxQueue ?? 8)) return refuse("queue-full");
+      const max = this.cfg.maxQueue ?? 0;
+      if (max > 0 && this.queue().length >= max) return refuse("queue-full");
       held = { owner: r.pubkey, d: p.ask.d, arrival: ++this.arrivals, state: "queued", version: [r.created_at, vid], expiration: exp, progress: 0n, notes: 0 };
       this.asks.set(key, held);
     }

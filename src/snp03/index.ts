@@ -43,6 +43,18 @@ export type AnnouncementFailure =
 /** A parse result. */
 export type Parsed<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: AnnouncementFailure };
 
+/** The most `relay` tags a pay announcement may carry; an SNP-04 offer and an SNP-06 order are bounded the same. */
+export const MAX_RELAYS = 8;
+
+/**
+ * Whether a relay list is within the bound of a pay announcement's (and an SNP-04 offer's or SNP-06 order's) `relay`
+ * tags: at most {@link MAX_RELAYS}, each a `wss://` URL. An event whose list is not is invalid: refuse it, never
+ * truncate the list.
+ */
+export function validRelays(relays: readonly string[]): boolean {
+  return relays.length <= MAX_RELAYS && relays.every(isWssUrl);
+}
+
 /** Whether `s` names a chain: its genesis block id, 64 lowercase hex characters. */
 export function isChainId(s: string): boolean {
   return isLowerHexOf(s, 32);
@@ -338,7 +350,7 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
     min = { amount: BigInt(amount), unit };
   }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
-  if (!relays.every(isWssUrl)) return { ok: false, reason: "relay" };
+  if (!validRelays(relays)) return { ok: false, reason: "relay" };
   return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
 }
 

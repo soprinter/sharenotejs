@@ -1,4 +1,5 @@
 import fc from "fast-check";
+import { MAX_RELAYS, validRelays } from "../src/snp03/index.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
 import {
   KIND_DELETION,
@@ -365,5 +366,21 @@ describe("snp03 withdrawal and expiration", () => {
     expect(parseProvider(signEvent(providerTemplate({ ...prov, expiration: 0 }, NOW), sk(SK.PROVIDER)))).toMatchObject({ ok: true, value: { expiration: 0 } });
     const broken = signEvent({ ...V.nsp, tags: [...V.nsp.tags, ["expiration", "01"]] }, sk(SK.SERVICE));
     expect(isLive(broken, [], 0)).toBe(false);
+  });
+});
+
+// R3-A-03: a pay announcement carries at most 8 relay tags, each wss; one with more is not valid (never truncated).
+describe("R3-A-03 pay relays", () => {
+  const V3 = vector("snp03.json");
+  it("validRelays and parsePay bound the list at 8", () => {
+    const rs = (n: number) => Array.from({ length: n }, (_, i) => `wss://r${i}.example`);
+    expect(MAX_RELAYS).toBe(8);
+    expect(validRelays(rs(8))).toBe(true);
+    expect(validRelays(rs(9))).toBe(false);
+    expect(validRelays(["https://r.example"])).toBe(false);
+    const edge = (name: string) => V3.tag_edges.find((c: { case: string }) => c.case === name).announcement;
+    const eight = parsePay(edge("pay: 8 relays, the most"));
+    expect(eight.ok && eight.value.relays.length).toBe(8);
+    expect(parsePay(edge("pay: 9 relays"))).toEqual({ ok: false, reason: "relay" });
   });
 });

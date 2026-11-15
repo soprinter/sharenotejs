@@ -6,7 +6,7 @@
 import { isLowerHexOf } from "../bytes.js";
 import { type EventTemplate, type Tag, type UnsignedEvent } from "../nostr.js";
 import { hrpAmountMsat, invoiceHrp } from "../snp05/index.js";
-import { KIND_QUOTE, type Order, type Terms, oneValue, orderCap, orderProvider, rumorExpiration } from "./order.js";
+import { KIND_QUOTE, type Order, type Terms, TermsVersionError, oneValue, orderCap, orderProvider, rumorExpiration, termsForOrder } from "./order.js";
 
 /** A quote: the provider's one BOLT11 invoice for an order, payable until `expiration`. */
 export interface Quote {
@@ -146,9 +146,11 @@ export interface QuoteCheck {
  * Whether to pay a quote (SNP-06 §Paying, step 2): from the order's provider and naming the order; a valid quote; no
  * quote paid for the order before; not within `margin` seconds of its expiration or past it; an invoice with an
  * amount on `network`, in form and expiring no later than the quote ({@link invoiceExpiry}); and, when the terms price the order's algorithm, a price in `sat` or `msat` and an amount of
- * at most the cap. The amount is read from the invoice's human-readable part.
+ * at most the cap. The amount is read from the invoice's human-readable part. Throws {@link TermsVersionError} for
+ * terms of another version than the order names ({@link termsForOrder}).
  */
 export function checkQuote(c: QuoteCheck): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
+  if (!termsForOrder(c.terms, c.order)) throw new TermsVersionError(c.terms, c.order);
   const no = (reason: QuoteRefusal) => ({ pay: false as const, reason });
   const r = c.quote;
   if (r.kind !== KIND_QUOTE || r.pubkey !== orderProvider(c.order) || oneValue(r.tags, "e") !== c.orderId) return no("not-for-order");

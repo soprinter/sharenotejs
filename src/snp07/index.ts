@@ -192,6 +192,8 @@ export interface Job {
   header(nonce: number, opts?: { time?: number; version?: number }): Uint8Array;
   /** The merged note for a header of this job. */
   note(header: Uint8Array): Uint8Array;
+  /** The job's share target: {@link shareTarget} of its Z-bit and the template's `bits`. */
+  shareTarget(): bigint;
 }
 
 /**
@@ -234,6 +236,9 @@ export function buildJob(t: Template, fields: JobFields, extranonce: Uint8Array)
     },
     note(header) {
       return buildMergedNote({ fields, proof: { header, ...proofParts } });
+    },
+    shareTarget() {
+      return shareTarget(fields.zbit, t.bits);
     },
   };
 }
@@ -354,6 +359,46 @@ export function clampZBit(z: ZBit, bits: number): ZBit | undefined {
   const m = maxZBitForBits(bits);
   if (m === undefined) return undefined;
   return target(z) < target(m) ? m : z;
+}
+
+/** The parent target of `bits`, throwing a `RangeError` for bits that encode no target (zero, negative, overflowing). */
+function blockTarget(bits: number): bigint {
+  const t = bitsToTarget(bits);
+  if (t <= 0n) throw new RangeError("compact bits encode no target");
+  return t;
+}
+
+/**
+ * A job's share target (SNP-07 §Blocks): the easier — the larger — of `T(z)` and the parent target of compact
+ * `bits`. A client tests every header against both and keeps every header at or below it: a share, a block or both
+ * ({@link classifyHeader}). Throws a `RangeError` for an invalid `z` or bits that encode no target.
+ */
+export function shareTarget(z: ZBit, bits: number): bigint {
+  if (!isZBit(z)) throw new RangeError(`not a Z-bit: z=${z.z} cc=${z.cc}`);
+  const parent = blockTarget(bits);
+  const t = target(z);
+  return t > parent ? t : parent;
+}
+
+/** What one header of a job is (SNP-07 §Blocks): a share, a block, each independently, and whether to submit it. */
+export interface HeaderOutcome {
+  /** `H` is at most `T(z)`: a note. */
+  readonly share: boolean;
+  /** `H` is at most the parent target of `bits`. */
+  readonly block: boolean;
+  /** The client MUST submit it: every header that clears `bits`, whatever the job's Z-bit — a block that is no share included. */
+  readonly submit: boolean;
+}
+
+/**
+ * Tests a header's proof of work `hash` (big-endian) of a job of Z-bit `z` under compact `bits` against both targets
+ * (SNP-07 §Blocks). Throws a `RangeError` for an invalid `z` or bits that encode no target.
+ */
+export function classifyHeader(hash: Uint8Array, z: ZBit, bits: number): HeaderOutcome {
+  if (!isZBit(z)) throw new RangeError(`not a Z-bit: z=${z.z} cc=${z.cc}`);
+  const h = bytesToBigInt(hash);
+  const block = h <= blockTarget(bits);
+  return { share: h <= target(z), block, submit: block };
 }
 
 /** Whether a merged record's `H` (big-endian) clears the parent's `bits`: a block, to submit at once, share or not. */

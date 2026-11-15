@@ -33,6 +33,7 @@ const RULE: Record<string, OfferRule> = {
   "exactly one g": "g",
   "exactly one z": "z",
   "at least one relay": "relay",
+  "at most 8 relays": "max-relays",
   "at most one reward": "reward",
   "at most one closes": "closes",
   "every listed tag well-formed": "well-formed",
@@ -87,7 +88,7 @@ describe("snp04 vectors", () => {
   });
 
   it("rule and check texts, and the reward mode", () => {
-    expect(Object.keys(OFFER_RULE_TEXT).length).toBe(12);
+    expect(Object.keys(OFFER_RULE_TEXT).length).toBe(13);
     expect(rewardMode(offer)).toBe("offer");
     expect(rewardMode(valid(V.on_target.offer))).toBe("target");
     expect(rewardMode(valid(V.via_events.offer))).toBe("via");
@@ -213,5 +214,16 @@ describe("snp04 offers", () => {
     const o = valid(V.via_events.offer);
     const c = V.via_events.answering[0];
     expect(answers(o, fromHex(c.record), { ...c.event, sig: "00".repeat(64) })).toMatchObject({ ok: false, failure: "event-signed" });
+  });
+});
+
+// R3-A-03: an offer lists 1 to 8 relays; one with more is not valid (never truncated).
+describe("R3-A-03 offer relays", () => {
+  it("9 relays break at most 8 relays; 8 are valid", () => {
+    const nine = V.invalid_offers.find((c: { case: string }) => c.case === "9 relays");
+    expect(validateOffer(nine.offer)).toEqual({ ok: false, rule: "max-relays" });
+    const eight = V.offer_edges.find((c: { case: string }) => c.case === "8 relays, the most");
+    const v = validateOffer(eight.offer);
+    expect(v.ok && v.offer.relays.length).toBe(8);
   });
 });

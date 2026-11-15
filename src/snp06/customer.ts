@@ -5,7 +5,7 @@
  */
 import type { UnsignedEvent } from "../nostr.js";
 import { type DeliveredNote, DeliveryLedger } from "./delivery.js";
-import { type Order, type Reason, type Terms, orderProvider } from "./order.js";
+import { type Order, type Reason, type Terms, TermsVersionError, orderProvider, termsForOrder } from "./order.js";
 import { type Quote, type QuoteRefusal, checkQuote } from "./quote.js";
 import { type OrderState, parseStatus } from "./status.js";
 
@@ -32,7 +32,7 @@ export interface CustomerConfig {
   /** The order placed, and its id (the order rumor's id). */
   readonly order: Order;
   readonly orderId: string;
-  /** The terms of the announcement version the order names (`e`). */
+  /** The terms of the announcement version the order names (`e`), else the constructor throws {@link TermsVersionError}. */
   readonly terms: Terms;
   /** The ledger of received notes, shared across the customer's orders and ordering keys. */
   readonly ledger: DeliveryLedger;
@@ -81,6 +81,7 @@ export class Customer {
   /** The customer's view of `cfg.order`, resuming its phase from `cfg.store` when given. */
   constructor(private readonly cfg: CustomerConfig) {
     if (!/^[0-9a-f]{64}$/.test(cfg.orderId) || orderProvider(cfg.order) === undefined) throw new TypeError("snp06: an order with its id and a provider service");
+    if (!termsForOrder(cfg.terms, cfg.order)) throw new TermsVersionError(cfg.terms, cfg.order);
     this.store = cfg.store ?? new MemoryPhases();
     const p = this.store.phase(cfg.orderId);
     if (p) {

@@ -32,6 +32,8 @@ import {
   statusRumors,
   statusTemplate,
   termsOf,
+  termsForOrder,
+  TermsVersionError,
   validateOrder,
   MemoryChecked,
   MemoryPhases,
@@ -146,10 +148,12 @@ describe("snp06 vectors", () => {
     },
   );
 
-  it.each<{ case: string; quote: Rumor; announcement: unknown; now: number; network: string; margin: number; paid_before: boolean; expect: { pay: boolean; reason: string | null } }>(V.quotes)(
+  it.each<{ case: string; order: Rumor; quote: Rumor; announcement: unknown; now: number; network: string; margin: number; paid_before: boolean; expect: { pay: boolean; reason: string | null } }>(V.quotes)(
     "quote: $case",
     (c) => {
-      const r = checkQuote({ quote: c.quote, order, orderId: V.order_id, terms: terms(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before });
+      const po = parseOrder(c.order);
+      if (!po.ok) throw new Error(po.error);
+      const r = checkQuote({ quote: c.quote, order: po.order, orderId: eventId(c.order), terms: terms(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before });
       expect({ pay: r.pay, reason: r.pay ? null : r.reason }).toEqual(c.expect);
     },
   );
@@ -481,5 +485,27 @@ describe("snp06 delivery ledger", () => {
   it("an unbound order wants an empty binding", () => {
     const { binding: _b, ...unbound } = order;
     expect(checkDeliveredNote(unbound, recs[0]!, new DeliveryLedger()).failed).toBe(2);
+  });
+});
+
+// R3-A-09: terms carry the version and address they were read from; a customer refuses terms of another version or
+// service than its order names, in the Customer and in checkQuote.
+describe("R3-A-09 terms of the order's version", () => {
+  it("termsOf sets version and address; Customer and checkQuote refuse others", () => {
+    expect(MAIN.version).toBe(V.announcement.id);
+    expect(MAIN.address).toBe(order.service);
+    expect(termsForOrder(MAIN, order)).toBe(true);
+    const others = V.quotes.filter((c: { announcement: { id: string } }) => c.announcement.id !== V.announcement.id);
+    expect(others.length).toBeGreaterThan(0);
+    for (const c of others) {
+      const other = terms(c.announcement);
+      expect(() => checkQuote({ quote: c.quote, order, orderId: V.order_id, terms: other, now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before }), c.case).toThrow(TermsVersionError);
+      expect(() => new Customer({ order, orderId: V.order_id, terms: other, ledger: new DeliveryLedger(), network: "lnbc" }), c.case).toThrow(TermsVersionError);
+      const po = parseOrder(c.order);
+      if (!po.ok) throw new Error(po.error);
+      expect(() => new Customer({ order: po.order, orderId: eventId(c.order), terms: other, ledger: new DeliveryLedger(), network: "lnbc" })).not.toThrow();
+    }
+    for (const bad of [{ ...MAIN, version: undefined }, { ...MAIN, address: undefined }, { ...MAIN, address: `${order.service}x` }])
+      expect(() => new Customer({ order, orderId: V.order_id, terms: bad, ledger: new DeliveryLedger(), network: "lnbc" })).toThrow(TermsVersionError);
   });
 });

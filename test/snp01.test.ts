@@ -26,6 +26,7 @@ import {
   split,
   sumWeights,
   tally,
+  MixedAlgorithmsError,
   target,
   targetOfWeight,
   verifyRecord,
@@ -319,9 +320,24 @@ describe("snp01 record", () => {
     expect(noteKey("sha256d", v.hash!)).toBe(`sha256d:${V.worked_example.H}`);
     const sc = verifyRecord(fromHex(V.records.find((r: { case: string }) => r.case === "unbound scrypt 4z00").record));
     const bad = verifyRecord(encodeRecord({ ...fields, zbit: { z: 30, cc: 0 } }));
-    const t = tally("sha256d", [v, v, sc, bad]);
+    const t = tally("sha256d", [v, v, bad]);
     expect(t.weight).toBe(weight({ z: 20, cc: 0 }));
     expect([...t.keys]).toEqual([noteKey("sha256d", v.hash!)]);
+  });
+
+  // R3-A-14: a note in another algorithm is an error, never left out silently (as go and py).
+  it("R3-A-14: tally refuses a note in another algorithm; one_algorithm vectors", () => {
+    const v = verifyRecord(WORKED);
+    const sc = verifyRecord(fromHex(V.records.find((r: { case: string }) => r.case === "unbound scrypt 4z00").record));
+    expect(() => tally("sha256d", [v, sc])).toThrow(MixedAlgorithmsError);
+    expect(V.one_algorithm.length).toBeGreaterThan(0);
+    for (const c of V.one_algorithm as { case: string; notes: string[]; algorithm: string; weight: string | null; error: string | null }[]) {
+      const vs = c.notes.map((n) => verifyRecord(fromHex(n)));
+      const alg = vs[0]!.fields!.algorithm;
+      expect(alg, c.case).toBe(c.algorithm);
+      if (c.error === "mixed-algorithms") expect(() => tally(alg, vs), c.case).toThrow(MixedAlgorithmsError);
+      else expect(tally(alg, vs).weight.toString(), c.case).toBe(c.weight);
+    }
   });
 
   const validFields = fc.record({

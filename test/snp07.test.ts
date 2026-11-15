@@ -20,7 +20,9 @@ import {
   callUrl,
   checkSubmission,
   checkTemplate,
+  classifyHeader,
   headerHash,
+  shareTarget,
   isBlock,
   parseBlock,
 } from "../src/snp07/index.js";
@@ -315,5 +317,25 @@ describe("snp07 NSP answers (R2-A-01, -02, -03)", () => {
     expect(parseBlock(new Uint8Array([1, 2, 3])).ok).toBe(false);
     expect(checkSubmission({ bits: 0x01800000, time: T.time }, fromHex(V.note.record)).ok).toBe(false);
     expect(checkSubmission(T, fromHex(V.note.record))).toMatchObject({ ok: true, block: { share: true } });
+  });
+});
+
+// R3-A-16: a job's share target is the easier of T(z) and the parent target of bits; a client submits every header
+// that clears bits, a block that is no share included (SNP-07 §Blocks).
+describe("R3-A-16 share targets and headers", () => {
+  const hex64 = (n: bigint) => n.toString(16).padStart(64, "0");
+  it("share_targets, headers and the job's share target", () => {
+    expect(V.share_targets.length).toBeGreaterThan(0);
+    for (const c of V.share_targets) {
+      expect(hex64(shareTarget(parseZBit(c.zbit)!, c.bits)), c.case).toBe(c.share_target);
+      expect(hex64(bitsToTarget(c.bits)), c.case).toBe(c.block_target);
+    }
+    expect(V.headers.length).toBeGreaterThan(0);
+    for (const c of V.headers) expect(classifyHeader(fromHex(c.H), parseZBit(c.zbit)!, c.bits), c.case).toEqual({ share: c.share, block: c.block, submit: c.submit });
+    const j = V.job;
+    const job = buildJob(template(V.template), { algorithm: j.algorithm, identity: fromHex(j.identity), zbit: parseZBit(j.zbit)!, binding: fromHex(j.binding) }, fromHex(j.extranonce));
+    expect(hex64(job.shareTarget())).toBe(j.share_target);
+    expect(() => shareTarget(parseZBit("8z00")!, 0)).toThrow(RangeError);
+    expect(() => classifyHeader(new Uint8Array(32), { z: 0, cc: 0 }, 0x207fffff)).toThrow(RangeError);
   });
 });
