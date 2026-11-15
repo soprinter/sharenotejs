@@ -338,7 +338,7 @@ function mustOrder(r) {
 function message(m) {
   if (m.type === "quote") return { kind: snp06.KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
   const s = m.status;
-  return { kind: snp06.KIND_STATUS, e: s.order, state: s.state, notes: [...s.notes], ...(s.reason ? { reason: s.reason } : {}) };
+  return { kind: snp06.KIND_STATUS, e: s.order, state: s.state, notes: [...s.notes], ...(s.from ? { from: s.from } : {}), ...(s.reason ? { reason: s.reason } : {}) };
 }
 
 function decisionOut(d) {
@@ -383,7 +383,7 @@ function customerStep(c, i) {
   }
   const r = c.status(i.rumor);
   if (!r) return null;
-  return { state: r.phase, checks: r.notes.map(deliveryCheck), ...(r.reason ? { reason: r.reason } : {}) };
+  return { state: r.phase, checks: r.notes.map(deliveryCheck), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
 }
 
 async function snp06File(v) {
@@ -488,10 +488,11 @@ function template(j) {
 }
 
 function snp07File(v) {
-  // the tip as ChainEvents gives it (display order); the NSP's announcement with the vector's fee
-  const ctx = { payoutScript: fromHex(v.payout_script), announcement: () => ({ fee: v.announcement_fee_ppm }), tip: v.tip };
-  const check = (j) => snp07.checkTemplate(template(j), ctx)?.check ?? null;
+  // the tip as ChainEvents gives it (display order); the version the client accepted, with the vector's fee
+  const ctx = { payoutScript: fromHex(v.payout_script), accepted: { id: v.accepted_announcement, fee: v.announcement_fee_ppm }, tip: v.tip };
+  const check = (j, c = ctx) => snp07.checkTemplate(template(j), c)?.check ?? null;
   const dropped = v.dropped.map((d) => ({ case: d.case, check: check(d.template) }));
+  const versions = (v.versions ?? []).map((c) => ({ case: c.case, check: check(c.template, { ...ctx, accepted: { id: c.accepted, fee: c.fee_ppm } }) }));
   const t = template(v.template);
   const j = v.job;
   const job = snp07.buildJob(t, { algorithm: j.algorithm, identity: fromHex(j.identity), zbit: mustZ(j.zbit), binding: fromHex(j.binding) }, fromHex(j.extranonce));
@@ -502,6 +503,7 @@ function snp07File(v) {
   return {
     template: { check: check(v.template) },
     dropped: list(dropped),
+    versions,
     job: {
       zchain_hash: toHex(job.zchainHash),
       aux_root: toHex(job.auxRoot),
@@ -568,7 +570,7 @@ function statusOut(s) {
 
 function runRig(cfg, steps) {
   // an absent (null) max_queue is no bound
-  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, ...(cfg.max_queue != null ? { maxQueue: cfg.max_queue } : {}) });
+  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, ...(cfg.max_queue != null ? { maxQueue: cfg.max_queue } : {}), ...(cfg.max_ahead != null ? { maxAhead: cfg.max_ahead } : {}) });
   return list(
     steps.map((s) => {
       const i = s.input;
@@ -602,6 +604,7 @@ function snp08File(v) {
     report_requests: list((v.report_requests ?? []).map((c) => ({ case: c.case, answer: requestAnswer(c.rumor, c.now) }))),
     reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor) !== undefined }))),
     queue_bounds: list((v.queue_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) }))),
+    ahead_bounds: (v.ahead_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) })),
   };
 }
 

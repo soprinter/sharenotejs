@@ -6,6 +6,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-11-15
+
+Follows snps R4, the spec track (`snps` vectors at `r4-spec`: SNP-06 statuses may list only the later notes,
+`from`; SNP-07 client check 3 against the accepted announcement version, check 1 refuses `bits` with no target;
+SNP-08 an expiration bound of 0 is none). **Breaking**: `snp07.ClientContext.announcement` (a lookup of any version)
+is replaced by `accepted` (the version the client accepted for the stream, `{ id, fee }`); `snp06.PhaseStore` gains
+`held` and `setHeld`; `snp06.OrderBook.mined` returns a status listing only the new note (`from` its index) before
+the order is done; `snp08.RigConfig.maxAhead: 0` is no bound.
+
+### Added
+
+- `snp06.Status.from` (the `from` tag: the index of the first note listed; absent is 0, every note) and
+  `snp06.statusEnd(status)`; `statusRumors` gives each part the `from` of its own first note (R4-B-04).
+- `snp06.mergeStatus(status, later)` and `StatusMergeError`: the status that replaces one not yet sent by a later one
+  of the same order and state, listing every note either lists (R4-B-04).
+- `snp06.StatusResult.resend`: a status past the notes the customer holds (a gap) applies nothing; resend the order.
+  `snp06.Customer.held`; `PhaseStore.held`/`setHeld` (and on `MemoryPhases`) keep the notes held by index (R4-B-04).
+- `snp07.ClientContext.accepted` (R4-C-10); `checkTemplate` drops a template naming another version with reason
+  `version`, and `bits` with no target at check 1 with reason `bits` (R4-A-08).
+- `snp03.checkRelays(relays)` and `snp03.RelayListError`: the relay bound, throwing why a list is refused (too many,
+  or which relay is not `wss://`), as go-sharenote's `CheckRelays` and sharenotelib's `check_relays`; `validRelays`
+  stays the yes-or-no check (R4-A-09).
+
+### Changed
+
+- `snp06.parseStatus` reads `from` (at most one, a number); a final status, unsplit or as its first part, with `from`
+  other than 0 is not valid (R4-B-04).
+- `snp06.OrderBook.mined`: a status that is not final lists only the note mined, `from` its index; `done` and every
+  answer to a resend still list every note (R4-B-04).
+- `snp06.Customer.status` holds notes by index: a status whose `from` is past them sets `resend` and applies neither
+  its state nor its notes; one that is not grows the notes held to its end (R4-B-04).
+- `snp07.checkTemplate` check 3 is against `ctx.accepted` only (reason `version` for any other version, before the
+  outputs); the reason `announcement` (an unknown version) is gone (R4-C-10).
+- `snp08.RigConfig.maxAhead`: absent, 0 or less is no bound, as SNP-08 §Expiration now says and as go-sharenote and
+  sharenotelib do; before, 0 refused every ask with a future expiration (R4-A-07).
+- The vectors CLI covers the `snp06` status `from` and the customer's `resend`, `snp07` `versions` (against
+  `accepted_announcement`) and `snp08` `ahead_bounds`.
+
 ## [5.4.0] - 2026-11-15
 
 Follows snps R3, the spec track (`snps` vectors at `r3-spec`: SNP-03 Pay and SNP-04 offer relay lists at most 8;
