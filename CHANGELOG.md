@@ -6,6 +6,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-11-15
+
+Follows snps R2 part A (SNP-07 blocks whatever the Z-bit, template ids unique per NSP, a block sent again answers
+its earlier result; SNP-08 `want` lowered below the progress; SNP-03 newest version and `min` units; `snps` vectors
+at `r2-spec`). **Breaking**: `selectPayAnnouncement` takes events, not parsed announcements (a type error, not a
+silent change).
+
+### Added
+
+- `snp03.newestVersion(events, address)`, `currentAnnouncement(events, address)`, `isVersion(e, address)` and
+  `parseAnnouncement(e)` (`Announcement`): the versions of an address are its author's events of its kind with its
+  first `d` whose id and signature check; the newest (`created_at`, then lowest id) is the announcement, and an
+  invalid newest leaves the address without one — never an older version (R2-A-06).
+- `snp03.minDue(pay, amount, unit)` (`Due`: `pay`, `carry`, `none`): `min` compared only in the payment's unit, or
+  between `sat` and `msat`; a `min` it cannot compare is `none`, and the payer does not pay by it (R2-A-08).
+- `snp07.parseBlock(record)` and `checkSubmission(template, record)` (`Block`, `SubmissionCheck`): the NSP's checks
+  of a `BlockSubmission` — a merged record passing SNP-02 checks 1–3 whose header clears `bits` and lies in the
+  rolling range, share or not; `Block.id` finds a block already submitted before the template lookup (R2-A-01,
+  R2-A-03).
+
+### Changed
+
+- `snp03.selectPayAnnouncement(identity, events, chain?)` picks each address's `currentAnnouncement` from raw
+  events; before, it took parsed announcements, so an invalid newest version was dropped before the pick and the
+  older, overwritten destination was paid (R2-A-06).
+- `snp08.Rig` ends an ask `done` at once when a version lowers `want` to or below its progress, running or queued;
+  before, it stayed live until its next note and, queued, ended `expired` at its expiration (R2-A-05).
+- `snp07.maxZBitForBits` and `clampZBit` are for a Z-bit the client chooses itself; `isBlock` holds for any header
+  clearing `bits`, share or not.
+- `scripts/vectors-cli.mjs`: `snp03` `versions` and `min_payments`, `snp07` `nsp`, and the `versions`, `min_due` and
+  `submissions` extra kinds.
+
 ## [5.2.0] - 2026-11-15
 
 Follows snps R1 part A (one number rule, SNP-03 `horizon`, SNP-06 `over-limit` and invoice expiry, SNP-05

@@ -175,7 +175,20 @@ function snp03File(v) {
     expiration_edges: v.expiration_edges.map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
     provider_url: (v.provider_url ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
     tag_edges: list((v.tag_edges ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) }))),
+    versions: (v.versions ?? []).map((c) => ({ case: c.case, ...versionsOut(c.address, c.events) })),
+    min_payments: (v.min_payments ?? []).map((c) => ({ case: c.case, due: minDueOut(c.announcement, c.payment) })),
   };
+}
+
+/** The newest version at the address (its id, null when none) and whether the address has a valid announcement. */
+function versionsOut(addr, events) {
+  return { newest: snp03.newestVersion(events, addr)?.id ?? null, valid: snp03.currentAnnouncement(events, addr, REG)?.ok ?? false };
+}
+
+function minDueOut(announcement, [amount, unit]) {
+  const p = snp03.parsePay(announcement);
+  if (!p.ok) throw new Error(`pay announcement: ${p.reason}`);
+  return snp03.minDue(p.value, BigInt(amount), unit);
 }
 
 // ------------------------------------------------------------------------------------------------ snp04
@@ -476,7 +489,29 @@ function snp07File(v) {
       H: n.H,
       is_block: n.H !== null && snp07.isBlock(fromHex(n.H), t.bits),
     },
+    nsp: nspOutcomes(v.nsp?.templates ?? {}, v.nsp?.submissions ?? []),
   };
+}
+
+/**
+ * One NSP answering the submissions in order: a record that is not a merged one is INVALID_ARGUMENT; a block it
+ * already submitted answers its earlier result (earlier), whatever its template; an unserved template is NOT_FOUND;
+ * checkSubmission's refusals are INVALID_ARGUMENT; else submit.
+ */
+function nspOutcomes(templates, submissions) {
+  const submitted = new Set();
+  return submissions.map((c) => {
+    const rec = fromHex(c.record);
+    const out = { case: c.case, answer: "INVALID_ARGUMENT", block: null, share: null };
+    const p = snp07.parseBlock(rec);
+    if (!p.ok) return out;
+    if (submitted.has(p.block.id)) return { ...out, answer: "earlier", block: p.block.id, share: p.block.share };
+    if (!Object.hasOwn(templates, c.template_id) || !c.served.includes(c.template_id)) return { ...out, answer: "NOT_FOUND" };
+    const r = snp07.checkSubmission(template(templates[c.template_id]), rec);
+    if (!r.ok) return out;
+    submitted.add(r.block.id);
+    return { ...out, answer: "submit", block: r.block.id, share: r.block.share };
+  });
 }
 
 // ------------------------------------------------------------------------------------------------ snp08
@@ -795,6 +830,12 @@ async function extraCase(c) {
       const cl = snp07.clampZBit(mustZ(c.zbit), c.bits);
       return { max: m ? snp01.formatZBit(m) : null, clamped: cl ? snp01.formatZBit(cl) : null };
     }
+    case "versions":
+      return versionsOut(c.address, c.events);
+    case "min_due":
+      return { due: minDueOut(c.announcement, c.payment) };
+    case "submissions":
+      return { submissions: nspOutcomes(c.templates, c.submissions) };
     case "time_roll":
       return { in_range: snp07.inRollingRange({ time: c.template_time }, c.time) };
     case "epochs": {
