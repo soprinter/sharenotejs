@@ -174,6 +174,7 @@ function snp03File(v) {
     withdrawal: v.withdrawal.map((c) => ({ case: c.case, ...withdrawalOut(c.announcement, c.deletions, c.now) })),
     expiration_edges: v.expiration_edges.map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
     provider_url: (v.provider_url ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
+    tag_edges: list((v.tag_edges ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) }))),
   };
 }
 
@@ -234,6 +235,7 @@ function snp04File(v) {
   return {
     offer,
     invalid_offers: list(invalid),
+    offer_edges: list((v.offer_edges ?? []).map((c) => ({ case: c.case, valid: snp04.validateOffer(c.offer, REG).ok }))),
     notes: list(notes),
     not_answering: list(notAnswering),
     duplicate: { counted: keys(after) > keys(before) },
@@ -258,7 +260,7 @@ function snp05File(v) {
     if (!r.ok) throw new Error(`${name}: malformed receipt: ${r.reason}`);
     return r.receipt;
   };
-  const audit = (r, records) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records, registry: REG }));
+  const audit = (r, records, cutoff) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records, registry: REG, ...(cutoff !== undefined ? { cutoff } : {}) }));
   const kinds = (r) => audit(r, relay);
   const receipts = v.receipts.map((c) => ({ case: c.case, findings: kinds(receipt(c.receipt, c.case)) }));
   const cutoffs = v.cutoffs.map((c) => {
@@ -276,7 +278,14 @@ function snp05File(v) {
     receipts: list(receipts),
     cutoffs: list(cutoffs),
     malformed: list(malformed),
-    equivocation: { equivocated: snp05.equivocates(a, b), second_receipt_alone: kinds(b) },
+    equivocation: { equivocated: snp05.equivocates(a, b, o), second_receipt_alone: kinds(b) },
+    equivocation_pairs: list(
+      (v.equivocation_pairs ?? []).map((c) => {
+        const rs = c.receipts.map((e, i) => receipt(e, `${c.case} ${i}`));
+        const cutoff = snp05.latestCutoff(o, rs);
+        return { case: c.case, equivocation: snp05.equivocates(rs[0], rs[1], o), cutoff, findings: rs.map((r) => audit(r, foundAt(c.shown_at), cutoff)) };
+      }),
+    ),
     destination_request: { owed_msat: Number(owed), invoices: list(invoices) },
   };
 }
@@ -365,7 +374,7 @@ async function snp06File(v) {
     cost: cap ? Number(cap.amount) : null,
     unit: cap ? cap.unit : null,
   };
-  const cfg = { pubkey: v.provider, services, quoteTtl: 0 };
+  const cfg = { pubkey: v.provider, services, quoteTtl: 1 };
   const decisions = v.decisions.map((c) => ({ case: c.case, ...decisionOut(snp06.decide(cfg, false, c.rumor, c.now, 0)) }));
   const ps = v.provider_script;
   const book = new snp06.OrderBook({ ...cfg, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
@@ -397,9 +406,14 @@ async function snp06File(v) {
     return { passes: check === null, H: check === null ? toHex(d.note.hash) : "0".repeat(64) };
   });
   const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...o, count: 10 }, [r.record])[0]) }));
+  const providerInvoices = (v.provider_invoices ?? []).map((c) => {
+    const expiry = snp06.invoiceExpiry(c.invoice) ?? null;
+    return { case: c.case, expiry, ok: expiry !== null && expiry <= c.now + c.quote_ttl };
+  });
   return {
     order,
     decisions,
+    provider_invoices: list(providerInvoices),
     provider_script: providerScript,
     quotes,
     statuses,
@@ -501,8 +515,19 @@ function runRig(cfg, steps) {
   );
 }
 
+/** A report request as a rig receives it at now: valid (answered), invalid or expired (both dropped). */
+function requestAnswer(r, now) {
+  const q = snp08.parseReportRequest(r);
+  return q === undefined ? "invalid" : q.expiration <= now ? "expired" : "valid";
+}
+
 function snp08File(v) {
-  return { steps: runRig(v.rig, v.steps) };
+  return {
+    steps: runRig(v.rig, v.steps),
+    ask_edges: list((v.ask_edges ?? []).map((c) => ({ case: c.case, valid: snp08.parseAsk(c.rumor).ok }))),
+    report_requests: list((v.report_requests ?? []).map((c) => ({ case: c.case, answer: requestAnswer(c.rumor, c.now) }))),
+    reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor) !== undefined }))),
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ snp09
@@ -611,9 +636,39 @@ async function snp09File(v) {
     const prices = { prices: l.prices, service: { ...l.service, size: c.size, epoch: c.now_epoch } };
     payments.push({ case: c.case, ...(await payOutcome(prices, v.origin, c.now_epoch, c.notes, spent)) });
   }
+  const keyedPrices = v.keyed ? mustPrice(v.keyed.price_header) : null;
+  const keyedSpent = new snp09.MemorySpentSet();
+  const keyed = [];
+  for (const c of v.keyed?.calls ?? []) {
+    const call = { ...(c.auth !== "" ? { auth: c.auth } : {}), requestTarget: c.target, method: c.method, now: c.now, ...(c.body !== null ? { body: fromHex(c.body) } : {}) };
+    const a = await snp09.answerCall({ prices: keyedPrices, origin: v.origin, epochs: [7, 6], spent: keyedSpent, notes: c.notes, now: c.now, call });
+    keyed.push({ case: c.case, status: a.status, error: a.error ?? null, check: a.payment && !a.payment.ok ? a.payment.check : null });
+  }
+  const sessionPrices = v.sessions ? mustPrice(v.sessions.price_header) : null;
+  const sessionSpent = new snp09.MemorySpentSet();
+  const live = new Map();
+  const store = {
+    issue: (expiresAt) => {
+      const t = `t${live.size}`;
+      live.set(t, expiresAt);
+      return t;
+    },
+    valid: (token, now) => (live.get(token) ?? -1) > now,
+  };
+  const issued = [];
+  const sessions = [];
+  for (const c of v.sessions?.calls ?? []) {
+    const token = c.token_from !== null ? issued[c.token_from] : (c.token ?? undefined);
+    const a = await snp09.answerCall({ prices: sessionPrices, origin: v.origin, epochs: [7, 6], spent: sessionSpent, sessions: store, notes: c.notes, now: c.now, ...(token !== undefined ? { session: token } : {}) });
+    const session = a.status === 200 ? a.session : undefined;
+    issued.push(session);
+    sessions.push({ case: c.case, status: a.status, error: a.error ?? null, issued: session !== undefined, covered: a.status === 200 && a.payment === undefined });
+  }
   return {
     price,
     price_edges: edges,
+    keyed: list(keyed),
+    sessions: list(sessions),
     schedule_edges: (v.schedule_edges ?? []).map(scheduleEdge),
     binding: toHex(snp09.paymentBinding(v.binding.origin, v.binding.epoch)),
     origin: snp09.serializeOrigin(`${v.origin}/v1/call?x=1`),
@@ -678,7 +733,7 @@ async function extraCase(c) {
     case "order_decision": {
       const p = snp03.parseProvider(c.announcement, REG);
       if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
-      const cfg = { pubkey: c.announcement.pubkey, services: new Map([[p.value.d, snp06.termsOf(p.value)]]), quoteTtl: 0 };
+      const cfg = { pubkey: c.announcement.pubkey, services: new Map([[p.value.d, snp06.termsOf(p.value)]]), quoteTtl: 1 };
       return decisionOut(snp06.decide(cfg, false, c.rumor, c.now, 0));
     }
     case "order_quote":
@@ -702,6 +757,34 @@ async function extraCase(c) {
       return { valid: snp08.parseReportRequest(c.rumor) !== undefined };
     case "rig":
       return { steps: runRig(c.rig, c.steps) };
+    case "offer":
+      return { valid: snp04.validateOffer(c.event, REG).ok };
+    case "ask":
+      return { valid: snp08.parseAsk(c.rumor).ok };
+    case "report":
+      return { valid: snp08.parseReport(c.rumor) !== undefined };
+    case "receipt": {
+      const o = snp04.validateOffer(c.offer, REG);
+      return { malformed: !o.ok || !snp05.parseReceipt(c.receipt, o.offer).ok };
+    }
+    case "caller_proof": {
+      const records = [];
+      for (const h of c.notes) {
+        if (!bytes.isLowerHex(h)) return { ok: false };
+        records.push(fromHex(h));
+      }
+      const ok = snp09.verifyCallerProof({
+        ...(c.auth !== "" ? { auth: c.auth } : {}),
+        origin: c.origin,
+        requestTarget: c.target,
+        method: c.method,
+        ...(c.body !== null && c.body !== undefined ? { body: fromHex(c.body) } : {}),
+        records,
+        now: c.now,
+        registry: REG,
+      });
+      return { ok };
+    }
     case "invoice": {
       // the network is given as its BOLT11 prefix (lnbc); the SDK takes what follows ln
       if (!c.network.startsWith("ln")) throw new Error(`network ${c.network}`);

@@ -6,6 +6,51 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-11-15
+
+Follows snps R1 part A (one number rule, SNP-03 `horizon`, SNP-06 `over-limit` and invoice expiry, SNP-05
+equivocation over the cutoff; `snps` vectors at 9c75ec2). Stricter in places: inputs it accepted before are now
+refused, as listed under Changed. No public signature changes; every new parameter is optional.
+
+### Added
+
+- `bytes.parseNumber(s, min?)` and `bytes.MAX_NUMBER`: an SNP number counting seconds or items (a decimal without
+  sign or leading zeros, at most 2^53 − 1).
+- `snp03`: the provider `horizon` (`Provider.horizon`, `DEFAULT_HORIZON` 86400), read and written; failure reason
+  `"horizon"`.
+- `snp05.latestCutoff(offer, receipts)`; `AuditInput.cutoff` to audit against it; `equivocates(a, b, offer?)` — with
+  the offer, two receipts whose cutoffs differ equivocate (R1-A-05).
+- `snp06`: `invoiceExpiry(invoice)` (BOLT11 `timestamp` plus the first `x`, 3600 s without one; `undefined` when not
+  in form or above 2^53 − 1); `MAX_RELAYS` (8); refusal `over-limit` and `isOverLimit(order, terms, now)`;
+  `Terms.horizon`; `Decision.quoteExpiration` (what the invoice issuer must not outlive); `KEEP_REFUSED` (600 s).
+- Stores (R1-A-12, R1-A-13, M13.2/M13.3): `ProviderStore` / `MemoryProviderStore` with `ProviderConfig.store` and
+  `OrderBook.entries()` (`ProviderEntry`, with its arrival); `ReceivedStore` / `MemoryReceived` and `CheckedStore` /
+  `MemoryChecked` (`CheckedNote`, `CheckResult`) for `new DeliveryLedger(registry?, { received?, checked? })`;
+  `PhaseStore` / `MemoryPhases` with `CustomerConfig.store`; `RigStore` / `MemoryRigStore` (`RigEntry`) with
+  `RigConfig.store` and `Rig.entries()`. Each type resumes from its store: a new instance over the same store answers
+  as the old one would. The stores are synchronous; the memory ones are the defaults.
+- `snp08`: `MAX_ASK_BINDING` (65 535 bytes); `parseReport` also returns `workerCount`.
+- `snp09`: `verifyCallerProof` (check 9, also used by `checkPayment`) and `EpochClock.recoveringFrom` (R1-A-28).
+- `scripts/vectors-cli.mjs`: `snp03` `tag_edges`, `snp04` `offer_edges`, `snp05` `equivocation_pairs`, `snp06`
+  `provider_invoices`, `snp08` `ask_edges`, `report_requests` and `reports`, `snp09` `keyed` and `sessions`; extra
+  kinds `offer`, `ask`, `report`, `receipt`, `caller_proof`.
+
+### Changed
+
+- `snp03`: `max` is read with the number rule (1 to 2^53 − 1); NSP `fee` must be at most `1000000` written in at most
+  seven digits.
+- `snp04`: `closes` at most 2^53 − 1 by the number rule (R1-A-03).
+- `snp05.parseReceipt`: a `reward` of `0` is malformed (positive, as the offer's).
+- `snp06`: check 8 refuses more than 8 `relay` tags (R1-A-10); new check 9 refuses `over-limit` an `expiration` more
+  than the service's `horizon` after receipt, `busy` is check 10 (R1-A-06); `OrderBook.forget` forgets a refused
+  order at its expiration or 600 s after the refusal, whichever is first; `quoteTtl` must be an integer of at least
+  1; an issued invoice not in BOLT11 form or expiring after its quote rejects `receive` with an `IssueError` (the
+  order is not held); `checkQuote` refuses such an invoice with `invoice` (R1-A-11).
+- `snp08`: `priority` is a number, 0 to 2^53 − 1 — **negative priorities are refused `invalid-tag`** (R1-A-04); `b`
+  at most 65 535 bytes (R1-A-21); `every`, `queue`, `workers`, last shares, `part` and `progress` notes by the number
+  rule (R1-A-16); a report needs exactly one `workers`, `mining` and `queue` and at most one `d`, one `rate` per
+  algorithm, and `workers` equal to the worker tags (at least them in one of several parts).
+
 ## [5.1.0] - 2026-11-14
 
 Follows snps SNP-05's receipt `closed` and late notes (M10.6; `vectors/snp05.json` gains `relay_shown_at`, `cutoffs`
