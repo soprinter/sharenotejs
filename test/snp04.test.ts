@@ -1,12 +1,13 @@
 import fc from "fast-check";
 import { fromHex, toHex } from "../src/bytes.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
-import { formatZBit, mineRecord, zbitOfWeight } from "../src/snp01/index.js";
+import { MixedAlgorithmsError, formatZBit, mineRecord, verifyRecord, zbitOfWeight } from "../src/snp01/index.js";
 import {
   type AnswerFailure,
   type OfferEvent,
   type OfferRule,
   KIND_OFFER,
+  Contributions,
   answers,
   contributionFilters,
   contributions,
@@ -225,5 +226,39 @@ describe("R3-A-03 offer relays", () => {
     const eight = V.offer_edges.find((c: { case: string }) => c.case === "8 relays, the most");
     const v = validateOffer(eight.offer);
     expect(v.ok && v.offer.relays.length).toBe(8);
+  });
+});
+
+// R5-D-13: addNote counts a note answers already checked, without verifying it again, to the same contributions as
+// add; a note counted already is not counted again, and one in another algorithm is refused, nothing counted.
+describe("R5-D-13 Contributions.addNote", () => {
+  it("counts verified notes as add does", () => {
+    const o = valid(V.offer);
+    const viaAdd = new Contributions(o);
+    const viaNote = new Contributions(o);
+    for (const n of V.notes as { record: string }[]) {
+      expect(viaAdd.add(fromHex(n.record))).toBe(true);
+      const a = answers(o, fromHex(n.record));
+      if (!a.ok) throw new Error("a vector note does not answer");
+      expect(viaNote.addNote(a.note)).toBe(true);
+    }
+    const dup = answers(o, fromHex(V.duplicate.record));
+    if (!dup.ok) throw new Error("the duplicate does not answer");
+    expect(viaNote.addNote(dup.note)).toBe(false);
+    expect(viaNote.size).toBe(V.notes.length);
+    expect(viaNote.workers()).toEqual(viaAdd.workers());
+    expect(viaNote.workers()).toEqual(contributions(o, (V.notes as { record: string }[]).map((n) => fromHex(n.record))));
+  });
+
+  it("refuses a note in another algorithm and one not ATTRIBUTED", () => {
+    const o = valid(V.offer);
+    const c = new Contributions(o);
+    const other = verifyRecord(fromHex(V.not_answering[1].record));
+    expect(other.verdict).toBe("ATTRIBUTED");
+    expect(other.fields!.algorithm).not.toBe(o.algorithm);
+    expect(() => c.addNote(other)).toThrow(MixedAlgorithmsError);
+    expect(() => c.addNote({ verdict: "REJECT", check: 5 })).toThrow(TypeError);
+    expect(c.size).toBe(0);
+    expect(c.add(fromHex(V.not_answering[1].record))).toBe(false);
   });
 });

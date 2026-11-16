@@ -12,6 +12,7 @@ import {
   type Verification,
   type ZBit,
   KIND_NOTE,
+  MixedAlgorithmsError,
   formatZBit,
   noteKey,
   parseZBit,
@@ -275,31 +276,77 @@ export interface Contribution {
 }
 
 /**
+ * A running count of the notes that answer one offer (SNP-04 §Contributions), grouped by identity, each (`algorithm`,
+ * `H`) once. It does not know when the issuer first saw a note: for the reward, add only notes for which
+ * {@link countsForReward} holds.
+ */
+export class Contributions {
+  readonly #by = new Map<string, { identity: string; weight: bigint; minH: string; keys: string[] }>();
+  readonly #seen = new Set<string>();
+
+  constructor(
+    readonly offer: OfferEvent,
+    readonly registry: Registry = REGISTRY,
+  ) {}
+
+  /** Checks that `record` answers the offer ({@link answers}; `event` for `via`) and counts it: whether it was counted now (false when it does not answer or was counted already). */
+  add(record: Uint8Array, event?: NostrEvent): boolean {
+    const a = answers(this.offer, record, event, this.registry);
+    return a.ok && this.addNote(a.note);
+  }
+
+  /**
+   * Counts a note the caller has already checked answers the offer — the `note` of an `ok` {@link answers} — without
+   * verifying it again: false when it was counted already. The caller guarantees that verification; `addNote` checks
+   * only that the note is `ATTRIBUTED` (else a `TypeError`) and in the offer's algorithm (else
+   * {@link MixedAlgorithmsError}, nothing counted).
+   */
+  addNote(note: Verification): boolean {
+    if (note.verdict !== "ATTRIBUTED" || !note.fields || !note.hash) throw new TypeError("addNote takes an ATTRIBUTED note");
+    const f = note.fields;
+    if (f.algorithm !== this.offer.algorithm) throw new MixedAlgorithmsError(this.offer.algorithm, f.algorithm);
+    const key = noteKey(f.algorithm, note.hash);
+    if (this.#seen.has(key)) return false;
+    this.#seen.add(key);
+    const id = toHex(f.identity);
+    const H = toHex(note.hash);
+    const c = this.#by.get(id) ?? { identity: id, weight: 0n, minH: H, keys: [] };
+    c.weight += weight(f.zbit);
+    if (H < c.minH) c.minH = H;
+    c.keys.push(key);
+    this.#by.set(id, c);
+    return true;
+  }
+
+  /** Whether the note with key `<algorithm>:<H>` is counted. */
+  has(key: string): boolean {
+    return this.#seen.has(key);
+  }
+
+  /** The number of distinct notes counted. */
+  get size(): number {
+    return this.#seen.size;
+  }
+
+  /** The contributions by identity (hex), in the order each identity was first counted. */
+  workers(): Map<string, Contribution> {
+    return new Map([...this.#by].map(([id, c]) => [id, { ...c, keys: [...c.keys] }]));
+  }
+}
+
+/**
  * Contributions to an offer (SNP-04 §Contributions): of `records`, the notes that answer it — for `via`, through
  * the event among `events` whose id is the note's binding — grouped by identity, each (`algorithm`, `H`) once.
  */
 export function contributions(offer: OfferEvent, records: Iterable<Uint8Array>, events: Iterable<NostrEvent> = [], reg: Registry = REGISTRY): Map<string, Contribution> {
   const byId = new Map<string, NostrEvent>();
   for (const e of events) byId.set(e.id, e);
-  const seen = new Set<string>();
-  const out = new Map<string, { identity: string; weight: bigint; minH: string; keys: string[] }>();
+  const c = new Contributions(offer, reg);
   for (const rec of records) {
     const pre = verifyRecord(rec, reg);
-    const ev = pre.fields ? byId.get(toHex(pre.fields.binding)) : undefined;
-    const a = answers(offer, rec, ev, reg);
-    if (!a.ok) continue;
-    const key = noteKey(a.note.fields!.algorithm, a.note.hash!);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const id = toHex(a.note.fields!.identity);
-    const H = toHex(a.note.hash!);
-    const c = out.get(id) ?? { identity: id, weight: 0n, minH: H, keys: [] };
-    c.weight += weight(a.note.fields!.zbit);
-    if (H < c.minH) c.minH = H;
-    c.keys.push(key);
-    out.set(id, c);
+    c.add(rec, pre.fields ? byId.get(toHex(pre.fields.binding)) : undefined);
   }
-  return out;
+  return c.workers();
 }
 
 /**
