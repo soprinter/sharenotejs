@@ -386,6 +386,38 @@ function customerStep(c, i) {
   return { state: r.phase, checks: r.notes.map(deliveryCheck), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
 }
 
+function mustStatus(r) {
+  const s = snp06.parseStatus(r);
+  if (!s) throw new Error(`not a valid status: ${r.id}`);
+  return s;
+}
+
+/** The status replacing `a` by `b` (SNP-06 §Statuses): state, reason, from and notes; null when they do not merge. */
+function mergedOut(a, b) {
+  try {
+    const m = snp06.mergeStatus(a, b);
+    return { state: m.state, reason: m.reason ?? null, from: m.from ?? 0, notes: [...m.notes] };
+  } catch (e) {
+    if (e instanceof snp06.StatusMergeError) return null;
+    throw e;
+  }
+}
+
+/** The rumors a status is sent as under maxBytes (null: no limit): per part its from, part and number of notes; null when one note alone does not fit. */
+function partsOut(r, maxBytes) {
+  let rs;
+  try {
+    rs = snp06.statusRumors(mustStatus(r), r.pubkey, r.created_at, maxBytes ?? undefined);
+  } catch (e) {
+    if (e instanceof RangeError) return null;
+    throw e;
+  }
+  return rs.map((x) => {
+    const p = mustStatus(x);
+    return { from: p.from ?? 0, part: p.part ? [p.part.i, p.part.n] : null, notes: p.notes.length };
+  });
+}
+
 async function snp06File(v) {
   const main = termsOf(v.announcement);
   const services = new Map([
@@ -425,6 +457,8 @@ async function snp06File(v) {
     ),
   }));
   const statuses = v.statuses.map((c) => ({ case: c.case, valid: snp06.parseStatus(c.rumor) !== undefined }));
+  const statusMerge = (v.status_merge ?? []).map((c) => ({ case: c.case, merged: mergedOut(mustStatus(c.earlier), mustStatus(c.later)) }));
+  const statusSplit = (v.status_split ?? []).map((c) => ({ case: c.case, parts: partsOut(c.rumor, c.max_bytes) }));
   const cs = v.customer_script;
   const shared = new snp06.DeliveryLedger(REG); // one received store for the customer's orders
   const customers = new Map(
@@ -455,6 +489,8 @@ async function snp06File(v) {
     provider_script: providerScript,
     quotes,
     statuses,
+    status_merge: statusMerge,
+    status_split: statusSplit,
     customer_script: customerScript,
     delivered: list(delivered),
     rejected: list(rejected),

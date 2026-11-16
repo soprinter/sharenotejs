@@ -579,3 +579,34 @@ describe("R4-B-04 status deltas", () => {
     expect(() => mergeStatus(a, { order: "o", state: "queued", notes: [], from: 5 })).toThrow(StatusMergeError);
   });
 });
+
+// R5-D-11: the replacement rule (mergeStatus) and the split (statusRumors, each part's from), as the vectors state.
+describe("R5-D-11 status merge and split", () => {
+  it.each<{ case: string; earlier: Rumor; later: Rumor; expect: { state: string; reason: string | null; from: number; notes: string[] } | null }>(V.status_merge)(
+    "merge: $case",
+    (c) => {
+      const a = parseStatus(c.earlier)!;
+      const b = parseStatus(c.later)!;
+      if (c.expect === null) {
+        expect(() => mergeStatus(a, b)).toThrow(StatusMergeError);
+        return;
+      }
+      const m = mergeStatus(a, b);
+      expect({ state: m.state, reason: m.reason ?? null, from: m.from ?? 0, notes: [...m.notes] }).toEqual(c.expect);
+      expect(m.part).toBeUndefined();
+    },
+  );
+
+  it.each<{ case: string; rumor: Rumor; max_bytes: number | null; expect: { from: number; part: [number, number] | null; notes: number }[] | null }>(V.status_split)(
+    "split: $case",
+    (c) => {
+      const run = () => statusRumors(parseStatus(c.rumor)!, c.rumor.pubkey, c.rumor.created_at, c.max_bytes ?? undefined);
+      if (c.expect === null) {
+        expect(run).toThrow(RangeError);
+        return;
+      }
+      const parts = run().map((r) => parseStatus(r)!);
+      expect(parts.map((p) => ({ from: p.from ?? 0, part: p.part ? [p.part.i, p.part.n] : null, notes: p.notes.length }))).toEqual(c.expect);
+    },
+  );
+});

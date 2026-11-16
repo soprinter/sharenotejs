@@ -274,7 +274,9 @@ export interface Dropped {
  * 3. the template names the version the client accepted (`ctx.accepted.id`, else `version`, whatever it pays), and
  *    the outputs pay as the NSP must against it: every non-zero output
  *    pays `payout_script`, except at most one — the NSP output, no NSP script needed — worth at most `fee` ppm of the
- *    sum of all outputs;
+ *    sum of all outputs. The outputs' values sum to at most 2^64 − 1 (else `value`), and the accepted `fee` is at most
+ *    1000000 (else `fee-terms`, whatever the template pays); a `fee` that is not a non-negative integer throws a
+ *    `TypeError`;
  * 4. `prev_block` is the client's tip (`ChainEvents` ids are display order: compared after byte-reversing).
  * Returns `undefined` when the template may be mined.
  */
@@ -301,11 +303,15 @@ export function checkTemplate(t: Template, ctx: ClientContext): Dropped | undefi
 
   if (t.announcement !== ctx.accepted.id) return drop(3, "version");
   const ann = ctx.accepted;
+  const fee = ann.fee ?? 0;
+  if (!Number.isSafeInteger(fee) || fee < 0) throw new TypeError("accepted.fee is a non-negative integer, parts per million");
+  if (fee > 1_000_000) return drop(3, "fee-terms");
   const total = cb.outputs.reduce((s, o) => s + o.value, 0n);
+  if (total > 0xffff_ffff_ffff_ffffn) return drop(3, "value");
   const payout = toHex(ctx.payoutScript);
   const others = cb.outputs.filter((o) => o.value > 0n && toHex(o.script) !== payout);
   if (others.length > 1) return drop(3, "outputs");
-  if (others.length === 1 && others[0]!.value * 1_000_000n > total * BigInt(ann.fee ?? 0)) return drop(3, "fee");
+  if (others.length === 1 && others[0]!.value * 1_000_000n > total * BigInt(fee)) return drop(3, "fee");
 
   if (toHex(reversed(t.prevBlock)) !== ctx.tip) return drop(4, "stale");
   return undefined;

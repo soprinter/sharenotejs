@@ -353,3 +353,22 @@ describe("R3-A-16 share targets and headers", () => {
     expect(() => classifyHeader(new Uint8Array(32), { z: 0, cc: 0 }, 0x207fffff)).toThrow(RangeError);
   });
 });
+
+// R5-D-12: check 3 drops a template whose outputs sum past 2^64 - 1, and every template under a fee above 10^6 ppm,
+// as go-sharenote and sharenotelib do; a fee that is no non-negative integer is a caller error.
+describe("R5-D-12 check 3 bounds", () => {
+  it("outputs summing past 2^64 - 1 are dropped (value)", () => {
+    const c = V.dropped.find((d: { case: string }) => d.case === "outputs summing past 2^64 - 1, all to the client");
+    expect(checkTemplate(template(c.template), ctx)).toEqual({ check: 3, reason: "value" });
+  });
+
+  it("a fee above 1000000 ppm drops every template (fee-terms)", () => {
+    const over = V.versions.filter((v: { fee_ppm: number }) => v.fee_ppm > 1_000_000);
+    expect(over).toHaveLength(2);
+    for (const v of over) expect(checkTemplate(template(v.template), { ...ctx, accepted: { id: v.accepted, fee: v.fee_ppm } })).toEqual({ check: 3, reason: "fee-terms" });
+  });
+
+  it("a fee that is not a non-negative integer throws", () => {
+    for (const fee of [-1, 0.5, Number.NaN]) expect(() => checkTemplate(T, { ...ctx, accepted: { ...ctx.accepted, fee } })).toThrow(TypeError);
+  });
+});
