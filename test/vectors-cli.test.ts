@@ -2,7 +2,7 @@
 // deterministic, and the outcomes it computes agree with what each vector file states (as go-sharenote's
 // cmd/sharenote-vectors main_test.go checks its own).
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FIXTURES, vector } from "./helpers.js";
@@ -36,7 +36,19 @@ function canonical(v: unknown): string {
   return JSON.stringify(v);
 }
 
+/** The newest modification time of the files under dir, in ms. */
+function newest(dir: string): number {
+  return Math.max(...readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => statSync(join(e.parentPath, e.name)).mtimeMs));
+}
+
 describe("parity CLI over the vectors", () => {
+  // R5-D-10: the CLI loads dist/; one older than src/ would test stale code (`yarn test` builds first: pretest)
+  beforeAll(() => {
+    const root = join(__dirname, "..");
+    const dist = statSync(join(root, "dist", "index.js"), { throwIfNoEntry: false });
+    if (!dist || dist.mtimeMs < newest(join(root, "src"))) throw new Error("dist/ is missing or older than src/: run yarn build (yarn test does, as pretest)");
+  });
+
   it("snp01: records, events and splits", () => {
     const got = outcomes("snp01.json");
     const want = vector("snp01.json");
@@ -107,12 +119,16 @@ describe("parity CLI over the vectors", () => {
     want.decisions.forEach((c: { case: string; expect: { action: string; reason: string | null } }, i: number) => expect(got.decisions[i], c.case).toEqual({ case: c.case, ...c.expect }));
     want.provider_script.steps.forEach((c: { case: string; expect: unknown[] }, i: number) => expect(got.provider_script[i].messages, c.case).toEqual(c.expect));
     want.quotes.forEach((c: { case: string; expect: { pay: boolean; reason: string | null } }, i: number) => expect(got.quotes[i], c.case).toEqual({ case: c.case, ...c.expect }));
+    // R5-D-11: the replacement rule and the split
+    expect(got.status_merge).toEqual(want.status_merge.map((c: { case: string; expect: unknown }) => ({ case: c.case, merged: c.expect })));
+    expect(got.status_split).toEqual(want.status_split.map((c: { case: string; expect: unknown }) => ({ case: c.case, parts: c.expect })));
   });
 
   it("snp07: dropped templates and the job", () => {
     const got = outcomes("snp07.json");
     const want = vector("snp07.json");
     want.dropped.forEach((r: { case: string; check: number }, i: number) => expect(got.dropped[i].check, r.case).toBe(r.check));
+    want.versions.forEach((r: { case: string; check: number | null }, i: number) => expect(got.versions[i].check, r.case).toBe(r.check));
     for (const k of ["coinbase", "header", "merkle_root", "commitment"]) expect(got.job[k], k).toBe(want.job[k]);
     expect(got.job.note).toBe(want.note.record);
     expect(got.template.check).toBeNull();

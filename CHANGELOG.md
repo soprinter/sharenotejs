@@ -6,6 +6,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.6.0] - 2026-11-16
+
+Follows snps R5, the spec track (`snps` vectors at `r5-spec`: SNP-07 client check 3 bounds the outputs' sum to 64
+bits and the accepted fee to 1000000; vectors for the SNP-06 replacement rule and the split). **Breaking** for a
+caller passing an invalid fee: `snp07.checkTemplate` throws a `TypeError` for an `accepted.fee` that is not a
+non-negative integer.
+
+### Added
+
+- `snp04.Contributions`: a running count of the notes that answer one offer — `add(record, event?)` (checks
+  `answers`), `addNote(note)` for a note the caller already checked (no second verification; it checks only that
+  the note is `ATTRIBUTED` and in the offer's algorithm, else `MixedAlgorithmsError`), `has`, `size`, `workers()`.
+  `contributions()` is built on it, as go-sharenote's `Contributions.AddNote` and sharenotelib's
+  `Contributions.add_note` (R5-D-13).
+- Parity CLI: `snp06.json` `status_merge` (`mergeStatus`) and `status_split` (`statusRumors`, each part's `from`)
+  outcomes (R5-D-11).
+
+### Changed
+
+- `snp07.checkTemplate` check 3 drops a template whose outputs sum past 2^64 − 1 (reason `value`) and every template
+  under an accepted `fee` above 1000000 (reason `fee-terms`); before, both were mined. go-sharenote already dropped
+  them (R5-D-12).
+- `yarn test` / `npm test` build first (`pretest`), and the parity CLI test refuses a `dist/` older than `src/`, so a
+  stale build can neither pass nor fail it (R5-D-10).
+- Vectors synced from snps `r5-spec` (`snp06.json` `status_merge`, `status_split`; `snp07.json` the two check-3
+  bounds).
+
+### Fixed
+
+- `VERSION` and `package-lock.json` said 5.4.0 while `package.json` and this file said 5.5.0; a test now keeps the
+  four equal (R5-D-09).
+
 ## [5.5.0] - 2026-11-15
 
 Follows snps R4, the spec track (`snps` vectors at `r4-spec`: SNP-06 statuses may list only the later notes,

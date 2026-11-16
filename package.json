@@ -1,6 +1,6 @@
 {
   "name": "@soprinter/sharenotejs",
-  "version": "5.5.0",
+  "version": "5.6.0",
   "description": "TypeScript SDK for the Sharenote Proposals (SNP-01 … SNP-09): proof of energy, z-chain merged notes, offers, receipts, providers, NSP templates, asks and access paid in work",
   "license": "CC0-1.0",
   "type": "module",
@@ -27,6 +27,7 @@
     "build": "tsup src/index.ts --format esm,cjs --dts",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
+    "pretest": "npm run build",
     "test": "vitest run --pool=threads",
     "test:watch": "vitest watch",
     "vectors:check": "node scripts/vectors.mjs check",
