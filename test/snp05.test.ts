@@ -262,12 +262,14 @@ describe("snp05 settles (snp05.json)", () => {
       owed: (s) => (s.pot ? BigInt(c.pot_owed || 0) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + BigInt(v as string) : sum), 0n)),
       paid: (s) => (c.paid ?? []).some((p: number) => !s.pot && p >= s.from && p <= s.to),
     };
-    let out: { ok: boolean; spans: unknown };
+    let out: { ok: boolean; spans: unknown; paid_msat: string };
     try {
-      out = { ok: true, spans: S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger).map((s) => [s.pot, s.from, s.to]) };
+      const spans = S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger);
+      // paid_msat: what the accepted payout adds to the guest's <paid>, each tag once (P3F4-7)
+      out = { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]), paid_msat: S.paidMsat(ledger, spans).toString() };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, spans: null };
+      out = { ok: false, spans: null, paid_msat: "0" };
     }
     expect(out).toEqual(c.expect);
   });
@@ -281,12 +283,13 @@ describe("snp05 settles (snp05.json)", () => {
       },
       paid: (offer, start) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
     };
-    let out: { ok: boolean; periods: unknown };
+    let out: { ok: boolean; periods: unknown; paid_msat: string };
     try {
-      out = { ok: true, periods: S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger).map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
+      const ps = S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger);
+      out = { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), paid_msat: S.lnPaidMsat(ps).toString() };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, periods: null };
+      out = { ok: false, periods: null, paid_msat: "0" };
     }
     expect(out).toEqual(c.expect);
   });

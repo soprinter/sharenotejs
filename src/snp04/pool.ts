@@ -42,11 +42,14 @@ export function isBase58Address(s: string): boolean {
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 /**
- * At most 90 bytes, not mixed case, a human-readable part of 1 or more characters 33–126 before the last `1`, at least
+ * At most 90 bytes, ASCII only (checked before any case mapping), not mixed case, a human-readable part of 1 or more characters 33–126 before the last `1`, at least
  * 6 data characters of the bech32 alphabet after it, and a bech32 or bech32m checksum.
  */
 export function isBech32(s: string): boolean {
-  if (utf8.encode(s).length > 90 || (s.toLowerCase() !== s && s.toUpperCase() !== s)) return false;
+  if (utf8.encode(s).length > 90) return false;
+  // ASCII only, before any case mapping: toLowerCase maps U+212A KELVIN SIGN to "k" (P3R4-UX-L02)
+  if (!/^[\x00-\x7f]*$/.test(s)) return false;
+  if (s.toLowerCase() !== s && s.toUpperCase() !== s) return false;
   const b = utf8.encode(s.toLowerCase());
   const pos = b.lastIndexOf(0x31);
   if (pos < 1 || b.length - pos - 1 < 6) return false;

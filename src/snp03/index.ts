@@ -10,6 +10,7 @@ import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
+import { endsInNumber } from "./host.js";
 import { type Nsp, parseNsp } from "./nsp.js";
 
 export * from "./nsp.js";
@@ -101,10 +102,13 @@ export function isLightningAddress(s: string): boolean {
 
 /**
  * Whether `s` is a lowercase DNS name of at least two dot-joined labels, each 1 to 63 bytes of letters, digits and
- * inner hyphens, the whole at most 253 bytes. Internationalized names are given in their A-label (xn--) form.
+ * inner hyphens, the whole at most 253 bytes, whose last label is neither all digits nor `0x` and hex digits (SNP-04
+ * §Username, P3F4-6): a NIP-05 or Lightning-address domain is a name, never an IP address — not a dotted quad, and not
+ * one of the shorthand forms a WHATWG URL parser or inet_aton reads as one (`0x7f.1`, `example.123`), which a reader
+ * would dial as an internal address. Internationalized names are given in their A-label (xn--) form.
  */
 export function isDomain(s: string): boolean {
-  if (s.length === 0 || s.length > 253) return false;
+  if (s.length === 0 || s.length > 253 || endsInNumber(s)) return false;
   const labels = s.split(".");
   return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]{1,63}$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
 }

@@ -13,7 +13,7 @@
 import { bytesEqual, concatBytes, sha256Bytes } from "../bytes.js";
 import { MAX_BRANCH } from "../snp02/index.js";
 import { type ChainRegistry, defaultChainRegistry, isChainId } from "../types/index.js";
-import { type ChainBlock, MAX_SUBMISSION, checkBlock, checkSubmissionSize } from "./block.js";
+import { type ChainBlock, MAX_SUBMISSION, SubmissionFormError, checkBlock, checkSubmissionSize, decodeCanonicalSubmission, submissionBytes } from "./block.js";
 import { Snp07Error } from "./errors.js";
 import { type BlockReportMsg, type BlockSubmission, type ChainResult, type CheckedTemplate, pb } from "./messages.js";
 import { type RefusalReaction, reactionOf } from "./refusal.js";
@@ -136,33 +136,42 @@ export function submissionDigestOf(received: Uint8Array): Uint8Array {
 /**
  * Whether a block report disproves the refusal its receipt signed for chain `c` (SNP-07 §Block report, P3F3-1): the
  * report carries the template and the submission bytes; SHA-256 of the submission is the receipt's
- * submission_digest and the template's digest its template_digest; the submission parses, names the receipt's
- * template_id and group, its token hashes to the receipt's token_digest and its header is the report's parent
- * header; and the NSP's check ({@link checkBlock}, steps 3–4) re-run on them, under the group's algorithm, gives no
- * refusal and clears `c` at the receipt's block hash and height with no reason. The digests are hashes: a reader
- * calls this after the signatures; the submission is at most 64 KiB (a cheap check of the report reader).
+ * submission_digest and the template's digest its template_digest; the submission is the canonical protobuf of the
+ * BlockSubmission it decodes to (P3F4-1: one parse for every reader), names the receipt's template_id and group, its
+ * token hashes to the receipt's token_digest and its header is the report's parent header; and the NSP's check
+ * ({@link checkBlock}, steps 3–4) re-run on them, under the group's algorithm, gives no refusal and clears `c` at the
+ * receipt's block hash and height with no reason. The digests are hashes: a reader calls this after the signatures;
+ * the submission is at most 64 KiB (a cheap check of the report reader). A reader judging several claims of one
+ * report re-runs once ({@link rerun}).
  */
 export function refusalDisproved(rep: BlockReportMsg, c: ChainResult, algorithm: string, reg: ChainRegistry = defaultChainRegistry()): boolean {
+  const chains = rerun(rep, algorithm, reg);
+  return chains !== undefined && disproves(chains, c);
+}
+
+/**
+ * The NSP's block check re-run on a report's evidence, once per report: every chain the submission's header clears,
+ * each with its block hash, height and reason, when the template and the submission are the ones the receipt binds
+ * and the check gives no refusal; `undefined` otherwise (no evidence, other bytes, a non-canonical submission, a
+ * template without a digest, or a refusal the re-run reproduces).
+ */
+export function rerun(rep: BlockReportMsg, algorithm: string, reg: ChainRegistry = defaultChainRegistry()): ChainBlock[] | undefined {
   const raw = rep.submission;
   const b = rep.receipt?.body;
-  if (!b || raw.length === 0 || raw.length > MAX_SUBMISSION || !rep.template) return false;
-  if (!bytesEqual(submissionDigestOf(raw), b.submissionDigest)) return false;
+  if (!b || raw.length === 0 || raw.length > MAX_SUBMISSION || !rep.template) return undefined;
+  if (!bytesEqual(submissionDigestOf(raw), b.submissionDigest)) return undefined;
   let t: Template;
   try {
-    if (!bytesEqual(templateDigest(rep.template), b.templateDigest)) return false;
+    if (!bytesEqual(templateDigest(rep.template), b.templateDigest)) return undefined;
     t = templateOfChecked(rep.template);
   } catch {
-    return false;
+    return undefined;
   }
-  let m: BlockSubmission;
-  try {
-    m = pb.BlockSubmission.decode(raw);
-  } catch {
-    return false;
-  }
+  const m = decodeCanonicalSubmission(raw);
+  if (!m) return undefined;
   if (!bytesEqual(m.templateId, b.templateId) || m.group !== b.group || !bytesEqual(sha256Bytes(m.token), b.tokenDigest) || !bytesEqual(m.header, rep.parent?.header ?? new Uint8Array()))
-    return false;
-  if (!isChainId(t.chain)) return false;
+    return undefined;
+  if (!isChainId(t.chain)) return undefined;
   t.id = m.templateId.slice();
   t.token = m.token.slice();
   t.announcement = m.announcement;
@@ -170,21 +179,33 @@ export function refusalDisproved(rep: BlockReportMsg, c: ChainResult, algorithm:
   try {
     r = checkBlock(t, algorithm, m, reg);
   } catch {
-    return false;
+    return undefined;
   }
-  if (r.refusal) return false;
-  const x = r.check.chains.find((x) => x.chain === c.chain);
+  return r.refusal ? undefined : r.check.chains;
+}
+
+/** Whether a re-run's chains ({@link rerun}) disprove the refusal signed for `c`: `c` cleared at the receipt's block hash and height, with no reason. */
+export function disproves(chains: readonly ChainBlock[], c: ChainResult): boolean {
+  const x = chains.find((x) => x.chain === c.chain);
   return x !== undefined && x.reason === "" && bytesEqual(x.block, c.block) && x.height === c.height;
 }
 
 /**
- * The client's own run of the NSP's check (SNP-07 §Blocks steps 1, 3 and 4) on the submission `m` it sends for
+ * The client's own run of the NSP's check (SNP-07 §Blocks steps 1, 3 and 4) on the submission `m` it sends — as its
+ * canonical protobuf, {@link submissionBytes}; a message with an unknown field has none and is block-malformed — for
  * template `t`: every chain the header clears, each with its block hash, height and aux reason, and the refusal code
  * an honest NSP answers (`""` none). With {@link templateDigestOf}(t) and the digest of the bytes sent
  * (`submissionDigest`) it fills a `Submitted`.
  */
 export function ownCheck(t: Template, algorithm: string, m: BlockSubmission, reg: ChainRegistry = defaultChainRegistry()): { blocks: ChainBlock[]; refusal: string } {
-  const big = checkSubmissionSize(pb.BlockSubmission.encode(m).length);
+  let raw: Uint8Array;
+  try {
+    raw = submissionBytes(m);
+  } catch (e) {
+    if (e instanceof SubmissionFormError) return { blocks: [], refusal: "block-malformed" }; // refused at step 1 (P3F4-1)
+    throw e;
+  }
+  const big = checkSubmissionSize(raw.length);
   if (big) return { blocks: [], refusal: big.code };
   const r = checkBlock(t, algorithm, m, reg);
   return { blocks: r.check.chains, refusal: r.refusal ? r.refusal.code : "" };

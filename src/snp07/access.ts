@@ -160,7 +160,7 @@ export interface ZapRecord {
 
 /**
  * A payment an account took — credited, or held whole — by its hash (SNP-07 §Crediting: a payment is credited once, by
- * payment hash). It is kept while settled_at + the largest cap (MAX_CAP_SECONDS, or the call's cap when larger) lies
+ * payment hash). It is kept while settled_at + the largest cap (MAX_CAP_SECONDS; credit refuses a larger one) lies
  * ahead of the time of crediting — never by the current cap, which the NSP may raise (P3F3-6).
  */
 export interface PaymentRecord {
@@ -221,11 +221,32 @@ export interface CreditOutcome {
   readonly account: Account;
   /**
    * `unmappable` when the payment names no hourly version of the group; `overflow` when a value would pass 2^64 − 1
-   * (a version price included); `duplicate` for a hash the account already took; `payment-horizon` for a payment
+   * (a version price included, or a stored value that is no uint64); `cap-range` for a cap outside 31 to 400 days;
+   * `duplicate` for a hash the account already took; `payment-horizon` for a payment
    * settled a cap or more before now; `received` when less was received than the amount. All but `unmappable` leave
    * the account unchanged.
    */
   readonly error?: Snp07Error;
+}
+
+const isU64 = (v: unknown): boolean => typeof v === "bigint" && v >= 0n && v <= U64;
+
+/**
+ * Whether every integer {@link credit} reads is a uint64 (SNP-07 §Crediting step 2: an input outside refuses the credit
+ * `overflow`): the payment's msat, received msat and settled_at, now, the cap, and the stored account — carry,
+ * credit_seq, the entitlement's paid_until and next.from, each zap's seconds and settled_at, each grace_used value and
+ * each payment record's settled_at (P3R4-MON-03: corrupted state never credits a full cap inside a grace budget).
+ */
+function creditInputsInRange(acc: Account, p: Payment, now: bigint, capSeconds: bigint): boolean {
+  const vals: unknown[] = [p.msat, p.receivedMsat ?? 0n, p.settledAt, now, capSeconds, acc.carry, acc.creditSeq];
+  if (acc.entitlement) {
+    vals.push(acc.entitlement.paidUntil);
+    if (acc.entitlement.next) vals.push(acc.entitlement.next.from);
+  }
+  for (const z of acc.zaps) vals.push(z.seconds, z.settledAt);
+  for (const v of Object.values(acc.graceUsed)) vals.push(v);
+  for (const r of acc.payments ?? []) vals.push(r.settledAt);
+  return vals.every(isU64);
 }
 
 /**
@@ -244,10 +265,10 @@ export interface CreditOutcome {
  *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
  * 5. A held part is listed when worth at least one hour at e's price.
  *
- * A payment is taken once, by payment hash: a hash the account holds is `duplicate`, a payment settled a cap or more
- * before now is `payment-horizon`, each with the account unchanged. The account keeps each hash until
- * {@link MAX_CAP_SECONDS} (400 d, or `capSeconds` when larger) after its settled_at — a fixed horizon, so a cap raised
- * later never reopens a replay (P3F3-6). Received msat above the zap request's amount is the `excess`, held for refund
+ * A cap outside {@link MIN_CAP_SECONDS}…{@link MAX_CAP_SECONDS} is `cap-range`. A payment is taken once, by payment
+ * hash: a hash the account holds is `duplicate`, whatever its age (P3F4-4), then a payment settled a cap or more before
+ * now is `payment-horizon`, each with the account unchanged. The account keeps each hash until {@link MAX_CAP_SECONDS}
+ * (400 d) after its settled_at — a fixed horizon, so a cap raised later never reopens a replay (P3F3-6). Received msat above the zap request's amount is the `excess`, held for refund
  * (overpaid) whatever the payment's fate — unmappable and whole holds included (unlisted when unmappable: there is no
  * price to weigh it by); below it, `received`. On `unmappable` the returned account holds the new hash and MUST be
  * stored, or the payment re-delivered is held again.
@@ -257,25 +278,21 @@ export interface CreditOutcome {
  * returned unchanged, the payment left to the operator.
  */
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
-  const received = p.receivedMsat === undefined || p.receivedMsat === 0n ? p.msat : p.receivedMsat;
-  for (const [k, v] of [
-    ["msat", p.msat],
-    ["receivedMsat", received],
-    ["settledAt", p.settledAt],
-    ["now", now],
-    ["capSeconds", capSeconds],
-    ["carry", acc0.carry],
-    ["creditSeq", acc0.creditSeq],
-  ] as const)
-    u64(k, v);
-  const refuse = (code: "overflow" | "duplicate" | "payment-horizon" | "received"): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
+  const refuse = (code: "overflow" | "cap-range" | "duplicate" | "payment-horizon" | "received"): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
   const overflow = () => refuse("overflow");
+  // every amount, time, carry and credit_seq of the rule — the stored state included (P3R4-MON-03) — is a uint64
+  if (!creditInputsInRange(acc0, p, now, capSeconds)) return overflow();
+  const received = p.receivedMsat === undefined || p.receivedMsat === 0n ? p.msat : p.receivedMsat;
+  // the refusals, in order: cap-range, received, duplicate, payment-horizon (P3F4-4, P3F4S7-4)
+  if (capSeconds < MIN_CAP_SECONDS || capSeconds > MAX_CAP_SECONDS) return refuse("cap-range");
   if (received < p.msat) return refuse("received");
-  if (p.settledAt + capSeconds <= U64 && p.settledAt + capSeconds <= now) return refuse("payment-horizon");
+  // a hash the account holds first, whatever its age: a re-delivery past the horizon is a duplicate, never a payment
+  // left for a manual credit, which would pay it twice
   const taken = acc0.payments ?? [];
   if (taken.some((r) => bytesEqual(r.hash, p.hash))) return refuse("duplicate");
-  // the hashes kept: those whose settled_at + max(400 d, cap) lies ahead of now, and this payment's
-  const keep = capSeconds > MAX_CAP_SECONDS ? capSeconds : MAX_CAP_SECONDS;
+  if (p.settledAt + capSeconds <= now) return refuse("payment-horizon");
+  // the hashes kept: those whose settled_at + 400 d (capSeconds ≤ MAX_CAP_SECONDS) lies ahead of now, and this payment's
+  const keep = MAX_CAP_SECONDS;
   const payments = [...taken.filter((r) => !(r.settledAt + keep <= U64 && r.settledAt + keep <= now)), { hash: p.hash.slice(), settledAt: p.settledAt }];
   let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
   let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed }, payments };

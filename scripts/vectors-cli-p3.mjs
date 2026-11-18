@@ -112,6 +112,13 @@ async function outcome(c) {
       const e = ev(r.event);
       return { read: "ok", id: nostr.eventId(e), content: e.content, valid: nostr.verifyEvent(e) };
     }
+    case "plaintext_read": {
+      // A seal or rumor plaintext as its bytes (P3F4-10): event_read's outcome, U+FFFD in any string malformed.
+      const r = nostr.readPlaintext(bytes.fromHex(c.event_hex));
+      if (!r.ok) return { read: r.error };
+      const e = ev(r.event);
+      return { read: "ok", id: nostr.eventId(e), content: e.content, valid: nostr.verifyEvent(e) };
+    }
     case "event_verify":
       // An event given as an object (P3R3-ATT-03, PAR-05): verifyEvent on the object itself, keys and types strict.
       return { valid: nostr.verifyEvent(c.event_object) };
@@ -257,9 +264,9 @@ async function outcome(c) {
       };
       try {
         const spans = snp05.checkPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
-        return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]) };
+        return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]), paid_msat: snp05.paidMsat(ledger, spans).toString() };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, spans: null };
+        if (e instanceof snp05.SettlesError) return { ok: false, spans: null, paid_msat: "0" };
         throw e;
       }
     }
@@ -276,9 +283,9 @@ async function outcome(c) {
       };
       try {
         const ps = snp05.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", ledger);
-        return { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
+        return { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), paid_msat: snp05.lnPaidMsat(ps).toString() };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, periods: null };
+        if (e instanceof snp05.SettlesError) return { ok: false, periods: null, paid_msat: "0" };
         throw e;
       }
     }

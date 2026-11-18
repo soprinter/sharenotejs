@@ -5,7 +5,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { fromHex, sha256Hex } from "../src/bytes.js";
-import { eventId, readEvent, serializeEvent, signEvent, verifyEvent } from "../src/nostr.js";
+import { eventId, readEvent, readPlaintext, serializeEvent, signEvent, verifyEvent } from "../src/nostr.js";
 import { NOW, SK, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -13,12 +13,13 @@ type Any = any;
 const CASES = vector("snp01-events.json").cases as Any[];
 
 describe("snp01-events.json", () => {
-  it("has the 15 event_id, 76 event_read and 17 event_verify cases", () => {
+  it("has the 15 event_id, 76 event_read, 17 event_verify and 16 plaintext_read cases", () => {
     expect(CASES.filter((c) => c.kind === "event_id").length).toBe(15);
     expect(CASES.filter((c) => c.kind === "event_read").length).toBe(76);
     expect(CASES.filter((c) => c.kind === "event_read" && c.event_hex !== undefined).length).toBe(7);
     expect(CASES.filter((c) => c.kind === "event_verify").length).toBe(17);
-    expect(CASES.length).toBe(108);
+    expect(CASES.filter((c) => c.kind === "plaintext_read").length).toBe(16);
+    expect(CASES.length).toBe(124);
   });
 
   it.each(CASES.map((c) => [c.case, c]))("%s", (_name, c) => {
@@ -27,8 +28,9 @@ describe("snp01-events.json", () => {
       expect({ valid: verifyEvent(c.event_object) }).toEqual(c.expect);
       return;
     }
-    // the text, or the bytes of event_hex (that may not be UTF-8: malformed, never U+FFFD)
-    const r = readEvent(c.event_hex !== undefined ? fromHex(c.event_hex) : c.event_json);
+    // the text, or the bytes of event_hex (that may not be UTF-8: malformed, never U+FFFD); a seal or rumor plaintext
+    // (plaintext_read) also refuses U+FFFD in any string, before the created_at bound (P3F4-10)
+    const r = (c.kind === "plaintext_read" ? readPlaintext : readEvent)(c.event_hex !== undefined ? fromHex(c.event_hex) : c.event_json);
     if (c.kind === "event_id") {
       expect(r.ok).toBe(true);
       const e = { id: "", sig: "", ...(r as Any).event };

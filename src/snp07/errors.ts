@@ -17,7 +17,6 @@ const MESSAGES = {
   "no-tree": "the template has no aux tree",
   "chain-name": "a chain is not a ChainId",
   "aux-duplicate": "a chain is listed twice in the template's aux entries",
-  "version-field": "version does not fit a 32-bit header field",
   "too-many": "a template carries more aux entries, omitted chains or features than SNP-07 allows",
   // delivery (discard and reopen)
   "unknown-case": "a Template.body or AuxEntry case this reader does not know",
@@ -78,14 +77,13 @@ const MESSAGES = {
   duplicate: "a payment hash the account already took: the account is unchanged",
   "payment-horizon": "the payment settled a cap or more before crediting: left for the operator",
   received: "less was received than the payment's amount",
+  "cap-range": "the credit cap is outside 31 to 400 days",
   "claim-version": "block report not valid: every claim is of a newer version (unknown-version)",
   "report-claim": "block report not valid: the receipt does not back the claim",
   report: "block report not valid",
   "key-quota": "the key holds its quota of live auth ids",
   "nearly-full": "the auth replay memory is nearly full; only keys the NSP serves take a new id",
-  "adjust-mismatch": "adjustment-mismatch: the entry it rides on is below the body's entitlement",
-  "adjust-delta": "adjustment body's seconds is not paid_until − previous_paid_until, or its sign does not fit its reason",
-  // jobs and blocks (no vector name in the reference table: reported as "other")
+  // jobs and blocks
   "time-roll": "header time outside the template's rolling range (time to time + 600 s)",
   "version-mask": "version differs from the template's outside version_mask",
   "aux-root-marker": "the aux root puts a second FA BE 6D 6D in the coinbase",
@@ -93,14 +91,22 @@ const MESSAGES = {
   "bits-target": "bits encode no target a Z-bit's target can reach",
   "delta-parent": "a delta changes only aux commits, the tree and omitted chains",
   "event-shape": "a ChainEvent's block or prev_block is not 32 bytes",
+  // no code in SNP-07 §Error codes: reported as "other"
   job: "the job cannot be built",
 } as const;
 
 /** The stable name of an SNP-07 error: its code (SNP-07 §Error codes, append-only), go-sharenote's `snp07.ErrorCode`. */
 export type ErrName = keyof typeof MESSAGES;
 
-/** The codes of SNP-07 §Error codes: every name above but the three the reference has no code for, reported as `other`. */
-const VECTOR_NAMES = new Set<string>(Object.keys(MESSAGES).filter((k) => !["time-roll", "delta-parent", "job"].includes(k)));
+/** The names above with no code in SNP-07 §Error codes, reported as `other`. */
+const NO_CODE: readonly string[] = ["job"];
+
+/**
+ * The codes of SNP-07 §Error codes (P3F4S7-5): every name above but {@link NO_CODE}, and `group` (a group whose chains
+ * have different proofs of work, a `types` error {@link errName} names).
+ */
+export const ERROR_CODES: readonly string[] = [...Object.keys(MESSAGES).filter((k) => !NO_CODE.includes(k)), "group"];
+const VECTOR_NAMES = new Set<string>(ERROR_CODES);
 
 /** An SNP-07 error: `code` is its stable name, `detail` what it names (a chain, a field). */
 export class Snp07Error extends Error {

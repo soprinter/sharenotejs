@@ -8,7 +8,7 @@ import { FIXTURES, vector } from "./helpers.js";
 
 const CLI = join(__dirname, "..", "scripts", "vectors-cli.mjs");
 
-const FILES = { "snp03-nsp.json": 244, "snp04.json": 162, "snp05.json": 150, "snp06.json": 186, "snp08.json": 185, "snp08-asks.json": 94, "snp01-events.json": 108 } as const;
+const FILES = { "snp03-nsp.json": 244, "snp04.json": 186, "snp05.json": 153, "snp06.json": 186, "snp08.json": 185, "snp08-asks.json": 94, "snp01-events.json": 124 } as const;
 
 describe.each(Object.entries(FILES))("%s", (name, count) => {
   it(`every one of its ${count} cases gives its expected outcome`, () => {

@@ -117,6 +117,12 @@ const submitted = (s: Any): snp07.Submitted => ({
   sentAt: BigInt(s.sent_at),
   answeredAt: BigInt(s.answered_at),
 });
+/** A State value's protobuf name. */
+const stateName = (n: number) => {
+  const e = Object.entries(snp07.State).find(([, v]) => v === n);
+  return e ? `STATE_${e[0]}` : String(n);
+};
+
 /** A report's outcome as the vectors state it. */
 function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp07.VerifiedReport | undefined] {
   try {
@@ -126,7 +132,8 @@ function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp0
         valid: true,
         why: null,
         claim_backed: true,
-        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+        // each claim with the receipt's answer for its chain and whether it counts (P3F4-3)
+        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName(c.state), delivered: c.delivered, counts: snp07.claimCounts(c) })),
         unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
         receipt_digest: toHex(r.receiptDigest),
         author_is_submitter: r.authorIsSubmitter,
@@ -207,7 +214,8 @@ describe("snp07 vectors through the source", () => {
         const r = reportOutcome(ev, vs)[1];
         return r ? counter.add(r) : 0;
       });
-      expect({ counted, against: counter.against(fixedHex(c.input.against, 32)) }, c.case).toEqual(c.expect);
+      const an = fixedHex(c.input.against, 32);
+      expect({ counted, against: counter.against(an), not_landed: counter.notLanded(an) }, c.case).toEqual(c.expect);
     }
     for (const c of V.adjust) {
       let got: Any;
@@ -809,7 +817,7 @@ describe("snp07 delivery: Encoder and Stream agree", () => {
 
   it("a delta changing the parent is refused by the encoder (delta-parent)", () => {
     const enc = new snp07.Encoder();
-    expect(errOf(() => enc.delta(HT()))).toBe("other");
+    expect(errOf(() => enc.delta(HT()))).toBe("delta-parent"); // a code of SNP-07 §Error codes (P3F4S7-5)
     enc.full(HT());
     expect(() => enc.delta({ ...HT(), time: HT().time + 1 })).toThrow(snp07.Snp07Error);
   });
@@ -885,8 +893,12 @@ describe("snp07 access: properties", () => {
     const v = book.versions[0]!;
     const pay = (msat: bigint) => ({ hash: new Uint8Array(32), msat, settledAt: 200n, version: v.id });
     const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-    const horizon = snp07.credit(acc, pay(50_000n), book, U64 - 10n, U64 - 100n); // settled + cap past 2^64 − 1: inside its horizon
+    const alone = { ...book, versions: [v] }; // no newer version to supersede a payment settled at U64 − 20
+    const horizon = snp07.credit(acc, { ...pay(50_000n), settledAt: U64 - 20n }, alone, U64 - 10n, 400n * 86400n); // now + cap past 2^64 − 1
     expect([horizon.credited, snp07.errName(horizon.error), horizon.account]).toEqual([false, "overflow", acc]);
+    // a cap outside 31…400 d is cap-range before any other refusal (P3F4S7-4)
+    const capped = snp07.credit(acc, pay(50_000n), book, U64 - 10n, U64 - 100n);
+    expect([capped.credited, snp07.errName(capped.error), capped.account]).toEqual([false, "cap-range", acc]);
     // P3R2-MON-03: a version priced above 2^64 − 1 msat is refused, never a carry no Prepaid can encode
     const pricey = { ...book, versions: book.versions.map((x, i) => (i === 0 ? { ...x, priceMsat: U64 + 1n } : x)) };
     const huge = snp07.credit(acc, { ...pay(10n ** 19n) }, pricey, 200n, 40n * 86400n);

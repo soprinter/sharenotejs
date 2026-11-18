@@ -241,7 +241,6 @@ describe("pool usernames: user.worker and coin addresses by checksum (P3F3-8, P3
     ["BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ", "bech32, upper case"],
     ["bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297", "bech32m"],
     ["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "testnet bech32"],
-    ["alice.rig1", "user.worker"],
     [".x", "a dot first"],
   ])("%s (%s): pool-username", (s) => {
     expect(why(s)).toBe("pool-username");
@@ -457,10 +456,14 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
     const claims = wev.tags.filter((t) => t[0] === "claim");
     const [c0, c1] = [claims[0]![1]!, claims[1]![1]!];
     const with2 = (t1: string[], t2: string[]) => wev.tags.filter((t) => t[0] !== "claim").concat([t1, t2]);
-    const r = snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost", "extra"])), wvs);
+    // a claim tag of four elements is not valid (P3F4-9: exactly three)
+    expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost", "extra"])), wvs))).toBe("report");
+    const r = snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost"])), wvs);
     expect([r.claims.map((x) => x.chain), r.unknown.map((x) => [x.chain, x.claim])]).toEqual([[c0], [[c1, "lost"]]]);
     const counter = new snp07.ReportCounter();
-    expect(counter.add(r)).toBe(1); // the unknown claim is not counted
+    // the unknown claim is not counted; the known withheld one is over an accepted, delivered answer: did not land
+    expect(counter.add(r)).toBe(0);
+    expect([counter.against(r.announcer), counter.notLanded(r.announcer)]).toEqual([0, 1]);
     expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "lost"], ["claim", c1, "stolen"])), wvs))).toBe("claim-version");
     expect(snp07.isUnknownVersion((() => {
       try {
@@ -515,11 +518,11 @@ describe("credits: hash memory over 400 days, the excess of an unmappable paymen
     expect(kept.account.payments!.map((p) => p.hash[0])).toEqual([1, 2]);
   });
 
-  it("a cap above 400 d keeps hashes that long too", () => {
+  it("a cap above 400 d is cap-range (P3F4S7-4): no hash outlives the 400-d memory", () => {
     const first = snp07.credit(acc, pay, book, 1000n, cap31);
     const big = 500n * 86400n;
     const later = snp07.credit(first.account, { ...pay, hash: new Uint8Array(32).fill(3), settledAt: 1000n + 450n * 86400n }, book, 1000n + 450n * 86400n, big);
-    expect(later.account.payments!.map((p) => p.hash[0])).toEqual([1, 3]);
+    expect([snp07.errName(later.error), later.account]).toEqual(["cap-range", first.account]);
   });
 
   it("unmappable keeps its excess overpaid (unlisted) and returns the account holding the hash, to store", () => {
@@ -555,10 +558,10 @@ describe("error codes (P3F3-8)", () => {
     expect(snp07.errorCode(new snp07.ReportClaimError("x"))).toBe("report-claim");
     expect(snp07.errorCode(new snp07.ClaimVersionReport())).toBe("claim-version");
     expect(snp07.errorCode(new snp07.Refusal("rate-limited", "slow down"))).toBe("rate-limited");
-    expect(snp07.errorCode(new snp07.Snp07Error("time-roll"))).toBe("");
+    expect(snp07.errorCode(new snp07.Snp07Error("job"))).toBe(""); // no code in SNP-07 §Error codes
     expect(snp07.errorCode(new Error("x"))).toBe("");
     expect(snp07.errorCode(undefined)).toBe("");
-    for (const c of ["version-field", "event-shape", "version-mask", "aux-root-marker", "extranonce-marker", "bits-target", "key-quota", "nearly-full", "adjust-mismatch", "adjust-delta"] as const)
+    for (const c of ["event-shape", "version-mask", "aux-root-marker", "extranonce-marker", "bits-target", "key-quota", "nearly-full", "time-roll", "delta-parent", "cap-range"] as const)
       expect(snp07.errorCode(new snp07.Snp07Error(c)), c).toBe(c);
   });
 });

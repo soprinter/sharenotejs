@@ -320,11 +320,17 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
   it("counting: re-signed or replayed reports of one receipt count once per (receipt, chain, block)", () => {
     const counter = new snp07.ReportCounter();
     const r1 = snp07.verifyBlockReport(ev, vs);
-    expect(counter.add(r1)).toBe(2);
+    // withheld over accepted, delivered answers: "accepted, did not land", never an accusation (P3F4-3), still once
+    // per block
+    expect(r1.claims.map((c) => [c.claim, c.state, c.delivered, snp07.claimCounts(c)])).toEqual([
+      ["withheld", snp07.State.ACCEPTED, true, false],
+      ["withheld", snp07.State.ACCEPTED, true, false],
+    ]);
+    expect(counter.add(r1)).toBe(0);
     expect(counter.add(r1)).toBe(0); // the same event replayed
     expect(counter.add(snp07.verifyBlockReport(resign(ev.content), vs))).toBe(0); // re-signed by anyone
-    expect(counter.against(r1.announcer)).toBe(2);
-    expect(counter.against(new Uint8Array(32))).toBe(0);
+    expect([counter.against(r1.announcer), counter.notLanded(r1.announcer)]).toEqual([0, 2]);
+    expect([counter.against(new Uint8Array(32)), counter.notLanded(new Uint8Array(32))]).toEqual([0, 0]);
   });
 
   it("newBlockReport refuses no claim, an unknown claim, a claim on a chain outside the receipt; sorts claims by chain", () => {

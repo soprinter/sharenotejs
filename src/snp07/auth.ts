@@ -5,7 +5,8 @@
  * @module
  */
 import { sha256Hex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, verifyEvent } from "../nostr.js";
+import { base64Decode } from "../nip98.js";
+import { type EventTemplate, type NostrEvent, readEvent, verifyEvent } from "../nostr.js";
 import { Refusal } from "./refusal.js";
 
 /** Metadata keys of an SNP-07 call. */
@@ -40,6 +41,29 @@ export function authEvent(endpointUrl: string, fullMethod: string, request: Uint
     ],
     content: "",
   };
+}
+
+/** The scheme of an authorization value: `Nostr ` (case-sensitive), then the base64. */
+export const AUTH_SCHEME = "Nostr ";
+/** The largest authorization value read, in bytes, scheme included (16 KiB). */
+export const MAX_AUTH_HEADER = 16 << 10;
+
+/**
+ * Reads a call's authorization value the one way every SDK reads it (SNP-01 §Reading JSON, P3F4-5): {@link AUTH_SCHEME}
+ * (case-sensitive), the whole at most {@link MAX_AUTH_HEADER} bytes, then canonical padded standard base64 (no line
+ * break, no other alphabet), whose bytes are read as an event text ({@link readEvent}: strict UTF-8, each key once and
+ * spelled exactly, the value budget) — never by a lenient decoder that folds key case, keeps the last of two keys or
+ * reads an invalid byte as U+FFFD. Anything else is `undefined`: no event, so the call is auth-invalid (why bad-sig)
+ * by {@link verifyAuth}.
+ */
+export function readAuthHeader(v: string): NostrEvent | undefined {
+  if (!v.startsWith(AUTH_SCHEME)) return undefined;
+  const enc = v.slice(AUTH_SCHEME.length);
+  if (enc === "" || new TextEncoder().encode(v).length > MAX_AUTH_HEADER) return undefined;
+  const b = base64Decode(enc);
+  if (b === undefined) return undefined;
+  const r = readEvent(b);
+  return r.ok ? { id: "", sig: "", ...r.event } : undefined;
 }
 
 /** The `why` values of auth-invalid. */

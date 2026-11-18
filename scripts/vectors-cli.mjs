@@ -542,6 +542,12 @@ const num = (b) => {
   if (!Number.isSafeInteger(n)) throw new Error(`integer ${b} past 2^53`);
   return n;
 };
+/** A State enum value's name, as protobuf names it (the number for a value the enum lacks). */
+function stateName07(n) {
+  const e = Object.entries(snp07.State).find(([, v]) => v === n);
+  return e ? `STATE_${e[0]}` : String(n);
+}
+
 /** A uint64 of order_fit and credits: a canonical decimal string. */
 const dec = (b) => BigInt(b).toString();
 const nullable = (s) => (s === "" || s === undefined ? null : s);
@@ -884,27 +890,22 @@ const SNP07_SECTIONS = {
   },
   auth(i) {
     // the seen ids pre-recorded under the event's key (an event id commits to its pubkey)
+    // a header (the authorization value as sent) is read with readAuthHeader: none read is no event (bad-sig)
+    const ev = i.header ? snp07.readAuthHeader(i.header) : i.event;
     const replay = new snp07.ReplayGuard();
-    for (const id of i.seen ?? []) replay.use(i.event?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
+    for (const id of i.seen ?? []) replay.use(ev?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
     const req = fromHex(i.request);
-    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, replay, now: () => i.now }, i.event, i.method, req);
+    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, replay, now: () => i.now }, ev, i.method, req);
     const o = { key: null, code: null, why: null, payload: snp07.payloadHash(req) };
     if ("key" in r) o.key = nullable(r.key);
     else [o.code, o.why] = [r.refusal.code, r.refusal.metadata.why ?? null];
     return o;
   },
   block_checks(i) {
-    const b = fromHex(i.submission);
-    const big = snp07.checkSubmissionSize(b.length);
-    if (big) return { code: big.code, signable: false, chains: [] };
-    let m;
-    try {
-      m = snp07.pb.BlockSubmission.decode(b);
-    } catch (e) {
-      if (e instanceof snp07.WireError) return { code: "block-malformed", signable: false, chains: [] };
-      throw e;
-    }
-    const r = snp07.checkBlock(template07(i.template), ALGORITHM, m);
+    // step 1: the size, then the canonical bytes (P3F4-1)
+    const s = snp07.readSubmission(fromHex(i.submission));
+    if ("refusal" in s) return { code: s.refusal.code, signable: false, chains: [] };
+    const r = snp07.checkBlock(template07(i.template), ALGORITHM, s.submission);
     return {
       code: r.refusal ? r.refusal.code : null,
       signable: r.refusal ? r.refusal.signable() : false,
@@ -959,7 +960,7 @@ const SNP07_SECTIONS = {
           valid: true,
           why: null,
           claim_backed: true,
-          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName07(c.state), delivered: c.delivered, counts: snp07.claimCounts(c) })),
           unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
           receipt_digest: toHex(r.receiptDigest),
           author_is_submitter: r.authorIsSubmitter,
@@ -977,7 +978,8 @@ const SNP07_SECTIONS = {
       const r = one(ev)[1];
       return r ? c.add(r) : 0;
     });
-    return { counted, against: c.against(fixedHex(i.against, 32)) };
+    const an = fixedHex(i.against, 32);
+    return { counted, against: c.against(an), not_landed: c.notLanded(an) };
   },
   order_fit(i) {
     const f = snp07.orderFit({

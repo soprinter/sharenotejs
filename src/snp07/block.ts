@@ -12,6 +12,7 @@ import { auxRoot, headerBits } from "./check.js";
 import type { Job } from "./job.js";
 import { type BlockSubmission, pb } from "./messages.js";
 import { Refusal } from "./refusal.js";
+import { UnknownFieldsError, WireError } from "./wire.js";
 import { type AuxCommit, type Template, auxCommitMsg, auxEqual, auxOf, checkTime, coinbaseLen, commitAt, decodeAuxCommit, extraAt } from "./template.js";
 
 /** The largest SubmitBlock request, in bytes (SNP-07 §Blocks step 1). */
@@ -190,11 +191,76 @@ function submittedAux(m: BlockSubmission, want: AuxCommit): boolean {
   return n === 1 && ok;
 }
 
+/** A submission whose bytes are not the canonical protobuf of the BlockSubmission they decode to (P3F4-1). */
+export class SubmissionFormError extends Error {
+  constructor() {
+    super("snp07: submission bytes are not a canonical BlockSubmission");
+    this.name = "SubmissionFormError";
+  }
+}
+
 /**
- * SHA-256 of a submission's canonical encoding: with the block id, the key an NSP dedupes submissions by; for a
- * client that sends this encoding, the receipt's submission_digest (`submissionDigestOf` of the bytes sent otherwise).
- * A submission carrying unknown fields hashes its encoding with them appended (as the reference does).
+ * The one encoding of a submission an NSP takes (SNP-07 §Blocks step 1, P3F4-1): its canonical protobuf. A message
+ * carrying an unknown field has none (throws {@link SubmissionFormError}).
+ */
+export function submissionBytes(m: BlockSubmission): Uint8Array {
+  try {
+    return pb.BlockSubmission.canonical(m);
+  } catch (e) {
+    if (e instanceof UnknownFieldsError) throw new SubmissionFormError();
+    throw e;
+  }
+}
+
+/**
+ * SHA-256 of a submission's canonical protobuf ({@link submissionBytes}) — the bytes a client sends: with the block id,
+ * the key an NSP dedupes submissions by; the receipt's submission_digest. A message carrying an unknown field has no
+ * canonical bytes (throws {@link SubmissionFormError}).
  */
 export function submissionDigest(m: BlockSubmission): Uint8Array {
-  return sha256Bytes(pb.BlockSubmission.encode(m));
+  return sha256Bytes(submissionBytes(m));
+}
+
+/**
+ * Whether `raw`, the bytes `m` was decoded from, are `m`'s canonical protobuf (step 1, P3F4-1): what a server that
+ * already decoded the request checks, without parsing it again.
+ */
+export function isCanonicalSubmission(m: BlockSubmission, raw: Uint8Array): boolean {
+  try {
+    return bytesEqual(pb.BlockSubmission.canonical(m), raw);
+  } catch {
+    return false;
+  }
+}
+
+/** The refusal of submission bytes that are not the canonical BlockSubmission: block-malformed, never signed. */
+function notCanonical(): Refusal {
+  return new Refusal("block-malformed", "submission is not a canonical BlockSubmission");
+}
+
+/** The BlockSubmission `raw` canonically encodes, or `undefined` (any decoding error, any other spelling). */
+export function decodeCanonicalSubmission(raw: Uint8Array): BlockSubmission | undefined {
+  let m: BlockSubmission;
+  try {
+    m = pb.BlockSubmission.decode(raw);
+  } catch (e) {
+    if (e instanceof WireError) return undefined;
+    throw e;
+  }
+  return isCanonicalSubmission(m, raw) ? m : undefined;
+}
+
+/**
+ * Step 1 of the NSP's block check on the bytes as received — the protobuf message inside the gRPC frame, uncompressed
+ * (SNP-07 §Blocks, P3F4-1): at most {@link MAX_SUBMISSION} bytes, a BlockSubmission, and byte for byte that message's
+ * canonical protobuf — every field once and in number order, minimal varints, no default value written, no unknown
+ * field or group at any depth. Anything else — bytes no parser reads included (a varint past 64 bits, P3F4S7-2) — is
+ * block-malformed, before the proof of work, so never signed: each submission has exactly one parse, the one every
+ * reader of a report re-runs.
+ */
+export function readSubmission(raw: Uint8Array): { submission: BlockSubmission } | { refusal: Refusal } {
+  const big = checkSubmissionSize(raw.length);
+  if (big) return { refusal: big };
+  const m = decodeCanonicalSubmission(raw);
+  return m ? { submission: m } : { refusal: notCanonical() };
 }

@@ -226,8 +226,8 @@ export function parseFeatureList(list: readonly string[]): string[] {
 /**
  * Reads the snp-features metadata header (SNP-07 §Negotiation): names separated by ",", each with ASCII spaces and
  * tabs around it dropped (no other character is trimmed); absent ⇒ the v1 set (empty). A name outside the grammar
- * ({@link featureName}) is skipped, a repeat counts once, and names past the first {@link MAX_FEATURES} distinct
- * ones are ignored.
+ * ({@link featureName}) is skipped and a repeat counts once; only the first {@link MAX_FEATURES} (32) comma-separated
+ * elements are read — a skipped or repeated one counts among them (P3R4-EXT-06), as the signed list is read.
  */
 export function parseFeatures(header: string): string[] {
   const out: string[] = [];

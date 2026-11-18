@@ -194,6 +194,27 @@ export function readEvent(text: string | Uint8Array): ReadOutcome {
   return { ok: true, event };
 }
 
+/** Whether the event's content or any tag element holds U+FFFD. */
+export function hasReplacement(e: { content: string; tags: readonly (readonly string[])[] }): boolean {
+  return e.content.includes("\ufffd") || e.tags.some((t) => t.some((x) => x.includes("\ufffd")));
+}
+
+/**
+ * Reads a NIP-44 plaintext — a gift wrap's seal or rumor — under SNP-01 §Reading JSON (P3F4-10): {@link readEvent},
+ * and then any string of the event (content or a tag element) holding U+FFFD makes it `malformed`, however the text
+ * wrote it (the bytes EF BF BD, the escape `\ufffd` in either case, or an unpaired surrogate escape the reader turns
+ * into U+FFFD). A remote signer (NIP-46) hands back a plaintext it already decoded with its own replacement policy;
+ * this rule makes that path and the local-key bytes path drop the same wraps. U+FFFD is checked before the
+ * `created_at` bound: a rumor holding it is `malformed`, never `created-at-range`.
+ */
+export function readPlaintext(text: string | Uint8Array): ReadOutcome {
+  const r = readEvent(text);
+  if (!r.ok && r.error === MALFORMED) return r;
+  const e = (r as { event: ReadEvent }).event;
+  if (hasReplacement(e)) return { ok: false, error: MALFORMED };
+  return r;
+}
+
 const LONE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 /** A string a strict text read could give: valid Unicode, so valid UTF-8 (no unpaired surrogate). */
 const isText = (x: unknown): x is string => typeof x === "string" && !LONE.test(x);

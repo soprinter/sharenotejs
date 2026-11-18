@@ -361,3 +361,17 @@ export function checkLnGuestPayout(z: PayoutZap, guest: string, l: LnLedger): Ln
   }
   return ps;
 }
+
+/**
+ * What a payout zap that {@link checkPayout} accepted adds to the guest's SNP-08 `<paid>` (P3F4-7): the payee's
+ * amounts over the spans it settles, each period and pot once — a range tag's msat once, never once per period it
+ * covers. It equals the zap's amount, the sum of its tags' msat; a zap `checkPayout` refuses adds nothing.
+ */
+export function paidMsat(l: Ledger, spans: readonly Span[]): bigint {
+  return spans.reduce((sum, sp) => sum + l.owed(sp), 0n);
+}
+
+/** What an `ln:` guest's payout zap that {@link checkLnGuestPayout} accepted adds to its SNP-08 `<paid>`: its period tags' msat, each tag once (P3F4-7). */
+export function lnPaidMsat(periods: readonly LnPeriod[]): bigint {
+  return periods.reduce((sum, p) => sum + p.msat, 0n);
+}

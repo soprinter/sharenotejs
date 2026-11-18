@@ -8,7 +8,7 @@ import { isLowerHexOf, toHex } from "../bytes.js";
 import { isXOnly } from "../nostr.js";
 import { isDomain, isLightningAddress } from "../snp03/index.js";
 import { bech32Decode, fromWords } from "../types/address.js";
-import { looksLikePoolUsername } from "./pool.js";
+import { isBase58Address, isBech32, looksLikePoolUsername } from "./pool.js";
 
 /**
  * The refusal codes of a guest connection (SNP-04 §Username, §Options), sent to a stratum client as the error of its
@@ -58,6 +58,13 @@ export type UsernameWhy =
   /** `ln:` not followed by a Lightning address. */
   | "ln-address"
   /**
+   * Row 4 holding a bare domain — a NIP-05 root name as Nostr clients show `_@example.com` (P3F4-6, P3R4-UX-01): the
+   * miner is told to write it `_@example.com` ({@link NIP05_ROOT_HELP}). It is never taken as `_@<domain>`, since a
+   * pool's `user.worker` is a DNS name too; checked before `pool-username`, except for a `<user>` that is a coin
+   * address.
+   */
+  | "nip05-root"
+  /**
    * A pool's username, not Sharenote's: a `<user>.<worker>` (row 4 with a `.`) or a coin address (base58check of 25
    * bytes, or bech32/bech32m with a valid checksum) — the miner is pointed to its npub, NIP-05 name or `ln:` address.
    */
@@ -104,6 +111,21 @@ const WORKER = /^[A-Za-z0-9._-]{1,64}$/;
 /** Row 4's alphabet: no `.` (that is a pool's user.worker). */
 const RIG_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** What a client SHOULD tell a miner refused `nip05-root` (SNP-04 §Username). */
+export const NIP05_ROOT_HELP =
+  "a NIP-05 name shown as `example.com` is written `_@example.com`; if this is a pool username, use your npub, NIP-05 name or `ln:` Lightning address";
+
+/**
+ * A row-4 identity that, ASCII-lowercased, is a DNS name ({@link isDomain}: no IP address) and whose part before the
+ * first `.` is not a coin address: the bare domain a Nostr client shows for `_@<domain>` (SNP-04 §Username,
+ * `nip05-root`). A `<user>.<worker>` whose `<user>` is a coin address stays `pool-username`.
+ */
+function looksLikeNip05Root(s: string): boolean {
+  const dot = s.indexOf(".");
+  const user = dot < 0 ? s : s.slice(0, dot);
+  return isDomain(lowerAscii(s)) && !isBase58Address(user) && !isBech32(user);
+}
+
 /** Whether `s` looks like a key a miner meant: npub1… in any ASCII case, or 64 hex digits in any case. */
 function looksLikeKey(s: string): boolean {
   return lowerAscii(s).startsWith("npub1") || /^[0-9a-fA-F]{64}$/.test(s);
@@ -114,7 +136,8 @@ function looksLikeKey(s: string): boolean {
  * in the spec's order: an npub or 64 lowercase hex that is a valid x-only key; anything else that looks like a key
  * (npub1… or 64 hex, in any case) is refused (`key`); `<local>@<domain>` whose local part, lowercased, is of
  * `a-z 0-9 - _ .` — always a NIP-05 name; a scheme `^[a-z][a-z0-9-]{0,15}:` — `ln:` with a Lightning address,
- * ASCII-lowercased, any other scheme refused; a pool's username — `<user>.<worker>`, or a coin address — is refused
+ * ASCII-lowercased, any other scheme refused; a bare domain (a DNS name, ASCII-lowercased, whose part before the
+ * first `.` is not a coin address) is refused (`nip05-root`: write it `_@<domain>`); a pool's username — `<user>.<worker>`, or a coin address — is refused
  * (`pool-username`); else a rig name of 1 to 64 of `A-Z a-z 0-9 _ -`. A refusal
  * (`bad-username`) names the first rule broken.
  */
@@ -149,6 +172,7 @@ export function checkUsername(s: string): { ok: true; username: Username } | { o
   }
   if (id.includes(":")) return bad("scheme");
   if (id.includes("@")) return bad("nip05-local");
+  if (looksLikeNip05Root(id)) return bad("nip05-root");
   if (looksLikePoolUsername(id)) return bad("pool-username");
   if (utf8.encode(id).length > MAX_RIG_NAME || !RIG_NAME.test(id)) return bad("rig-name");
   return ok({ kind: "rig", name: id, worker });

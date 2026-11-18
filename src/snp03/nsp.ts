@@ -12,6 +12,7 @@ import { REGISTRY } from "../snp02/index.js";
 import { type Amount, type ChainRegistry, Role, TypesError, checkPayoutScript, defaultChainRegistry, hasRole, parseAmount } from "../types/index.js";
 import { Unit } from "../types/amount.js";
 import { type JsonValue, JsonObject, type Unknown, ProtoJsonError, canonicalJson, cmpCodePoints, encode, parseStrictJson, strictDecode } from "./protojson.js";
+import { endsInNumber } from "./host.js";
 import { announcementExpiration, checkRelays, isLightningAddress, KIND_NSP, type Parsed } from "./index.js";
 
 export type { Unknown } from "./protojson.js";
@@ -187,15 +188,6 @@ export function isEndpointUrl(s: string): boolean {
     if (!isLdhName(host) || (endsInNumber(host) && !isDottedQuad(host))) return false;
   }
   return port === undefined || /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
-}
-
-/**
- * The host's last label is all digits, or `0x` and hex digits: a host a WHATWG URL parser (browsers, Node) and
- * inet_aton read as an IPv4 address in one of its shorthand forms (P3R3-PAR-03).
- */
-function endsInNumber(h: string): boolean {
-  const l = h.slice(h.lastIndexOf(".") + 1);
-  return l.startsWith("0x") ? /^[0-9a-f]*$/.test(l.slice(2)) : /^[0-9]*$/.test(l);
 }
 
 /** Four decimal octets 0–255 joined by dots, none with a leading zero: the one IPv4 spelling every stack reads alike. */

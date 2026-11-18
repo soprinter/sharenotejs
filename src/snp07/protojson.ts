@@ -114,6 +114,14 @@ export function toProtoJson(def: MessageDef, m: Msg): string {
  */
 export type OnUnknown = (path: string) => void;
 
+/**
+ * Bounds on list fields, by the field's full name (`<message full name>.<proto field name>`): a list with more entries
+ * is refused before any entry is read (P3F4-8).
+ */
+export type Limits = ReadonlyMap<string, number>;
+
+const NO_LIMITS: Limits = new Map();
+
 const join = (path: string, k: string) => (path === "" ? k : `${path}.${k}`);
 
 /** A 32-bit integer: a JSON number or a string holding exactly an integer literal (unsigned for uint32), in range. */
@@ -164,7 +172,7 @@ function readBytes(v: JsonValue, path: string): Uint8Array {
 }
 
 /** One value of field `f` (not a list); `undefined` when dropped as unknown (an enum name the descriptor lacks). */
-function readOne(f: FieldDef, v: JsonValue, path: string, unknown: OnUnknown): unknown {
+function readOne(f: FieldDef, v: JsonValue, path: string, unknown: OnUnknown, limits: Limits): unknown {
   switch (f.kind) {
     case "string":
       if (typeof v !== "string") throw new ProtoJsonError(`${path}: not a string`);
@@ -191,7 +199,7 @@ function readOne(f: FieldDef, v: JsonValue, path: string, unknown: OnUnknown): u
       return Number(e[0]);
     }
     case "message":
-      return readMsg(f.msg!(), v, path, unknown);
+      return readMsg(f.msg!(), v, path, unknown, limits);
     case "map": {
       if (!(v instanceof JsonObject)) throw new ProtoJsonError(`${path}: not an object`);
       const out: Record<string, string> = {};
@@ -204,7 +212,7 @@ function readOne(f: FieldDef, v: JsonValue, path: string, unknown: OnUnknown): u
   }
 }
 
-function readMsg(def: MessageDef, v: JsonValue, path: string, unknown: OnUnknown): Msg {
+function readMsg(def: MessageDef, v: JsonValue, path: string, unknown: OnUnknown, limits: Limits): Msg {
   if (!(v instanceof JsonObject)) throw new ProtoJsonError(`${path === "" ? "the content" : path}: not an object`);
   const m = create(def);
   const oneofs = new Set<string>();
@@ -219,22 +227,24 @@ function readMsg(def: MessageDef, v: JsonValue, path: string, unknown: OnUnknown
     if (f.oneof) {
       if (oneofs.has(f.oneof)) throw new ProtoJsonError(`oneof ${f.oneof} set twice`);
       oneofs.add(f.oneof);
-      const y = readOne(f, x, p, unknown);
+      const y = readOne(f, x, p, unknown, limits);
       if (y !== undefined) m[f.oneof] = { case: f.name, value: y };
       continue;
     }
     if (f.repeated) {
       if (!Array.isArray(x)) throw new ProtoJsonError(`${p}: not a list`);
+      const limit = limits.get(`${def.name}.${f.proto}`);
+      if (limit !== undefined && x.length > limit) throw new ProtoJsonError(`${p} holds ${x.length} entries, at most ${limit}`);
       const out: unknown[] = [];
       x.forEach((e, i) => {
         if (e === null) throw new ProtoJsonError(`${p}: null in a list`);
-        const y = readOne(f, e, `${p}[${i}]`, unknown);
+        const y = readOne(f, e, `${p}[${i}]`, unknown, limits);
         if (y !== undefined) out.push(y);
       });
       m[f.name] = out;
       continue;
     }
-    const y = readOne(f, x, p, unknown);
+    const y = readOne(f, x, p, unknown, limits);
     if (y !== undefined) m[f.name] = y;
   }
   return m;
@@ -245,10 +255,11 @@ function readMsg(def: MessageDef, v: JsonValue, path: string, unknown: OnUnknown
  * §Encoding): strict JSON (one value, each key once and compared exactly, nesting at most 64) with every number an
  * integer literal; proto field names only (a lowerCamel spelling is an unknown key); a 32-bit integer a canonical
  * literal as a number or a string holding exactly it, a 64-bit one that string only; bytes canonical padded standard
- * base64; enums by value name only. What the descriptor lacks is handed to `unknown` (default: dropped). Throws
+ * base64; enums by value name only. What the descriptor lacks is handed to `unknown` (default: dropped); a list
+ * longer than its bound in `limits` is refused before any entry is read. Throws
  * {@link ProtoJsonError}.
  */
-export function fromProtoJson(def: MessageDef, text: string, unknown: OnUnknown = () => {}): Msg {
+export function fromProtoJson(def: MessageDef, text: string, unknown: OnUnknown = () => {}, limits: Limits = NO_LIMITS): Msg {
   let v: JsonValue;
   try {
     v = parseStrictJson(text);
@@ -257,5 +268,5 @@ export function fromProtoJson(def: MessageDef, text: string, unknown: OnUnknown 
     throw e;
   }
   if (!allIntegers(v)) throw new ProtoJsonError("a number that is not an integer literal");
-  return readMsg(def, v, "", unknown);
+  return readMsg(def, v, "", unknown, limits);
 }

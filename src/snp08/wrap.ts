@@ -8,7 +8,7 @@ import { randomBytes } from "@noble/hashes/utils.js";
 import { encrypt, getConversationKey } from "nostr-tools/nip44";
 import { decodeUtf8 } from "../json.js";
 import { Nip44Error, decryptBytes } from "../nip44.js";
-import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isWssUrl, isXOnlyHex, makeRumor, readEvent, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
+import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isWssUrl, isXOnlyHex, makeRumor, readPlaintext, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
 import type { Filter } from "../snp01/index.js";
 
 /** The seal kind. */
@@ -120,9 +120,12 @@ function isWrapFor(w: unknown, recipient: string): w is NostrEvent {
   return verifyEvent(w) && w.kind === KIND_GIFT_WRAP && tagsNamed(w.tags, "p").some((t) => t[0] === recipient);
 }
 
-/** Reads the seal out of the decrypted wrap content under SNP-01 §Reading an event: a signed `kind:13`. */
+/**
+ * Reads the seal out of the decrypted wrap content under SNP-01 §Reading an event ({@link readPlaintext}: U+FFFD in
+ * any string is malformed, P3F4-10): a signed `kind:13`.
+ */
 function readSeal(json: string | Uint8Array): NostrEvent | undefined {
-  const r = readEvent(json);
+  const r = readPlaintext(json);
   if (!r.ok) return undefined;
   const seal = { id: "", sig: "", ...r.event };
   return verifyEvent(seal) && seal.kind === KIND_SEAL ? seal : undefined;
@@ -133,10 +136,11 @@ function readSeal(json: string | Uint8Array): NostrEvent | undefined {
  * differently — keys in another case or twice, a non-integer number, upper-case hex — is never a rumor): its id, when
  * it carries one, its hash, and authored by the seal's key. A rumor whose created_at is past 2^53 − 1 is returned
  * with no id (`""`), for a rig to refuse `created-at-range` naming no rumor; every other reader drops it. A plaintext
- * that is not valid UTF-8 is no rumor (P3F3-4).
+ * that is not valid UTF-8 is no rumor (P3F3-4), nor one holding U+FFFD in any string, however written — a remote
+ * signer's plaintext may hold its replacement of bytes it could not decode (P3F4-10, {@link readPlaintext}).
  */
 function readRumor(json: string | Uint8Array, seal: NostrEvent): Unwrapped {
-  const r = readEvent(json);
+  const r = readPlaintext(json);
   if (!r.ok && r.error !== CREATED_AT_RANGE) return { ok: false, reason: "rumor" };
   const e = r.ok ? r.event : (r as { event: Rumor }).event;
   const rumor = { kind: e.kind, created_at: e.created_at, tags: e.tags, content: e.content, pubkey: e.pubkey };
