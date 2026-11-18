@@ -307,8 +307,47 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     - Credits (P3R6-MON-04): a version priced outside 0…2^64 − 1 is `overflow` before `duplicate`.
   - SNP-08 (P3R6-PAR-03): the `Sealer.nip44Decrypt` doc says any U+FFFD makes the rumor malformed.
   - `.gitignore` ignores `node_modules` as a file or symlink too (P3R6-PAR-07).
+- P3 R7 (parity with go-sharenote p3/integration a848388 and snps e426245: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-05 (P3F7-4, P3F7-8, P3F7-10, P3F7O-1…4), **breaking**: payouts are judged in **payment order** —
+    `judgePayouts(payments, ledger)` / `judgeLnPayouts(payments, guest, ledger)` take `PaidZap` (the zap request and
+    its zap receipt's `receiptId` / `receiptCreatedAt`) and order them by `paidBefore` (receipt `created_at`, then
+    receipt id); verdicts carry `paid` (the `PaidZap`) instead of `zap`. The tag reason `paid` is `already-paid`.
+    The settled spans of each offer are kept sorted and binary-searched (O(n log n); no copy per add). Once a zap is
+    judged, a refused tag's period is owed again (`planSettles` doc). Vector inputs `receipt_id`,
+    `receipt_created_at`; verdict field `receipt_id`.
+  - SNP-05 (P3F7-2, P3F7O-7/8): `isUsableCallback` — the LNURL-pay callback's exact grammar (lower-case `https://`, a
+    host or bracketed IPv6, an optional 1–5 digit port, visible ASCII, no `\`, no `#`; never `new URL()`). Vector
+    kind `lnurl_callback`.
+  - SNP-03 (P3F7-2): the payer's dial guard — `payerFetch(url, { timeoutMs })` makes every connection of a payout
+    (the lookup, the callback, every redirect) to public addresses only, checked on the address dialled
+    (`guardLookup`, DNS rebinding), with a fresh agent (no proxy), following a redirect only to https, at most
+    `MAX_PAYER_REDIRECTS` (5) (`checkPayerRedirect`); a refusal is a `PayerDialError` and the payout is held. Node only,
+    loaded on first call.
+  - SNP-03 (P3F7-1, P3F7O-5/6): every element after a pay tag's method is at most `MAX_PAY_DESTINATION` (2048) bytes,
+    checked first; `%HH` is decoded once and an escape left after that pass is a secret (`isSecretDestination`); a tag
+    of another method is skipped whatever its shape; "no pay tag" counts tags; a `lightning` tag without its
+    destination is not valid.
+  - SNP-09 (P3F7-3, P3F7-11, P3R7-PAR-06): `keyed=1` with `session=` is no usable price (`parsePriceHeader` reason
+    `keyed-session`, `formatPriceHeader` throws, `answerCall` throws even for a live token); a 0-byte body is no body
+    on both sides (`callerProofTemplate`, `verifyCallerProof`); the `sharenote` tag has exactly two elements.
+  - SNP-07:
+    - Receipts (P3F7-7, P3F7S7-2), **breaking**: `Submitted.receiptPubkey` (the called endpoint's key) is checked
+      first in `receiptNames` (`receipt-other`); `later_receipt` matches on `receipt_pubkey` and the submission
+      fields, never on `instance_id`.
+    - Reports (P3F7-9, P3F7S7-1), **breaking**: the standing `not-landed` is `handed-on`; `STANDING_TEXT.accepted` is
+      "its node accepted the block", `saidDelivered` "said it delivered the block"; the judged-set vector key
+      `handed_on`.
+    - Auth (P3R7-COR-05, ATT-04, P3F7S7-3): `u`, `method` and `payload` have exactly two elements with at most one
+      `payload` (else why `shape`); the payload is compared byte for byte, never case-folded (`payload-mismatch`);
+      the time window compares whole seconds (`Math.floor(now)`, P3R7-ATT-07).
+    - `checkBlock` (P3R7-COR-06): step 2 (`templateAdmits`) before step 3's sizes, as the wire path.
 
 ### Removed
+
+- P3 R7: `snp05.zapBefore` and the zap-request judging order (replaced by `paidBefore` over `PaidZap`); the repeated
+  `%HH` decoding of `isSecretDestination`; the `instance_id` match of `later_receipt`; the duplicate `ReceiptRef` /
+  `Span` declarations.
 
 - P3 R6: `snp05.checkPayout`, `checkLnGuestPayout`, `paidMsat`, `lnPaidMsat`, `Payout`, `LnPayout` and the
   ledgers' `paid` (replaced by `judgePayouts` / `judgeLnPayouts`); `snp07.ReportCounter` (replaced by `judge`);
