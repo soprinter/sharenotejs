@@ -490,6 +490,7 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
   const ISSUER = "e1".repeat(32);
   const PAYEE = "ab".repeat(32);
   const id = (n: number) => n.toString(16).padStart(64, "0");
+  const OF = id(0xf00); // P3F10-5: offers are 64 hex, every payout carries its e
   const ledger = (owed: Record<number, bigint>): S.Ledger => ({
     issuer: () => ISSUER,
     serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
@@ -497,14 +498,14 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
     allFinal: () => true,
     receipt: (r) => {
       const n = parseInt(r, 16);
-      return n >= 1 && n <= 40 ? { offer: "o", pot: false, period: n, final: true } : undefined;
+      return n >= 1 && n <= 40 ? { offer: OF, pot: false, period: n, final: true } : undefined;
     },
     owed: (s) => Object.entries(owed).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + v : sum), 0n),
   });
   let seq = 0;
   const zap = (tags: string[][]): { id: string; createdAt: number; signer: string; amountMsat: bigint; tags: string[][] } => {
     seq++;
-    return { id: id(seq), createdAt: seq, signer: ISSUER, amountMsat: tags.reduce((s, t) => (t[0] === "settles" ? s + BigInt(t[2]!) : s), 0n), tags: [["payee", PAYEE], ...tags] };
+    return { id: id(seq), createdAt: seq, signer: ISSUER, amountMsat: tags.reduce((s, t) => (t[0] === "settles" ? s + BigInt(t[2]!) : s), 0n), tags: [["payee", PAYEE], ...(tags.some((t) => t[0] === "e") ? [] : [["e", OF]]), ...tags] };
   };
   // the verdict of the last zap, judged after the earlier ones (P3F6-4: what is paid follows from the zaps)
   const last = (zs: S.PayoutZap[], l: S.Ledger) => {
@@ -514,9 +515,9 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
 
   it("the index counts settles tags only, whatever other tags sit between them", () => {
     const l = ledger({ 1: 10n, 2: 10n });
-    const z = zap([["e", "x"], ["settles", id(1), "10"], ["relays", "wss://r"], ["settles", id(2), "9"]]);
+    const z = zap([["e", OF], ["settles", id(1), "10"], ["relays", "wss://r"], ["settles", id(2), "9"]]);
     z.amountMsat = 19n;
-    expect(last([z], l)).toEqual({ spans: [{ offer: "o", pot: false, from: 1, to: 1 }], refused: [{ index: 1, reason: "amount" }] });
+    expect(last([z], l)).toEqual({ spans: [{ offer: OF, pot: false, from: 1, to: 1 }], refused: [{ index: 1, reason: "amount" }] });
   });
 
   it("a short tag leaves its period open: a later zap settles it; a retry of a settled one is refused already-paid", () => {
@@ -524,7 +525,7 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
     const first = zap([["settles", id(1), "10"], ["settles", id(2), "9"]]);
     expect(last([first], l).spans.map((s) => s.from)).toEqual([1]);
     const later = zap([["settles", id(2), "10"]]);
-    expect(last([first, later], l)).toEqual({ spans: [{ offer: "o", pot: false, from: 2, to: 2 }], refused: [] });
+    expect(last([first, later], l)).toEqual({ spans: [{ offer: OF, pot: false, from: 2, to: 2 }], refused: [] });
     expect(last([first, later, zap([["settles", id(1), "10"]])], l).refused).toEqual([{ index: 0, reason: "already-paid" }]);
   });
 

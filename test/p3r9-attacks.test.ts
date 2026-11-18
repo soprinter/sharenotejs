@@ -1,6 +1,7 @@
 // P3 R9 attacks, JS side (P3F9-1 … P3F9-8, P3F9P-1…12 and the JS findings P3R9-LAT-01, MON-02, AUD-03, UX-L03,
 // COR-03, AUD-04): one test per new rule, beside the vectors the CLI and the vector tests already run. Each names the
-// rule it pins.
+// rule it pins. P3 R10 changed some of them (no lnurl, the bolt11 by SNP-05's grammar, p the payee, e the offer): those
+// assertions follow R10 here, and test/p3r10-attacks.test.ts pins the R10 rules themselves.
 import { schnorr } from "@noble/curves/secp256k1.js";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
@@ -9,7 +10,7 @@ import { sha256Hex } from "../src/bytes.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
 import * as snp03 from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
-import { type Field, NODE_PUB, bytesField, encodeWords, invoice, numField, toWords } from "./bolt11.js";
+import { invoice } from "./bolt11.js";
 import { LNURL_SERVER, NOW, SK, pk, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -17,6 +18,7 @@ type Any = any;
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xb0000 + n).toString(16).padStart(64, "0");
+const OF = id(0xf00); // P3F10-5: an offer id, the e every payout zap carries
 
 // ---------------------------------------------------------------------------------------------- readZapReceipt (P3F9-1)
 
@@ -37,7 +39,7 @@ interface Built {
 function build(o: { amount?: bigint; reqTags?: string[][]; reqP?: string; reqSigner?: Uint8Array; desc?: (d: string) => string; inv?: (h: string) => string; receiptTags?: (t: string[][]) => string[][]; createdAt?: number; kind?: number; signer?: Uint8Array } = {}): Built {
   const amount = o.amount ?? 100n;
   const request = signEvent(
-    S.zapRequestTemplate({ payee: o.reqP ?? SERVER, amountMsat: amount, relays: ["wss://relay.example.com"], tags: o.reqTags ?? [["payee", PAYEE], ["settles", id(1), String(amount)]], content: "", createdAt: 1700000000 }),
+    S.zapRequestTemplate({ payee: o.reqP ?? SERVER, amountMsat: amount, relays: ["wss://relay.example.com"], tags: o.reqTags ?? [["payee", PAYEE], ["e", OF], ["settles", id(1), String(amount)]], content: "", createdAt: 1700000000 }),
     o.reqSigner ?? ISSUER_SK,
   );
   const canon = S.canonicalZapRequest(request)!;
@@ -57,7 +59,7 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     expect(r).toEqual({
       ok: true,
       paid: {
-        zap: { id: b.request.id, createdAt: 1700000000, signer: ISSUER, payee: SERVER, amountMsat: 100n, tags: [["payee", PAYEE], ["settles", id(1), "100"]] },
+        zap: { id: b.request.id, createdAt: 1700000000, signer: ISSUER, payee: SERVER, amountMsat: 100n, tags: [["payee", PAYEE], ["e", OF], ["settles", id(1), "100"]] },
         paymentHash: PH,
         receiptId: b.receipt.id,
         receiptPubkey: SERVER,
@@ -80,7 +82,7 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     const b = build({ createdAt: 2 ** 53 });
     const r = S.readZapReceipt(b.receipt);
     expect(r.ok && r.paid.receiptCreatedAt).toBe(2 ** 53);
-    const v = S.judgePayouts([(r as Any).paid], { issuer: () => ISSUER, serverKey: (k) => k === SERVER, payee: () => PAYEE, allFinal: () => true, receipt: () => ({ offer: "o", pot: false, period: 1, final: true }), owed: () => 100n });
+    const v = S.judgePayouts([(r as Any).paid], { issuer: () => ISSUER, serverKey: (k) => k === SERVER, payee: () => PAYEE, allFinal: () => true, receipt: () => ({ offer: OF, pot: false, period: 1, final: true }), owed: () => 100n });
     expect((v[0]!.error as S.ReceiptError).reason).toBe("created-at-range");
     // 2^53 + 1 written in the text and signed over: JSON.parse reads 2^53, the id is over the written value, so the
     // receipt does not read (never read as another time)
@@ -115,30 +117,26 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     for (const d of ["[]", '"x"', "1", "null", "{", ""]) expect(reads(build({ desc: () => d }).receipt), d).toBe(false);
   });
 
-  it("the request read as NIP-57 reads it: an lnurl to https (or http .onion), at most one e and one P of 64 hex (any case), an amount ≤ 2^63 − 1 (P3F9P-11)", () => {
+  it("the request read as NIP-57 reads it: no lnurl tag (P3F10-1), at most one e and one P of 64 hex (any case), an amount at most the grammar's bound", () => {
     const base = [["payee", PAYEE], ["settles", id(1), "100"]];
     const lnurl = (u: string) => bech32Encode("lnurl", new TextEncoder().encode(u));
-    expect(reads(build({ reqTags: [...base, ["lnurl", lnurl("https://ln.example/p")]] }).receipt)).toBe(true);
-    expect(reads(build({ reqTags: [...base, ["lnurl", lnurl("https://ln.example/p").toUpperCase()]] }).receipt)).toBe(true);
-    expect(reads(build({ reqTags: [...base, ["lnurl", lnurl("http://abc.onion/p")]] }).receipt)).toBe(true);
-    for (const bad of [lnurl("http://ln.example/p"), lnurl("ftp://ln.example"), "user@ln.example", "lnurl1qqqq", bech32Encode("lnurx", new TextEncoder().encode("https://x"))])
-      expect(reads(build({ reqTags: [...base, ["lnurl", bad]] }).receipt), bad).toBe(false);
+    for (const t of [["lnurl", lnurl("https://ln.example/p")], ["lnurl", "user@ln.example"], ["lnurl"], ["lnurl", ""]]) expect(reads(build({ reqTags: [...base, t] }).receipt), JSON.stringify(t)).toBe(false);
     expect(reads(build({ reqTags: [...base, ["e", "AB".repeat(32)]] }).receipt)).toBe(true);
     expect(reads(build({ reqTags: [...base, ["e", id(1)], ["e", id(2)]] }).receipt)).toBe(false);
     expect(reads(build({ reqTags: [...base, ["P", "zz".repeat(32)]] }).receipt)).toBe(false);
     expect(reads(build({ reqTags: [...base, ["P", ISSUER], ["P", ISSUER]] }).receipt)).toBe(false);
-    const max = 2n ** 63n - 1n;
-    expect(reads(build({ amount: max, reqTags: [["payee", PAYEE], ["settles", id(1), String(max)]], inv: (h) => invoice({ hrp: `bc${max * 10n}p`, paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(true);
-    const over = 2n ** 63n;
-    expect(reads(build({ amount: over, reqTags: [["payee", PAYEE], ["settles", id(1), String(over)]], inv: (h) => invoice({ hrp: `bc${over * 10n}p`, paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false);
+    const max = S.MAX_ZAP_MSAT;
+    expect(reads(build({ amount: max, reqTags: [["payee", PAYEE], ["settles", id(1), String(max)]], inv: () => invoice({ hrp: `bc${max * 10n}p`, paymentHash: PH }) }).receipt)).toBe(true);
+    const over = max + 1n;
+    expect(reads(build({ amount: over, reqTags: [["payee", PAYEE], ["settles", id(1), String(over)]], inv: () => invoice({ hrp: `bc${over * 10n}p`, paymentHash: PH }) }).receipt)).toBe(false);
   });
 
-  it("binding: the invoice's h is sha256 of the description, its amount the request's (±1 msat), the receipt's p the request's; a stranger's or a re-signed request never reads as the issuer's", () => {
-    expect(reads(build({ inv: () => invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: "00".repeat(32) }) }).receipt)).toBe(false);
+  it("binding: the invoice's amount the request's (±1 msat), the receipt's p the request's — its h is not read (P3F10-2); a stranger's or a re-signed request never reads as the issuer's", () => {
+    expect(reads(build({ inv: () => invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: "00".repeat(32) }) }).receipt)).toBe(true);
     expect(reads(build({ inv: (h) => invoice({ amountMsat: 99n, paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false);
     expect(reads(build({ inv: (h) => invoice({ amountMsat: 101n, paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false);
     expect(reads(build({ inv: (h) => invoice({ paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false); // no amount
-    expect(reads(build({ inv: (h) => invoice({ amountMsat: 100n, paymentHash: PH, description: h }) }).receipt)).toBe(false); // a d, not an h
+    expect(reads(build({ inv: (h) => invoice({ amountMsat: 100n, paymentHash: PH, description: h }) }).receipt)).toBe(true); // a d, not an h: not read
     expect(reads(build({ receiptTags: (t) => [["p", ISSUER], t[1]!, t[2]!] }).receipt)).toBe(false);
     // the description's request with a forged signature
     expect(reads(build({ desc: (d) => d.replace(/"sig":"[0-9a-f]{2}/, '"sig":"00') }).receipt)).toBe(false);
@@ -162,73 +160,6 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
   });
 });
 
-describe("SNP-05 readBolt11: a paid invoice read strictly, any feature bit accepted (P3F9P-4)", () => {
-  const h = "ab".repeat(32);
-  const ok = (o: Partial<Parameters<typeof invoice>[0]> = {}) => S.readBolt11(invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: h, ...o }));
-
-  it("reads amount, h and p; the n field verified, or the key recovered", () => {
-    expect(ok()).toEqual({ amountMsat: 100n, descriptionHash: h, paymentHash: PH });
-    expect(ok({ withPayee: true })).toEqual({ amountMsat: 100n, descriptionHash: h, paymentHash: PH });
-    expect(S.readBolt11(invoice({ paymentHash: PH, descriptionHash: h }))).toEqual({ amountMsat: 0n, descriptionHash: h, paymentHash: PH });
-    expect(S.readBolt11(invoice({ amountMsat: 100n, paymentHash: PH, description: "coffee" }))).toEqual({ amountMsat: 100n, paymentHash: PH });
-    expect(S.readBolt11(invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: h }).toUpperCase())).toEqual({ amountMsat: 100n, descriptionHash: h, paymentHash: PH });
-  });
-
-  it("the node signature: another key at n, a high S with n, a recovery id past 3 are refused; a high S with no n still recovers", () => {
-    expect(ok({ withPayee: true, signer: sk(SK.MALLORY) })).toBeUndefined();
-    expect(ok({ withPayee: true, highS: true })).toBeUndefined();
-    expect(ok({ highS: true })).toBeDefined();
-    for (const recovery of [4, 7, 255]) expect(ok({ recovery }), String(recovery)).toBeUndefined();
-    expect(ok({ extra: [bytesField("n", new Uint8Array(33).fill(2))] })).toBeUndefined(); // n not on the curve
-    expect(ok({ extra: [bytesField("n", NODE_PUB.slice(0, 32))] })).toBeUndefined(); // n not 53 words
-  });
-
-  it("fields: one p and one s, d xor h, at most one of p/s/h/d/n/x/c/9, minimal x/c/9; every feature bit, unknown ones included, accepted", () => {
-    const p = bytesField("p", Uint8Array.from(Buffer.from(PH, "hex")));
-    const s = bytesField("s", new Uint8Array(32).fill(1));
-    const hh = bytesField("h", Uint8Array.from(Buffer.from(h, "hex")));
-    const read = (fields: Field[]) => S.readBolt11(invoice({ amountMsat: 100n, paymentHash: PH, fields }));
-    expect(read([p, s, hh])).toBeDefined();
-    expect(read([s, hh])).toBeUndefined(); // no p
-    expect(read([p, hh])).toBeUndefined(); // no s
-    expect(read([p, s])).toBeUndefined(); // neither d nor h
-    expect(read([p, s, hh, bytesField("d", new TextEncoder().encode("x"))])).toBeUndefined(); // both
-    expect(read([p, p, s, hh])).toBeUndefined();
-    expect(read([p, s, hh, numField("x", 60), numField("x", 60)])).toBeUndefined();
-    expect(read([p, s, hh, numField("x", 60)])).toBeDefined();
-    expect(read([p, s, hh, ["x", [0, 1]]])).toBeUndefined(); // a leading zero word
-    expect(read([p, s, hh, ["c", [0, 18]]])).toBeUndefined();
-    expect(read([p, s, hh, ["9", [0, 1]]])).toBeUndefined();
-    expect(read([p, s, hh, ["x", Array(14).fill(1)]])).toBeUndefined(); // past 64 bits
-    expect(read([p, s, hh, ["9", [1, ...Array(40).fill(31)]]])).toBeDefined(); // feature bits no reader knows, required ones too
-    expect(read([p, s, hh, ["9", [21, 10]]])).toBeDefined();
-    expect(read([["p", toWords(new Uint8Array(31))], s, hh])).toBeUndefined(); // a short payment hash
-    expect(read([p, s, bytesField("d", new TextEncoder().encode("é"))])).toBeDefined();
-    expect(read([p, s, bytesField("d", Uint8Array.from([0xc3, 0x28]))])).toBeUndefined(); // d not UTF-8
-    expect(read([p, s, hh, ["r", toWords(new Uint8Array(50))]])).toBeUndefined(); // a route of 50 bytes
-    expect(read([p, s, hh, ["r", toWords(new Uint8Array(51))]])).toBeDefined();
-    expect(read([p, s, hh, ["f", []]])).toBeUndefined();
-    expect(read([p, s, hh, ["v", [1, 2, 3]]])).toBeDefined(); // an unknown field is skipped
-  });
-
-  it("the hrp and the amount: a whole msat, at most 2^63 − 1, no leading zero, no multiplier without digits; length and case", () => {
-    const at = (hrp: string) => S.readBolt11(invoice({ hrp, paymentHash: PH, descriptionHash: h }));
-    expect(at("bc1n")?.amountMsat).toBe(100n);
-    expect(at("bc25m")?.amountMsat).toBe(2_500_000_000n);
-    expect(at("bcrt1u")?.amountMsat).toBe(100_000n);
-    expect(at("bc10p")?.amountMsat).toBe(1n);
-    expect(at("bc1p")).toBeUndefined(); // a tenth of a msat
-    expect(at("bc01n")).toBeUndefined();
-    expect(at("bcm")).toBeUndefined(); // a multiplier and no digits reads as currency "bc", multiplier "m"
-    expect(at(`bc${(2n ** 63n) * 10n}p`)).toBeUndefined();
-    expect(at("")).toBeUndefined(); // "ln" alone: no currency
-    const inv = invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: h });
-    expect(S.readBolt11(inv.slice(0, 10) + inv.slice(10, 11).toUpperCase() + inv.slice(11))).toBeUndefined(); // mixed case
-    expect(S.readBolt11(invoice({ amountMsat: 100n, paymentHash: PH, descriptionHash: h, extra: [["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)], ["v", Array(1023).fill(0)]] }))).toBeUndefined(); // past 7089 characters
-    expect(S.readBolt11(encodeWords("lnbc1n", [1, 2, 3]))).toBeUndefined(); // too short for a timestamp and a signature
-  });
-});
-
 // ---------------------------------------------------------------------------------------------- the server key (P3F9-1)
 
 describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; strangers never take a payout's hash (P3F9-1, P3F9P-1, P3F9P-6)", () => {
@@ -238,24 +169,24 @@ describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; str
     serverKey: (k) => keys.includes(k),
     payee: () => PAYEE,
     allFinal: () => true,
-    receipt: (r) => (parseInt(r, 16) >= 1 && parseInt(r, 16) <= 50 ? { offer: "o", pot: false, period: parseInt(r, 16), final: true } : undefined),
+    receipt: (r) => (parseInt(r, 16) >= 1 && parseInt(r, 16) <= 50 ? { offer: OF, pot: false, period: parseInt(r, 16), final: true } : undefined),
     owed: (s) => BigInt(s.to - s.from + 1) * 10n,
   });
-  const zap = (n: number, signer = ISSUER, payee = LNURL_SERVER): S.PayoutZap => ({ id: id(1000 + n), createdAt: 1, signer, payee, amountMsat: 10n, tags: [["payee", PAYEE], ["settles", id(1), "10"]] });
+  const zap = (n: number, signer = ISSUER, payee = LNURL_SERVER): S.PayoutZap => ({ id: id(1000 + n), createdAt: 1, signer, payee, amountMsat: 10n, tags: [["payee", PAYEE], ["e", OF], ["settles", id(1), "10"]] });
   const pay = (z: S.PayoutZap, n: number, at: number, ph = hash(n), by = z.payee!): S.PaidZap => ({ zap: z, paymentHash: ph, receiptId: id(900 + n), receiptPubkey: by, receiptCreatedAt: at });
   const view = (vs: readonly S.PayoutVerdict[]) => vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : v.error instanceof S.PayoutSignerError ? "issuer" : v.error ? "zap" : null, v.paidMsat]);
 
-  it("a receipt by a key the ledger does not hold is receipt-signer, even when the request's p names that key", () => {
+  it("a receipt by a key the ledger does not hold is receipt-signer, even when the request's p names that key; the request's p is not judged (P3F10-4)", () => {
     expect(view(S.judgePayouts([pay(zap(1, ISSUER, OTHER), 1, 5)], ledger([LNURL_SERVER])))).toEqual([[id(901), "receipt-signer", 0n]]);
     expect(view(S.judgePayouts([pay(zap(1), 1, 5)], ledger([])))).toEqual([[id(901), "receipt-signer", 0n]]);
-    // the key held, the p another: still receipt-signer
-    expect(view(S.judgePayouts([pay(zap(1, ISSUER, OTHER), 1, 5, hash(1), LNURL_SERVER)], ledger([LNURL_SERVER, OTHER])))).toEqual([[id(901), "receipt-signer", 0n]]);
+    // the key held, the p another: counts (P3F10-4: p is the payee's, never compared with the signer)
+    expect(view(S.judgePayouts([pay(zap(1, ISSUER, OTHER), 1, 5, hash(1), LNURL_SERVER)], ledger([LNURL_SERVER])))).toEqual([[id(901), null, 10n]]);
     // the issuer's own key as p and signer counts only if the ledger names it
     expect(view(S.judgePayouts([pay(zap(1, ISSUER, ISSUER), 1, 5)], ledger([LNURL_SERVER])))).toEqual([[id(901), "receipt-signer", 0n]]);
   });
 
   it("two server keys (an address change): receipts under both count, one hash still one payment", () => {
-    const vs = S.judgePayouts([pay(zap(1), 1, 5), pay({ ...zap(2, ISSUER, OTHER), tags: [["payee", PAYEE], ["settles", id(2), "10"]] }, 2, 6)], ledger([LNURL_SERVER, OTHER]));
+    const vs = S.judgePayouts([pay(zap(1), 1, 5), pay({ ...zap(2, ISSUER, OTHER), tags: [["payee", PAYEE], ["e", OF], ["settles", id(2), "10"]] }, 2, 6)], ledger([LNURL_SERVER, OTHER]));
     expect(view(vs)).toEqual([[id(901), null, 10n], [id(902), null, 10n]]);
   });
 
@@ -281,7 +212,7 @@ describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; str
     const L = ledger([LNURL_SERVER]);
     fc.assert(
       fc.property(fc.array(fc.tuple(fc.integer({ min: 0, max: 20 }), fc.integer({ min: 1, max: 4 })), { maxLength: 12 }), (strangers) => {
-        const mine = [pay(zap(50), 50, 10, hash(1)), pay({ ...zap(51), tags: [["payee", PAYEE], ["settles", id(2), "10"]] }, 51, 12, hash(2))];
+        const mine = [pay(zap(50), 50, 10, hash(1)), pay({ ...zap(51), tags: [["payee", PAYEE], ["e", OF], ["settles", id(2), "10"]] }, 51, 12, hash(2))];
         const noise = strangers.map(([at, h], i) => pay(zap(100 + i, pk(SK.MALLORY)), 100 + i, at, hash(h)));
         const got = S.judgePayouts([...noise, ...mine], L).filter((v) => !(v.error instanceof S.PayoutSignerError));
         expect(view(got)).toEqual([[id(950), null, 10n], [id(951), null, 10n]]);
@@ -303,7 +234,7 @@ describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; str
     const b = build();
     const r = S.readZapReceipt(b.receipt);
     if (!r.ok) throw new Error("not read");
-    const L = (keys: string[]): S.Ledger => ({ ...ledger(keys), owed: () => 100n, receipt: () => ({ offer: "o", pot: false, period: 1, final: true }) });
+    const L = (keys: string[]): S.Ledger => ({ ...ledger(keys), owed: () => 100n, receipt: () => ({ offer: OF, pot: false, period: 1, final: true }) });
     expect(view(S.judgePayouts([r.paid], L([SERVER])))).toEqual([[b.receipt.id, null, 100n]]);
     expect(view(S.judgePayouts([r.paid], L([LNURL_SERVER])))).toEqual([[b.receipt.id, "receipt-signer", 0n]]);
   });
@@ -311,22 +242,21 @@ describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; str
 
 // ---------------------------------------------------------------------------------------------- checkInvoice (P3F9-2)
 
-describe("SNP-05 checkInvoice: p is the server's key; a hash paid or tried is never paid again (P3F9-2, P3F9P-7)", () => {
+describe("SNP-05 checkInvoice: a hash paid or tried is never paid again (P3F9-2, P3F9P-7); p is not the server's to match (P3F10-4)", () => {
   const zr = signEvent(S.zapRequestTemplate({ payee: SERVER, amountMsat: 21_000n, relays: ["wss://r.example"], tags: [], content: "", createdAt: NOW }), ISSUER_SK);
   const server = { minSendable: 1000n, maxSendable: 10n ** 9n, allowsNostr: true, nostrPubkey: SERVER };
   const inv = (paymentHash: string) => ({ amountMsat: 21_000n, descriptionHash: S.descriptionHash(zr)!, network: "lnbc", paymentHash });
 
-  it("pays a fresh lowercase hash; refuses another p, a tried or paid hash, and a hash not 64 lowercase hex — checked last", () => {
+  it("pays a fresh lowercase hash, whatever key p names; refuses a tried or paid hash, and a hash not 64 lowercase hex — checked last", () => {
     expect(S.checkInvoice(zr, server, inv(PH), "lnbc")).toBeUndefined();
     expect(S.checkInvoice(zr, server, inv(PH), "lnbc", () => false)).toBeUndefined();
-    expect(S.checkInvoice(zr, { ...server, nostrPubkey: ISSUER }, inv(PH), "lnbc")).toBe("the zap request's p is not the server's nostrPubkey");
+    expect(S.checkInvoice(zr, { ...server, nostrPubkey: ISSUER }, inv(PH), "lnbc")).toBeUndefined(); // p the payee, the server another key
     const seen: string[] = [];
     expect(S.checkInvoice(zr, server, inv(PH), "lnbc", (h) => (seen.push(h), h === PH))).toBe("invoice payment hash missing, or already paid or tried");
     expect(seen).toEqual([PH]); // asked with the invoice's exact hash, once
     for (const h of ["", "AB".repeat(32), PH.slice(2), `${PH}00`, undefined as never]) expect(S.checkInvoice(zr, server, inv(h), "lnbc"), String(h)).toBe("invoice payment hash missing, or already paid or tried");
-    // checked last: a wrong network is reported first, the server key right after zappable
+    // checked last: a wrong network is reported first
     expect(S.checkInvoice(zr, server, inv(""), "lntb")).toBe("invoice on another network");
-    expect(S.checkInvoice(zr, { ...server, nostrPubkey: ISSUER }, { ...inv(""), amountMsat: 1n }, "lntb")).toBe("the zap request's p is not the server's nostrPubkey");
     expect(S.checkInvoice(zr, { ...server, allowsNostr: false, nostrPubkey: ISSUER }, inv(PH), "lnbc")).toBe("the LNURL-pay server does not answer allowsNostr with a nostrPubkey");
   });
 });
@@ -342,8 +272,8 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     allFinal: () => true,
     receipt: (r) => {
       const k = parseInt(r, 16);
-      if (k === 500) return { offer: "o", pot: true, period: 0, final: true };
-      return k >= 1 && k <= 30 ? { offer: "o", pot: false, period: k, final: true } : undefined;
+      if (k === 500) return { offer: OF, pot: true, period: 0, final: true };
+      return k >= 1 && k <= 30 ? { offer: OF, pot: false, period: k, final: true } : undefined;
     },
     owed: (s) => {
       if (s.pot) return 70n;
@@ -354,7 +284,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   };
   const due = (...ps: number[]): S.Due[] => ps.map((p) => ({ receipt: id(p), period: p }));
   const single = (p: number, m = "10") => ["settles", id(p), m];
-  const req = (n: number, tags: string[][]): S.PayoutZap => ({ id: id(1000 + n), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ...tags] });
+  const req = (n: number, tags: string[][]): S.PayoutZap => ({ id: id(1000 + n), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ["e", OF], ...tags] });
   const sent = (z: S.PayoutZap, n: number, state: S.SentState, settledAt?: number | bigint): S.Sent => ({ zap: z, paymentHash: hash(n), state, ...(settledAt === undefined ? {} : { settledAt }) });
   const plan = (d: readonly S.Due[], s: S.Sent[] = [], l = ledger) => {
     try {
@@ -453,7 +383,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
 
   it("scale (P3F9-7, P3R9-LAT-01): 20 000 settled payments plan in well under 2 s, linear in the history", () => {
     const H = 20_000;
-    const big: S.Ledger = { ...ledger, receipt: (r) => ({ offer: "o", pot: false, period: parseInt(r, 16), final: true }), owed: (s) => BigInt(s.to - s.from + 1) * 10n };
+    const big: S.Ledger = { ...ledger, receipt: (r) => ({ offer: OF, pot: false, period: parseInt(r, 16), final: true }), owed: (s) => BigInt(s.to - s.from + 1) * 10n };
     const sentAll: S.Sent[] = [];
     for (let i = 1; i <= H; i++) sentAll.push(sent(req(i, [single(i)]), i, "settled", i));
     const t0 = performance.now();

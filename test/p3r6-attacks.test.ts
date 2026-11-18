@@ -17,6 +17,8 @@ import { SK, paidZap, sk, vector } from "./helpers.js";
 type Any = any;
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
+// P3F10-5: offers are 64 hex (the vectors' %064x of 0xf00), and every payout zap carries its e
+const OF = id(0xf00);
 
 // ---------------------------------------------------------------------------------------------- SNP-05 (P3F6-4)
 
@@ -31,15 +33,15 @@ describe("judgePayouts: one pure function in payment order (P3F6-4, P3F7-4)", ()
     allFinal: () => true,
     receipt: (r) => {
       const k = parseInt(r, 16);
-      if (k >= 1 && k <= 8) return { offer: "o", pot: false, period: k, final: true };
-      if (k >= 101 && k <= 108) return { offer: "o", pot: false, period: k - 100, final: false };
+      if (k >= 1 && k <= 8) return { offer: OF, pot: false, period: k, final: true };
+      if (k >= 101 && k <= 108) return { offer: OF, pot: false, period: k - 100, final: false };
       return undefined;
     },
     owed: (s) => (s.pot ? 0n : BigInt(s.to - s.from + 1) * 10n),
   };
   // zap request n, paid once: its zap receipt at paidAt (the request's own created_at orders nothing, P3F7-4)
   const zap = (n: number, paidAt: number, tags: string[][]): S.PaidZap =>
-    paidZap({ id: id(n), createdAt: 1, signer: ISSUER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ...tags] }, paidAt, id(n));
+    paidZap({ id: id(n), createdAt: 1, signer: ISSUER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ["e", OF], ...tags] }, paidAt, id(n));
   const view = (vs: S.PayoutVerdict[]) => vs.map((v) => [v.paid.zap.id, !v.error, v.spans, v.refused, v.paidMsat]);
 
   it("property: the verdicts and <paid> never depend on the order the zaps arrive in", () => {
@@ -67,16 +69,16 @@ describe("judgePayouts: one pure function in payment order (P3F6-4, P3F7-4)", ()
   it("a single tag names a period only through its final part: a non-final part is not-final, never 'named twice' (COR-03)", () => {
     const [v] = S.judgePayouts([zap(1, 1, [["settles", id(103), "10"], ["settles", id(3), "10"]])], ledger);
     expect(v!.error).toBeUndefined();
-    expect([v!.spans, v!.refused]).toEqual([[{ offer: "o", pot: false, from: 3, to: 3 }], [{ index: 0, reason: "not-final" }]]);
+    expect([v!.spans, v!.refused]).toEqual([[{ offer: OF, pot: false, from: 3, to: 3 }], [{ index: 0, reason: "not-final" }]]);
     // and never cut out of a range: the range still settles its period 3
     const [r] = S.judgePayouts([zap(1, 1, [["settles", id(103), "10"], ["settles", id(2), "30", id(4)]])], ledger);
-    expect([r!.spans, r!.refused, r!.paidMsat]).toEqual([[{ offer: "o", pot: false, from: 2, to: 4 }], [{ index: 0, reason: "not-final" }], 30n]);
+    expect([r!.spans, r!.refused, r!.paidMsat]).toEqual([[{ offer: OF, pot: false, from: 2, to: 4 }], [{ index: 0, reason: "not-final" }], 30n]);
   });
 
   it("a range end whose period a single tag also names makes the whole zap invalid (AUD-03)", () => {
     // ParseSettles already refuses one id twice; a single tag on the end's period through another id of the same
     // final part (a re-signed part) is the case: the ledger resolves id(14) to period 4's final part too
-    const l: S.Ledger = { ...ledger, receipt: (r) => (r === id(14) ? { offer: "o", pot: false, period: 4, final: true } : r === id(12) ? { offer: "o", pot: false, period: 2, final: true } : ledger.receipt(r)) };
+    const l: S.Ledger = { ...ledger, receipt: (r) => (r === id(14) ? { offer: OF, pot: false, period: 4, final: true } : r === id(12) ? { offer: OF, pot: false, period: 2, final: true } : ledger.receipt(r)) };
     for (const single of [id(14), id(12)]) {
       const [v] = S.judgePayouts([zap(1, 1, [["settles", single, "10"], ["settles", id(2), "30", id(4)]])], l);
       expect(v!.error, single).toBeInstanceOf(S.SettlesError);
@@ -87,7 +89,7 @@ describe("judgePayouts: one pure function in payment order (P3F6-4, P3F7-4)", ()
     expect([nf!.error, nf!.refused, nf!.paidMsat]).toEqual([undefined, [{ index: 0, reason: "not-final" }], 30n]);
     const [inside] = S.judgePayouts([zap(1, 1, [["settles", id(3), "10"], ["settles", id(2), "20", id(4)]])], ledger);
     expect(inside!.error).toBeUndefined(); // an inner period is cut out, not an end
-    expect(inside!.spans).toEqual([{ offer: "o", pot: false, from: 3, to: 3 }, { offer: "o", pot: false, from: 2, to: 2 }, { offer: "o", pot: false, from: 4, to: 4 }]);
+    expect(inside!.spans).toEqual([{ offer: OF, pot: false, from: 3, to: 3 }, { offer: OF, pot: false, from: 2, to: 2 }, { offer: OF, pot: false, from: 4, to: 4 }]);
   });
 
   it("not-final is checked before range-end (COR-05)", () => {

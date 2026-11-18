@@ -16,6 +16,9 @@ import { NOW, SK, paidZap, sk, vector } from "./helpers.js";
 type Any = any;
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
+// P3F10-5: offers are 64 hex (the vectors' %064x of 0xf00 / 0xf01), and every payout zap carries its e
+const OF = id(0xf00);
+const OP = id(0xf01);
 
 // ---------------------------------------------------------------------------------------------- SNP-03 Pay (P3F7-1)
 
@@ -188,13 +191,13 @@ describe("payouts in payment order, keyed by (offer, period), O(n log n) (P3F7-4
     allFinal: () => true,
     receipt: (r) => {
       const k = parseInt(r, 16);
-      if (k >= 0 && k <= 20000) return { offer: "o", pot: false, period: k, final: true };
-      if (k >= 100000 && k <= 100010) return { offer: "p", pot: false, period: k - 100000, final: true };
+      if (k >= 0 && k <= 20000) return { offer: OF, pot: false, period: k, final: true };
+      if (k >= 100000 && k <= 100010) return { offer: OP, pot: false, period: k - 100000, final: true };
       return undefined;
     },
     owed: (s) => (s.pot ? 0n : BigInt(s.to - s.from + 1) * 10n),
   };
-  const request = (n: number, createdAt: number, tags: string[][]): S.PayoutZap => ({ id: id(n), createdAt, signer: ISSUER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ...tags] });
+  const request = (n: number, createdAt: number, tags: string[][]): S.PayoutZap => ({ id: id(n), createdAt, signer: ISSUER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ["e", ledger.receipt(tags[0]![1]!)?.offer ?? OF], ...tags] });
   const view = (vs: S.PayoutVerdict[]) => vs.map((v) => [v.paid.zap.id, v.paid.receiptId, v.refused.map((r) => r.reason), v.paidMsat]);
 
   it("an earlier zap request paid late comes after the retry it was replaced by: the retry settles", () => {
@@ -272,7 +275,7 @@ describe("payouts in payment order, keyed by (offer, period), O(n log n) (P3F7-4
   });
 
   it("a range end through a non-final part of a period a single tag names is not-final, the zap judged (P3F7-5)", () => {
-    const l: S.Ledger = { ...ledger, receipt: (r) => (r === id(19999) ? { offer: "o", pot: false, period: 4, final: false } : ledger.receipt(r)) };
+    const l: S.Ledger = { ...ledger, receipt: (r) => (r === id(19999) ? { offer: OF, pot: false, period: 4, final: false } : ledger.receipt(r)) };
     const [v] = S.judgePayouts([paidZap(request(1, 1, [["settles", id(4), "10"], ["settles", id(2), "30", id(19999)]]), 1, id(1))], l);
     expect([v!.error, v!.refused, v!.paidMsat]).toEqual([undefined, [{ index: 1, reason: "not-final" }], 10n]);
   });

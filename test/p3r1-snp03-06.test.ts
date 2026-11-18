@@ -218,7 +218,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     },
     owed: (s) => BigInt(s.to - s.from + 1) * 10n,
   });
-  const zap = (tags: string[][], amount: bigint, signer = ISSUER, createdAt = 2): snp05.PayoutZap => ({ id: id(createdAt), createdAt, signer, amountMsat: amount, tags });
+  const zap = (tags: string[][], amount: bigint, signer = ISSUER, createdAt = 2): snp05.PayoutZap => ({ id: id(createdAt), createdAt, signer, amountMsat: amount, tags: [...tags, ["e", OFFER]] }); // P3F10-5: the offer's e
   // the zap judged after `paid` — an earlier issuer zap per period it settled (P3F6-4: what is paid follows from the zaps)
   const judge1 = (z: snp05.PayoutZap, l: snp05.Ledger, paid: number[] = []) => {
     const earlier = paid.map((p) => zap([["payee", l.payee()], ["settles", id(p), "10"]], 10n, ISSUER, 1));
@@ -304,7 +304,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   });
 
   it("ln: payouts — the payee is ln:<guest>, one period tag per (offer, start), never paid twice, no settles beside them", () => {
-    const tags = (ps: snp05.LnPeriod[]) => [["payee", "ln:alice@example.com"], ...ps.map(snp05.lnPeriodTag)];
+    const tags = (ps: snp05.LnPeriod[]) => [["payee", "ln:alice@example.com"], ["e", OFFER], ...ps.map(snp05.lnPeriodTag)];
     const p1 = { offer: OFFER, start: 0, end: 3600, msat: 5n };
     const p2 = { offer: OFFER, start: 3600, end: 7200, msat: 7n };
     const z = { ...snp05.lnGuestPayout("alice@example.com", [p1, p2]), signer: ISSUER, id: id(2), createdAt: 2 };
@@ -343,7 +343,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   });
 
   it("ln: period bounds: start < end, both at most 2^53 − 1, canonical decimals", () => {
-    const one = (t: string[], amount = 5n) => () => snp05.parseLnPeriods([t], amount);
+    const one = (t: string[], amount = 5n) => () => snp05.parseLnPeriods([t, ["e", OFFER]], amount);
     const max = String(Number.MAX_SAFE_INTEGER);
     expect(one(["period", OFFER, String(Number.MAX_SAFE_INTEGER - 1), max, "5"])()).toHaveLength(1);
     for (const t of [

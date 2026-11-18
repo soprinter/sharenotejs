@@ -16,6 +16,9 @@ import { type DueAt, LNURL_SERVER, NOW, SK, paidZap, sk, vector } from "./helper
 type Any = any;
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
+// P3F10-5: offers are 64 hex (the vectors' %064x of 0xf00 / 0xf01), and every payout zap carries its e
+const OF = id(0xf00);
+const OP = id(0xf01);
 const hash = (n: number) => (0xa0000 + n).toString(16).padStart(64, "0");
 
 // ---------------------------------------------------------------------------------------------- SNP-05 receipts (P3F8-2)
@@ -25,14 +28,14 @@ const PAYEE = "cd".repeat(32);
 // id(k) is the final part of period k (1..100) of offer "o"; id(500) the pot receipt of offer "o"
 const ledger: S.Ledger = {
   issuer: () => ISSUER,
-  serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
+  serverKey: (k) => k === LNURL_SERVER, // the payee's one server key (P3F10-4: the request's p is never judged)
   payee: () => PAYEE,
   allFinal: () => true,
   receipt: (r) => {
     const k = parseInt(r, 16);
-    if (k === 500) return { offer: "o", pot: true, period: 0, final: true };
-    if (k >= 1 && k <= 100) return { offer: "o", pot: false, period: k, final: true };
-    if (k >= 201 && k <= 300) return { offer: "o", pot: false, period: k - 200, final: false }; // a part, not final
+    if (k === 500) return { offer: OF, pot: true, period: 0, final: true };
+    if (k >= 1 && k <= 100) return { offer: OF, pot: false, period: k, final: true };
+    if (k >= 201 && k <= 300) return { offer: OF, pot: false, period: k - 200, final: false }; // a part, not final
     return undefined;
   },
   owed: (s) => (s.pot ? 70n : BigInt(s.to - s.from + 1) * 10n),
@@ -43,7 +46,7 @@ const request = (n: number, tags: string[][], amount?: bigint): S.PayoutZap => (
   signer: ISSUER,
   payee: LNURL_SERVER,
   amountMsat: amount ?? tags.reduce((s, t) => s + BigInt(t[2]!), 0n),
-  tags: [["payee", PAYEE], ...tags],
+  tags: [["payee", PAYEE], ["e", OF], ...tags],
 });
 /** A payment of `z` with its receipt: id(900 + n), at `at`, payment hash hash(n). */
 const pay = (z: S.PayoutZap, n: number, at: number | bigint, o: Partial<S.PaidZap> = {}): S.PaidZap => ({ ...paidZap(z, at, id(900 + n)), paymentHash: hash(n), ...o });
@@ -83,9 +86,10 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
       expect(view(S.judgePayouts([pay(z, 1, 5, { paymentHash: h })], ledger))[0]![1], h).toBe("payment-hash");
   });
 
-  it("receipt-signer: the receipt must be signed by the zap request's p — a stranger, an empty key, a request without p, a case change", () => {
-    const cases = [{ receiptPubkey: "ab".repeat(32) }, { receiptPubkey: "" }, { receiptPubkey: LNURL_SERVER.toUpperCase() }, { zap: { ...z, payee: undefined } }] as Partial<S.PaidZap>[];
+  it("receipt-signer: the receipt must be signed by a server key the ledger holds — a stranger, an empty key, a case change; the request's p is not judged (P3F10-4)", () => {
+    const cases = [{ receiptPubkey: "ab".repeat(32) }, { receiptPubkey: "" }, { receiptPubkey: LNURL_SERVER.toUpperCase() }] as Partial<S.PaidZap>[];
     cases.forEach((o, i) => expect(view(S.judgePayouts([pay(z, 1, 5, o)], ledger))[0]![1], String(i)).toBe("receipt-signer"));
+    for (const p of [undefined, PAYEE, "ab".repeat(32)]) expect(view(S.judgePayouts([pay(z, 1, 5, { zap: { ...z, payee: p }, receiptPubkey: LNURL_SERVER })], ledger))[0]![1], String(p)).toBeNull();
     // the order of checks: range, then hash, then signer
     expect(view(S.judgePayouts([pay(z, 1, 2n ** 60n, { paymentHash: "", receiptPubkey: "" })], ledger))[0]![1]).toBe("created-at-range");
     expect(view(S.judgePayouts([pay(z, 1, 5, { paymentHash: "", receiptPubkey: "" })], ledger))[0]![1]).toBe("payment-hash");
@@ -147,7 +151,7 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
   });
 
   it("ln: guests follow the same receipt rule", () => {
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === "0f".repeat(32) && s === 0 ? { end: 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: (o, s) => (o === "0f".repeat(32) && s === 0 ? { end: 10, msat: 5n } : undefined) };
     const zz = { ...S.lnGuestPayout("g@ex.com", [{ offer: "0f".repeat(32), start: 0, end: 10, msat: 5n }]), id: id(77), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
     const vs = S.judgeLnPayouts([pay(zz, 1, 2n ** 53n), pay(zz, 2, 5, { paymentHash: hash(3) }), pay(zz, 3, 6), pay(zz, 4, 1, { receiptPubkey: PAYEE })], "g@ex.com", ln);
     expect(vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : null, v.paidMsat])).toEqual([
@@ -239,7 +243,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     expect(plan([{ receipt: id(203), period: 3, msat: 10n }], [])).toBe("settles"); // a part, not final
     expect(plan([{ receipt: id(3), period: 4, msat: 10n }], [])).toBe("settles"); // another period
     expect(plan([{ receipt: id(99_000), period: 3, msat: 10n }], [])).toBe("settles"); // not held
-    const two: S.Ledger = { ...ledger, receipt: (r) => (r === id(9) ? { offer: "p", pot: false, period: 9, final: true } : ledger.receipt(r)) };
+    const two: S.Ledger = { ...ledger, receipt: (r) => (r === id(9) ? { offer: OP, pot: false, period: 9, final: true } : ledger.receipt(r)) };
     expect(() => S.planSettles(due(1, 9), [], two)).toThrow(S.SettlesError);
   });
 

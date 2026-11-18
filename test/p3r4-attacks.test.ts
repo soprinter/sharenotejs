@@ -197,6 +197,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   const issuer = "a".repeat(64);
   const payee = "b".repeat(64);
   const id = (n: number) => n.toString(16).padStart(64, "0");
+  const OF = id(0xf00); // P3F10-5: offers are 64 hex, every payout carries its e
   const ledger = (owed: Record<number, bigint>): S.Ledger => ({
     issuer: () => issuer,
     serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
@@ -204,11 +205,11 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
     allFinal: () => true,
     receipt: (r) => {
       const n = parseInt(r, 16);
-      return n >= 1 && n <= 30 ? { offer: "o", pot: false, period: n, final: true } : undefined;
+      return n >= 1 && n <= 30 ? { offer: OF, pot: false, period: n, final: true } : undefined;
     },
     owed: (s) => Object.entries(owed).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + v : sum), 0n),
   });
-  const zap = (amount: bigint, tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: issuer, amountMsat: amount, tags: [["payee", payee], ...tags] });
+  const zap = (amount: bigint, tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: issuer, amountMsat: amount, tags: [["payee", payee], ["e", OF], ...tags] });
   const one = (z: S.PayoutZap, l: S.Ledger) => S.judgePayouts(paidZaps([z]), l)[0]!;
 
   it("one range over 30 periods: <paid> is its msat once, never 30 times", () => {

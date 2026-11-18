@@ -31,7 +31,6 @@ export type ZapRefusal =
   | "invoice description hash is not the SHA-256 of the canonical serialization"
   | "invoice on another network"
   | "the LNURL-pay server does not answer allowsNostr with a nostrPubkey"
-  | "the zap request's p is not the server's nostrPubkey"
   | "invoice payment hash missing, or already paid or tried"
   | "a settled payment without its payment hash"
   | "received amount missing or below the invoice amount";
@@ -108,7 +107,11 @@ export interface ZapRequest {
    * ordered by their zap receipts, never by the request (`paidBefore`, P3F7-4).
    */
   readonly id?: string;
-  /** Its `p`: always the payee's LNURL-pay server's `nostrPubkey` (P3F9-2), the key that signs its receipt. */
+  /**
+   * Its `p`: the recipient's key (NIP-57) — a payout's payee identity, or for a bare Lightning address (an `ln:`
+   * guest) its LNURL-pay server's `nostrPubkey` (P3F10-4). A reader checks a receipt's signer against the server keys
+   * it learned, never against `p`.
+   */
   readonly payee: string;
   readonly amountMsat: bigint;
   /** The payee's announced relays, then at most 8 of the payer's. */
@@ -252,8 +255,7 @@ export interface InvoiceFacts {
 
 /**
  * The payer's check before paying the invoice returned for zap request `zr` (SNP-05 §Zaps, Paying): the server
- * zappable, the request's `p` the server's `nostrPubkey` (P3F9-2: else its receipt is signed by a key `p` does not
- * name, and no reader would ever judge the payment), the invoice's amount exactly the request's and within
+ * zappable, the invoice's amount exactly the request's and within
  * minSendable and maxSendable, its description hash the SHA-256 of the canonical serialization, its network the
  * payer's, and its payment hash (64 lowercase hex) one the payer never paid nor tried — `tried` reports whether the
  * payer's books hold a hash, for any zap request and any outcome (absent: none; one hash is one payment, so the payout
@@ -263,7 +265,6 @@ export function checkInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, n
   const z = parseZapRequest(zr);
   if (!z.ok) return z.reason;
   if (!zappable(server)) return "the LNURL-pay server does not answer allowsNostr with a nostrPubkey";
-  if (z.zap.payee !== server.nostrPubkey) return "the zap request's p is not the server's nostrPubkey";
   if (inv.amountMsat !== z.zap.amountMsat) return "invoice amount is not the zap request's amount";
   if (server.minSendable === undefined || server.maxSendable === undefined || z.zap.amountMsat < server.minSendable || z.zap.amountMsat > server.maxSendable)
     return "amount outside the server's minSendable and maxSendable";

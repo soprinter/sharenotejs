@@ -311,6 +311,14 @@ async function outcome(c) {
       const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "", (h) => tried.has(h));
       return { pay: err === undefined, error: err ?? null };
     }
+    case "bolt11": {
+      // P3F10-2: a zap receipt's bolt11 read by SNP-05's grammar alone: its amount (null without one) and payment
+      // hash, both null when it does not read.
+      if (typeof c.bolt11 !== "string") throw new Error("bolt11: missing");
+      const b = snp05.readBolt11(c.bolt11);
+      if (!b) return { amount_msat: null, payment_hash: null };
+      return { amount_msat: b.amountMsat === undefined ? null : b.amountMsat.toString(), payment_hash: b.paymentHash };
+    }
     case "zap_receipt": {
       // P3F9-1: a kind:9735 read as a reader of payouts reads it; paid is the payment in the form of a judge_payouts
       // zaps entry.

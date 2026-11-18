@@ -13,13 +13,13 @@ type Any = any;
 const CASES = vector("snp01-events.json").cases as Any[];
 
 describe("snp01-events.json", () => {
-  it("has the 15 event_id, 76 event_read, 17 event_verify and 16 plaintext_read cases", () => {
+  it("has the 15 event_id, 76 event_read, 19 event_verify and 16 plaintext_read cases", () => {
     expect(CASES.filter((c) => c.kind === "event_id").length).toBe(15);
     expect(CASES.filter((c) => c.kind === "event_read").length).toBe(76);
     expect(CASES.filter((c) => c.kind === "event_read" && c.event_hex !== undefined).length).toBe(7);
-    expect(CASES.filter((c) => c.kind === "event_verify").length).toBe(17);
+    expect(CASES.filter((c) => c.kind === "event_verify").length).toBe(19);
     expect(CASES.filter((c) => c.kind === "plaintext_read").length).toBe(16);
-    expect(CASES.length).toBe(124);
+    expect(CASES.length).toBe(126);
   });
 
   it.each(CASES.map((c) => [c.case, c]))("%s", (_name, c) => {
