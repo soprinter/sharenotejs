@@ -8,7 +8,7 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
 import { MAX_DEPTH, ProtoJsonError, canonicalJson, parseStrictJson, strictDecode } from "../src/snp03/protojson.js";
-import { parseUsername } from "../src/snp04/index.js";
+import { checkUsername, parseUsername } from "../src/snp04/index.js";
 import * as T from "../src/types/index.js";
 import { NOW, SK, vector, sk } from "./helpers.js";
 
@@ -161,9 +161,10 @@ describe("Unicode tricks", () => {
     expect(parseUsername("Kelvin@example.com")).toBeUndefined(); // Kelvin sign never becomes k
     expect(parseUsername("İ@example.com")).toBeUndefined(); // dotted capital I never becomes i
     expect(parseUsername("alice@example.coK")).toBeUndefined();
-    const nfc = parseUsername("café"); // a rig worker name
-    const nfd = parseUsername("café");
-    expect(nfc && nfd && nfc.kind === "rig" && nfd.kind === "rig" && nfc.name !== nfd.name).toBe(true);
+    // a rig name is ASCII only: neither the NFC nor the NFD "café" is one, and neither folds into "cafe"
+    expect(checkUsername("caf\u00e9")).toEqual({ ok: false, why: "rig-name" });
+    expect(checkUsername("cafe\u0301")).toEqual({ ok: false, why: "rig-name" });
+    expect(parseUsername("cafe")).toMatchObject({ kind: "rig", name: "cafe" });
     for (const s of ["al‮ice", "alice\u0007", "ali‏ce", "\ud800x"]) expect(parseUsername(s), JSON.stringify(s)).toBeUndefined();
   });
 

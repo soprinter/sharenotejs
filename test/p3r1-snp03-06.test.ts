@@ -110,3 +110,71 @@ describe("snp03 P3 R1: capabilities, price bound, unknown top-level keys, reason
     expect(snp03.minDue({ ...pay, min: undefined } as unknown as snp03.Pay, 0n, "msat")).toBe("none");
   });
 });
+
+// ---------------------------------------------------------------------------------------------- SNP-04
+
+describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
+  const why = (s: string) => {
+    const r = snp04.checkUsername(s);
+    return r.ok ? r.username.kind : r.why;
+  };
+
+  it("a rig name of 64 bytes is one, 65 not; the worker bound is the same", () => {
+    expect(why("r".repeat(64))).toBe("rig");
+    expect(why("r".repeat(65))).toBe("rig-name");
+    expect(why(`rig/${"w".repeat(64)}`)).toBe("rig");
+    expect(why(`rig/${"w".repeat(65)}`)).toBe("worker");
+  });
+
+  it("rig names are ASCII A-Za-z0-9._- only: look-alikes, zero-width and dotless i refused", () => {
+    for (const s of ["rig 7", "Kelvin", "rig​7", "rıg", "ﬁ", "é".repeat(30), "rig!", "rig#1"]) expect(why(s), JSON.stringify(s)).toBe("rig-name");
+    expect(why("Rig_7.a-b")).toBe("rig");
+  });
+
+  it("key-looking text that is not a valid key is refused (key), never read as a rig or NIP-05 name", () => {
+    expect(why("npub1notakey")).toBe("key");
+    expect(why(`NPUB1${"q".repeat(58)}`)).toBe("key");
+    expect(why("0".repeat(64))).toBe("key"); // 64 hex, not on the curve
+    expect(why("AB".repeat(32))).toBe("key"); // upper-case hex
+    expect(why("0".repeat(63))).toBe("rig"); // 63 hex digits: a rig name
+    expect(why("npub1x@example.com")).toBe("key"); // before the NIP-05 row
+  });
+
+  it("whitespace at either end (a paste) is its own refusal, inner space is not", () => {
+    for (const s of [" alice@example.com", "alice@example.com ", "alice@example.com ", "　rig", "rig "]) expect(why(s), JSON.stringify(s)).toBe("whitespace");
+    expect(why("alice@example.com\t")).toBe("forbidden-char"); // a control is refused first
+    expect(why("rig﻿")).toBe("rig-name"); // U+FEFF is not white space here
+  });
+
+  it("ln: addresses are ASCII-lowercased; LN: and other schemes are scheme", () => {
+    expect(snp04.parseUsername("ln:Alice@Example.COM")).toEqual({ kind: "ln", name: "alice@example.com", worker: "" });
+    for (const s of ["LN:a@b.com", "Ln:a@b.com", "btc:x", "rig:7"]) expect(why(s), s).toBe("scheme");
+    for (const s of ["ln:", "ln:alice", "ln:alice@@example.com"]) expect(why(s), s).toBe("ln-address");
+  });
+
+  it("the rig secret: exactly the critical !rig option, equal in full; replayed with another value, non-critical or a prefix refused", () => {
+    const opts = (pw: string) => snp04.parseOptions(pw, [snp04.OPTION_RIG]) ?? [];
+    expect(snp04.checkRig(opts("x,!rig=s3cret"), "s3cret")).toBe(true);
+    for (const pw of ["x", "!rig=wrong", "rig=s3cret", "!rig=", "!rig=s3cre", "!rig=s3cret0", "!rig=S3CRET"]) expect(snp04.checkRig(opts(pw), "s3cret"), pw).toBe(false);
+    expect(snp04.checkRig(opts("!rig="), "")).toBe(false); // no configured secret accepts nothing
+    expect(snp04.parseOptions("!rig=s3cret", [])).toBeUndefined(); // a server without rig names: bad-option
+  });
+
+  it("the stratum error of a refusal", () => {
+    expect(snp04.authorizeError({ code: "bad-username", why: "key" })).toEqual([24, "bad-username: key", null]);
+    expect(snp04.authorizeError({ code: "rig-auth" })).toEqual([24, "rig-auth", null]);
+    expect(snp04.authorizeError({ code: "nip05-unresolved" })).toEqual([24, "nip05-unresolved", null]);
+  });
+
+  it("potMsat converts only sat and msat, exactly those names; pays() refuses a pot in any other unit", () => {
+    expect(snp04.potMsat("sat", 445n)).toBe(445000n);
+    expect(snp04.potMsat("msat", 445n)).toBe(445n);
+    expect(snp04.potMsat("sat", 0n)).toBe(0n);
+    for (const u of ["SAT", "Sat", "usd", "", "sats", "msat "]) expect(snp04.potMsat(u, 1n), u).toBeUndefined();
+    expect(snp04.potMsat("sat", -1n)).toBeUndefined();
+    const pot = (unit: string) => ({ pricing: { case: "pot" }, methods: ["lightning"], reward: { amount: 5n, unit } }) as unknown as Parameters<typeof snp04.pays>[0];
+    expect(snp04.pays(pot("sat"))).toBe(true);
+    expect(snp04.pays(pot("usd"))).toBe(false);
+    expect(snp04.pays({ ...pot("sat"), reward: undefined } as unknown as Parameters<typeof snp04.pays>[0])).toBe(false);
+  });
+});

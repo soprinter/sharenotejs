@@ -144,9 +144,10 @@ async function outcome(c) {
       return { pay: r.pay.toString(), rest: r.rest.toString() };
     }
     case "username": {
-      const u = snp04.parseUsername(c.input);
-      if (!u) return { error: snp04.CODE_BAD_USERNAME, identity: null, key: null, name: null, worker: null };
-      return { error: null, identity: u.kind, key: u.kind === "key" ? u.key : null, name: u.kind === "key" ? null : u.name, worker: u.worker };
+      const r = snp04.checkUsername(c.input);
+      if (!r.ok) return { error: snp04.CODE_BAD_USERNAME, why: r.why, identity: null, key: null, name: null, worker: null };
+      const u = r.username;
+      return { error: null, why: null, identity: u.kind, key: u.kind === "key" ? u.key : null, name: u.kind === "key" ? null : u.name, worker: u.worker };
     }
     case "options": {
       const o = snp04.parseOptions(c.password ?? "", c.known ?? []);

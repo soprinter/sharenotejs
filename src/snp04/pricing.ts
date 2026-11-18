@@ -15,13 +15,31 @@ export const MIN_PERIOD = 3600;
 /** The largest count of seconds or items: 2^53 − 1. */
 export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 
-/** Whether the offer promises this reader pay it can count on: a pricing case it knows and the lightning method. Any other offer pays it nothing; its contributions still count. */
-export function pays(o: Pick<Offer, "pricing" | "methods">): boolean {
-  return (o.pricing?.case === "pot" || o.pricing?.case === "per_note") && o.methods.includes("lightning");
+/**
+ * Whether the offer promises this reader pay it can count on (SNP-04 §The offer, §Pricing): a pricing case it knows
+ * and the lightning method — for a pot, a reward in `sat` or `msat`, the units a zap pays ({@link potMsat}). Any other
+ * offer pays it nothing; its contributions still count.
+ */
+export function pays(o: Pick<Offer, "pricing" | "methods"> & Partial<Pick<Offer, "reward">>): boolean {
+  if (!o.methods.includes("lightning")) return false;
+  if (o.pricing?.case === "per_note") return true;
+  return o.pricing?.case === "pot" && o.reward !== undefined && potMsat(o.reward.unit, o.reward.amount) !== undefined;
+}
+
+/**
+ * An amount of a pot's reward unit as the msat a zap pays it in (SNP-04 §Pot, SNP-05 §Settling): ×1000 for `sat`, ×1
+ * for `msat` (exactly those names). `undefined` for any other unit — a pot in it is not paid over Lightning — or a
+ * negative amount. Every payout planner and checker converts with it.
+ */
+export function potMsat(unit: string, amount: bigint): bigint | undefined {
+  if (amount < 0n) return undefined;
+  if (unit === "sat") return amount * 1000n;
+  if (unit === "msat") return amount;
+  return undefined;
 }
 
 /** Whether the offer is a per_note offer this reader settles: per_note with its one method lightning (rate and cap in Lightning msat). */
-export function perNote(o: Pick<Offer, "pricing" | "methods">): boolean {
+export function perNote(o: Pick<Offer, "pricing" | "methods"> & Partial<Pick<Offer, "reward">>): boolean {
   return o.pricing?.case === "per_note" && pays(o);
 }
 
