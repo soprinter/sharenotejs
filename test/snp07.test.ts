@@ -1158,3 +1158,55 @@ describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, fal
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------------- P3 R8 attacks (this SDK)
+
+describe("snp07 P3 R8 attacks: a coinbase lock time below its height (P3F8-6)", () => {
+  /** The template with its parent coinbase's sequence byte and lock time set (the tail opens with the sequence, ends with the lock). */
+  const locked = (lock: number, seq = 0xfe, height?: bigint) => {
+    const t = HT();
+    t.coinbaseTail = t.coinbaseTail.slice();
+    t.coinbaseTail[0] = seq;
+    new DataView(t.coinbaseTail.buffer, t.coinbaseTail.byteOffset).setUint32(t.coinbaseTail.length - 4, lock, true);
+    if (height !== undefined) t.height = height;
+    return t;
+  };
+  const auxLocked = (lock: number) => {
+    const t = HT();
+    const cb = t.aux[0]!.coinbase.slice();
+    new DataView(cb.buffer, cb.byteOffset).setUint32(cb.length - 4, lock, true);
+    t.aux[0] = { ...t.aux[0]!, coinbase: cb };
+    return t;
+  };
+
+  it("lock time 0 and every lock below the height pass; the height and above are coinbase-shape, whatever the sequence", () => {
+    const h = Number(HT().height);
+    for (const lock of [0, 1, h - 2, h - 1]) for (const seq of [0xff, 0xfe, 0x00]) expect(errOf(() => snp07.check(locked(lock, seq), HTERMS())), `${lock}/${seq}`).toBeNull();
+    for (const lock of [h, h + 1, 0xffffffff]) expect(errOf(() => snp07.check(locked(lock), HTERMS())), String(lock)).toBe("coinbase-shape");
+  });
+
+  it("a lock of 500000000 or more is a time lock, refused even below a (claimed) height past it; the height compare is exact past 2^32", () => {
+    expect(snp07.MAX_HEIGHT_LOCK).toBe(500_000_000);
+    // the height push no longer matches such a height, but the shape is checked first: the lock decides
+    expect(errOf(() => snp07.check(locked(snp07.MAX_HEIGHT_LOCK, 0xfe, 600_000_000n), HTERMS()))).toBe("coinbase-shape");
+    expect(errOf(() => snp07.check(locked(snp07.MAX_HEIGHT_LOCK - 1, 0xfe, 600_000_000n), HTERMS()))).toBe("height-push");
+    expect(errOf(() => snp07.check(locked(0xffffffff, 0xfe, 1n << 40n), HTERMS()))).toBe("coinbase-shape");
+  });
+
+  it("an aux coinbase is measured against its own AuxCommit height, not the parent's", () => {
+    const ah = Number(HT().aux[0]!.height);
+    const good = caseOf("checks", "1: the aux coinbase's lock time its AuxCommit height − 1: every check passes").input;
+    expect(errOf(() => snp07.check(template(good.template), terms(good.terms)))).toBeNull();
+    // the shape passes (the aux root, re-checked later, no longer holds the edited coinbase)
+    expect(errOf(() => snp07.check(auxLocked(ah - 1), HTERMS()))).toBe("aux-merkle");
+    expect(errOf(() => snp07.check(auxLocked(Number(HT().height) - 1), HTERMS()))).toBe(Number(HT().height) - 1 >= ah ? "coinbase-shape" : "aux-merkle");
+    expect(errOf(() => snp07.check(auxLocked(ah), HTERMS()))).toBe("coinbase-shape");
+    expect(errOf(() => snp07.check(auxLocked(snp07.MAX_HEIGHT_LOCK), HTERMS()))).toBe("coinbase-shape");
+  });
+
+  it("the error text is the reference's (Go ErrCoinbaseShape)", () => {
+    expect(() => snp07.check(locked(Number(HT().height)), HTERMS())).toThrow(
+      "a coinbase has not exactly one input with a null prevout (32 zero bytes, index ffffffff) and a lock time below its height",
+    );
+  });
+});
