@@ -866,10 +866,11 @@ const SNP07_SECTIONS = {
     throw new Error(`row ${i.row}`);
   },
   auth(i) {
-    const seen = new snp07.SeenIds();
-    for (const id of i.seen ?? []) seen.use(id, i.now + snp07.REPLAY_MEMORY, i.now);
+    // the seen ids pre-recorded under the event's key (an event id commits to its pubkey)
+    const replay = new snp07.ReplayGuard();
+    for (const id of i.seen ?? []) replay.use(i.event?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
     const req = fromHex(i.request);
-    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, seen, now: () => i.now }, i.event, i.method, req);
+    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, replay, now: () => i.now }, i.event, i.method, req);
     const o = { key: null, code: null, why: null, payload: snp07.payloadHash(req) };
     if ("key" in r) o.key = nullable(r.key);
     else [o.code, o.why] = [r.refusal.code, r.refusal.metadata.why ?? null];

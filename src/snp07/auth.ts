@@ -45,21 +45,175 @@ export function authEvent(endpointUrl: string, fullMethod: string, request: Uint
 /** The `why` values of auth-invalid. */
 export type Why = "clock-skew" | "payload-mismatch" | "bad-sig" | "url" | "method";
 
-/** Accepted auth event ids, each until it can no longer pass the window (Unix seconds). */
-export class SeenIds {
-  private readonly ids = new Map<string, number>();
-  constructor(private readonly max = 1 << 20) {}
+// ---------------------------------------------------------------------------------------------- replay guard
 
-  /** Spends `id` until `forgetAt`; false when it is already spent at `now`, or the memory is full of live ids. */
-  use(id: string, forgetAt: number, now: number): "ok" | "replayed" | "full" {
-    const until = this.ids.get(id);
-    if (until !== undefined && now < until) return "replayed";
-    if (this.ids.size >= this.max) {
-      for (const [k, u] of this.ids) if (now >= u) this.ids.delete(k);
-      if (this.ids.size >= this.max) return "full";
+/** A key holds at most this many live auth ids (SNP-07 §Auth). */
+export const DEFAULT_PER_KEY_IDS = 64;
+/** Once the live ids are within this of the capacity, only priority keys take a new one. */
+export const DEFAULT_PRIORITY_RESERVE = 1 << 16;
+/** The most live ids a replay guard holds. */
+export const DEFAULT_REPLAY_CAPACITY = 1 << 20;
+/** How many expired ids one call deletes at most: the live count is exact at every call, the memory freed a batch at a time. */
+export const SWEEP_BATCH = 256;
+
+/** What {@link ReplayGuard.use} decides: spent now, or why not. */
+export type ReplayUse = "ok" | "replayed" | "key-quota" | "nearly-full" | "full";
+
+/** A binary min-heap of numbers. */
+class MinHeap {
+  private readonly a: number[] = [];
+  get size(): number {
+    return this.a.length;
+  }
+  peek(): number | undefined {
+    return this.a[0];
+  }
+  push(x: number): void {
+    const a = this.a;
+    a.push(x);
+    for (let i = a.length - 1; i > 0; ) {
+      const p = (i - 1) >> 1;
+      if (a[p]! <= a[i]!) break;
+      [a[p], a[i]] = [a[i]!, a[p]!];
+      i = p;
     }
-    this.ids.set(id, forgetAt);
+  }
+  pop(): number | undefined {
+    const a = this.a;
+    const top = a[0];
+    const last = a.pop();
+    if (a.length > 0 && last !== undefined) {
+      a[0] = last;
+      for (let i = 0; ; ) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < a.length && a[l]! < a[m]!) m = l;
+        if (r < a.length && a[r]! < a[m]!) m = r;
+        if (m === i) break;
+        [a[m], a[i]] = [a[i]!, a[m]!];
+        i = m;
+      }
+    }
+    return top;
+  }
+}
+
+type ReplayEntry = { readonly key: string; readonly id: string; readonly sec: number };
+
+/** A replay guard's bounds and its view of the keys the NSP serves. */
+export interface ReplayGuardOptions {
+  /** The most live ids held; past it every call is `full`. Default {@link DEFAULT_REPLAY_CAPACITY}. */
+  readonly capacity?: number;
+  /** The live ids a key may hold. Default {@link DEFAULT_PER_KEY_IDS}. */
+  readonly perKey?: number;
+  /** The room kept for priority keys, at most half the capacity. Default {@link DEFAULT_PRIORITY_RESERVE}. */
+  readonly reserve?: number;
+  /** Whether a key is one the NSP serves now (a session, an entitlement, a block in flight); absent: none is. */
+  readonly priority?: (pubkey: string) => boolean;
+}
+
+/**
+ * The NSP's memory of accepted auth event ids (SNP-07 §Auth): a set per key — an event id commits to its pubkey, so a
+ * replay is always found in its own key's set — with a per-key quota, a reserve kept for priority keys and a global
+ * capacity, all measured on **live** ids. Ids expire by whole seconds from a time-bucketed queue: a call costs O(1)
+ * amortised (O(per-key quota) at most), never a scan of the memory, and a mass expiry is freed {@link SWEEP_BATCH}
+ * ids per call. Call {@link use} only for an event whose every other check passed, so a forged event never takes a
+ * place. Times are Unix seconds.
+ */
+export class ReplayGuard {
+  private readonly capacity: number;
+  private readonly perKey: number;
+  private readonly reserve: number;
+  private readonly priority?: (pubkey: string) => boolean;
+  private readonly keys = new Map<string, Map<string, number>>();
+  private readonly buckets = new Map<number, ReplayEntry[]>();
+  private readonly order = new MinHeap();
+  /** Expired buckets whose ids are still in `keys`, each with how far it was swept. */
+  private sweep: { b: ReplayEntry[]; at: number }[] = [];
+  private live_ = 0;
+
+  constructor(o: ReplayGuardOptions = {}) {
+    const pos = (v: number | undefined, d: number) => (v !== undefined && Number.isSafeInteger(v) && v > 0 ? v : d);
+    this.capacity = pos(o.capacity, DEFAULT_REPLAY_CAPACITY);
+    this.perKey = pos(o.perKey, DEFAULT_PER_KEY_IDS);
+    this.reserve = Math.min(pos(o.reserve, DEFAULT_PRIORITY_RESERVE), Math.floor(this.capacity / 2));
+    if (o.priority) this.priority = o.priority;
+  }
+
+  /**
+   * Records `id` of `key` as spent until `forgetAt` (rounded up to a whole second, at least `now` + 1): `replayed`
+   * for an id seen and not yet forgotten, `key-quota` for a key holding its quota of live ids, `full` at the capacity,
+   * `nearly-full` for a key that is not a priority key once the live ids reach the capacity less the reserve.
+   */
+  use(key: string, id: string, forgetAt: number, now: number): ReplayUse {
+    const nowSec = Math.floor(now);
+    this.expire(nowSec);
+    const ids = this.keys.get(key);
+    let n = 0;
+    if (ids) {
+      for (const [i, sec] of ids) {
+        if (sec <= nowSec) ids.delete(i); // expired: already off the live count
+        else n++;
+      }
+      const sec = ids.get(id);
+      if (sec !== undefined && sec > nowSec) return "replayed";
+    }
+    if (n >= this.perKey) return "key-quota";
+    if (this.live_ >= this.capacity) return "full";
+    if (this.live_ >= this.capacity - this.reserve && !this.priority?.(key)) return "nearly-full";
+    let set = ids;
+    if (!set) {
+      set = new Map();
+      this.keys.set(key, set);
+    }
+    const sec = Math.max(Math.ceil(forgetAt), nowSec + 1);
+    set.set(id, sec);
+    let b = this.buckets.get(sec);
+    if (!b) {
+      b = [];
+      this.buckets.set(sec, b);
+      this.order.push(sec);
+    }
+    b.push({ key, id, sec });
+    this.live_++;
     return "ok";
+  }
+
+  /** Takes every bucket whose second has come off the live count, and deletes up to {@link SWEEP_BATCH} expired ids. */
+  private expire(nowSec: number): void {
+    for (let top = this.order.peek(); top !== undefined && top <= nowSec; top = this.order.peek()) {
+      this.order.pop();
+      const b = this.buckets.get(top)!;
+      this.buckets.delete(top);
+      this.live_ -= b.length;
+      this.sweep.push({ b, at: 0 }); // the bucket itself: O(1) however many ids expire at once
+    }
+    let n = 0;
+    while (n < SWEEP_BATCH && this.sweep.length > 0) {
+      const s = this.sweep[0]!;
+      const end = Math.min(s.b.length, s.at + SWEEP_BATCH - n);
+      for (let j = s.at; j < end; j++) {
+        const e = s.b[j]!;
+        const ids = this.keys.get(e.key);
+        if (!ids) continue;
+        if (ids.get(e.id) === e.sec) ids.delete(e.id);
+        if (ids.size === 0) this.keys.delete(e.key);
+      }
+      n += end - s.at;
+      s.at = end;
+      if (end === s.b.length) this.sweep.shift();
+    }
+  }
+
+  /** The number of keys with ids held (metrics, tests). */
+  keyCount(): number {
+    return this.keys.size;
+  }
+
+  /** The number of live ids as of the last call (metrics, tests). */
+  live(): number {
+    return this.live_;
   }
 }
 
@@ -69,8 +223,8 @@ export interface AuthCheck {
   readonly endpointUrl: string;
   /** The NSP's last start (Unix seconds): an event created before it is auth-replayed. 0: none. */
   readonly started: number;
-  /** Accepted event ids; absent checks no replay (tests only). */
-  readonly seen?: SeenIds;
+  /** Accepted event ids, a quota per key; absent checks no replay (tests only). */
+  readonly replay?: ReplayGuard;
   /** The NSP's clock, Unix seconds. */
   readonly now: () => number;
 }
@@ -84,7 +238,9 @@ function lowerHex64(s: string): boolean {
 /**
  * Checks one call's auth event over the exact request bytes received and returns the client key, or the refusal:
  * auth-invalid (why: clock-skew, payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
- * in Unix ms — or rate-limited when the replay memory is full. The checks run in the reference's order.
+ * in Unix ms — or rate-limited when the key holds its quota of live ids, the replay memory is nearly full for a key
+ * the NSP does not serve, or full. The checks run in the reference's order; the id is recorded (for
+ * {@link REPLAY_MEMORY} seconds) only once every other check passed, so a forged event never takes a place.
  */
 export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, received: Uint8Array): { key: string } | { refusal: Refusal } {
   const now = a.now();
@@ -122,10 +278,13 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   const sum = payloadHash(received);
   for (const p of payloads) if (p.toLowerCase() !== sum) return refuse("auth-invalid", "payload-mismatch");
   // 6. once only
-  if (a.seen) {
-    const u = a.seen.use(e.id, createdAt + AUTH_WINDOW + 1, now);
+  if (a.replay) {
+    const u = a.replay.use(e.pubkey, e.id, now + REPLAY_MEMORY, now);
     if (u === "replayed") return refuse("auth-replayed");
-    if (u === "full") return { refusal: new Refusal("rate-limited", "auth replay cache full", { retry_after: "1" }) };
+    const limited = (message: string) => ({ refusal: new Refusal("rate-limited", message, { retry_after: "1" }) });
+    if (u === "full") return limited("auth replay cache full");
+    if (u === "key-quota") return limited("this key's auth quota is used up");
+    if (u === "nearly-full") return limited("auth replay memory nearly full: only keys this NSP serves get in until ids expire");
   }
   return { key: e.pubkey };
 }

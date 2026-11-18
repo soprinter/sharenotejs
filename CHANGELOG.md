@@ -149,6 +149,28 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   flag…]`, one per offer, unit and chain; a malformed offer id makes the report invalid); flags `no-pay-address`,
   `cap-reached`, `below-min` (`held` gone); the rig refuses an ask created after 2^53 − 1 with `created-at-range`,
   naming its rumor.
+- P3 R2 (parity with go-sharenote p3/integration 0e1d8b8 and snps fe5de96: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-01 §Reading JSON / §Reading an event (P3F2-1): `parseStrictJson` (json.ts), `nostr.readEvent` — exact keys
+    once, integer literals, kind ≤ 65535, created_at past 2^53 − 1 decided on the literal (`created-at-range`, no
+    id); an empty tag `[]` is a tag (ATT-03). Gift-wrap seals and rumors are read strictly.
+  - SNP-03 (ATT-05, ATT-08): every protojson number an integer literal, uint32 one canonical form, enums by name only,
+    canonical padded base64; `isEndpointUrl` is the LDH / RFC 5952 grammar (`isCanonicalIPv6`).
+  - SNP-04: `checkRig` returns the refusal (`rig-auth: not-critical` for `rig=` without `!`), `authorizeError`
+    answers `internal` for what it cannot name, whitespace checked before forbidden-char.
+  - SNP-05: payouts only from the issuer's zap request (`ZapRequest.signer`, `PayoutSignerError`); `planSettles`
+    folds the run with the most periods owed; 0-msat periods only inside a range; `LnLedger` with exact bounds and
+    msat; `Settled.receivedMsat`, `received` returns the excess.
+  - SNP-06: provider-wide `PaymentRecord`s by hash (`refunded(hash, now)`, `held`, `heldFor`, `paymentOf`,
+    `HASH_KEEP`, store `loadPayments`/`savePayment`/`deletePayment`); quote refusal `over-own-limit`, a limit of 0
+    refuses every quote.
+  - SNP-07: coinbase shape and BIP34 `heightPush` in check 1; `Stream(requested)` features; `parseFeatureList`;
+    receipts sign `template_digest` and carry `tag` (`receipt-version`); `receiptNames` heights, tip and
+    `false-refusal`; `falserefusal.ts` (`templateDigest`, `parentPasses`, `ownCheck`, `submitReactionOf`); strict
+    `decodeReportContent`, claim `false-refusal`, `ReportCounter` by announcer; credits once by hash (`duplicate`,
+    `payment-horizon`, `received`, `excess` OVERPAID), a version price past 2^64 − 1 refused `overflow`;
+    `ReplayGuard` (per-key quota, priority reserve, time buckets, 150 s).
+  - SNP-08: a created-at-range refusal names no rumor (no `e`); `found` reason; flag `period-open`.
 
 ### Removed
 
@@ -156,6 +178,8 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   `invoiceExpiry`, `checkInvoiceAnswer`, …).
 - `snp08.reportTemplates`, the one-argument `parseReport`, `WorkerLine` and `ReportSchedule` (replaced by
   `reportRumors`, the scoped `parseReport`, `Worker` and `Subscriptions`).
+- `snp07.SeenIds` and `AuthCheck.seen` (replaced by `ReplayGuard` and `AuthCheck.replay`); `snp07.heightPushLen`
+  (replaced by `heightPush`); `snp06.HeldPayment`, `Entry.held` and `Entry.paidHash` (replaced by `PaymentRecord`).
 
 ## [5.6.0] - 2026-11-16
 

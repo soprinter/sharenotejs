@@ -907,7 +907,7 @@ describe("snp07 access: properties", () => {
 
 describe("snp07 auth and refusals", () => {
   const ok = caseOf("auth", "NIP-98 over the exact request bytes").input;
-  const check = (over: Partial<snp07.AuthCheck> = {}): snp07.AuthCheck => ({ endpointUrl: ok.endpoint, started: ok.started, seen: new snp07.SeenIds(), now: () => ok.now, ...over });
+  const check = (over: Partial<snp07.AuthCheck> = {}): snp07.AuthCheck => ({ endpointUrl: ok.endpoint, started: ok.started, replay: new snp07.ReplayGuard(), now: () => ok.now, ...over });
 
   it("an accepted event is spent once; the second use is auth-replayed; a re-encoded request is payload-mismatch", () => {
     const c = check();
@@ -920,10 +920,11 @@ describe("snp07 auth and refusals", () => {
   });
 
   it("a full replay memory answers rate-limited, never accepts unchecked", () => {
-    const seen = new snp07.SeenIds(1);
-    seen.use("x".repeat(64), ok.now + 1000, ok.now);
-    const r = snp07.verifyAuth(check({ seen }), ok.event, ok.method, fromHex(ok.request));
-    expect("refusal" in r && r.refusal.code).toBe("rate-limited");
+    const replay = new snp07.ReplayGuard({ capacity: 2, reserve: 1, priority: () => true });
+    replay.use("k1", "x".repeat(64), ok.now + 1000, ok.now);
+    replay.use("k2", "y".repeat(64), ok.now + 1000, ok.now);
+    const r = snp07.verifyAuth(check({ replay }), ok.event, ok.method, fromHex(ok.request));
+    expect("refusal" in r && [r.refusal.code, r.refusal.message]).toEqual(["rate-limited", "auth replay cache full"]);
   });
 
   it("the client's event over its exact bytes verifies; signed by a client key it names that key", () => {
@@ -965,5 +966,148 @@ describe("snp07 auth and refusals", () => {
     expect([big.code, big.signable()]).toEqual(["block-malformed", false]);
     expect(snp07.checkSubmissionSize(snp07.MAX_SUBMISSION)).toBeUndefined();
     expect(sha256Bytes(new Uint8Array()).length).toBe(32);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- P3 R2: attacks (this SDK)
+
+describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, false refusals, receipt versions, credits by hash", () => {
+  it("check 1: a non-null prevout, a lock time or a height push off the template's is refused before any output is read (P3F2-2, P3F2-3)", () => {
+    expect(errOf(() => snp07.check(HT(), HTERMS()))).toBeNull();
+    const prevout = HT();
+    prevout.coinbaseHead = prevout.coinbaseHead.slice();
+    prevout.coinbaseHead[5] = 1; // the first prevout byte (version 4, input count 1)
+    expect(errOf(() => snp07.check(prevout, HTERMS()))).toBe("coinbase-shape");
+    const index = HT();
+    index.coinbaseHead = index.coinbaseHead.slice();
+    index.coinbaseHead[37] = 0xfe; // the prevout index, ffffffff for a coinbase
+    expect(errOf(() => snp07.check(index, HTERMS()))).toBe("coinbase-shape");
+    const lock = HT();
+    lock.coinbaseTail = lock.coinbaseTail.slice();
+    lock.coinbaseTail[lock.coinbaseTail.length - 1] = 1;
+    expect(errOf(() => snp07.check(lock, HTERMS()))).toBe("coinbase-shape");
+    for (const d of [1n, -1n]) {
+      const h = HT();
+      h.height += d; // the push no longer the template's height: a lied subsidy floor would read it
+      expect(errOf(() => snp07.check(h, HTERMS())), String(d)).toBe("height-push");
+    }
+    const aux = HT();
+    aux.aux[0] = { ...aux.aux[0]!, height: aux.aux[0]!.height + 1n };
+    expect(errOf(() => snp07.check(aux, HTERMS()))).toBe("height-push");
+    const auxLock = HT();
+    const cb = auxLock.aux[0]!.coinbase.slice();
+    cb[cb.length - 1] = 1;
+    auxLock.aux[0] = { ...auxLock.aux[0]!, coinbase: cb };
+    expect(errOf(() => snp07.check(auxLock, HTERMS()))).toBe("coinbase-shape");
+  });
+
+  it("property: heightPush is the minimal positive script number of h, read back exactly", () => {
+    fc.assert(
+      fc.property(fc.bigInt({ min: 17n, max: (1n << 63n) - 1n }), (h) => {
+        const p = snp07.heightPush(h)!;
+        const n = p[0]!;
+        expect(p.length).toBe(1 + n);
+        let v = 0n;
+        for (let i = n; i >= 1; i--) v = (v << 8n) | BigInt(p[i]!);
+        expect(v).toBe(h);
+        expect(p[n]! & 0x80).toBe(0); // positive
+        if (n > 1) expect(p[n] !== 0 || (p[n - 1]! & 0x80) !== 0).toBe(true); // minimal: no needless 0x00
+      }),
+    );
+  });
+
+  it("template digest: binds every field of the parent part; malformed parts have none", () => {
+    const t = HT();
+    const d = toHex(snp07.templateDigestOf(t));
+    const tp = snp07.templateParentOf(t);
+    for (const [k, v] of [["height", tp.height + 1n], ["time", tp.time + 1], ["bits", tp.bits ^ 1], ["versionMask", tp.versionMask ^ 4], ["merkleNonce", tp.merkleNonce + 1], ["treeSize", tp.treeSize * 2], ["chain", "dogecoin-regtest"]] as const)
+      expect(toHex(snp07.templateDigest({ ...tp, [k]: v })), k).not.toBe(d);
+    expect(toHex(snp07.templateDigest({ ...tp, coinbaseTail: concatBytes(tp.coinbaseTail, Uint8Array.of(0)) }))).not.toBe(d);
+    for (const bad of [{ prevBlock: new Uint8Array(31) }, { extranonceSize: 3 }, { extranonceSize: 17 }, { coinbaseBranch: Array.from({ length: 31 }, () => new Uint8Array(32)) }, { coinbaseBranch: [new Uint8Array(33)] }, { $unknown: Uint8Array.of(0x78, 0x01) }])
+      expect(errOf(() => snp07.templateDigest({ ...tp, ...bad } as snp07.TemplateParent)), JSON.stringify(Object.keys(bad))).toBe("receipt-shape");
+    expect(errOf(() => snp07.templateDigest(undefined))).toBe("receipt-shape");
+  });
+
+  it("false refusals: a refusal the client's own check does not reproduce is a fault with the resubmit rule (P3F2-4)", () => {
+    for (const code of ["block-malformed", "coinbase-mismatch", "target-not-met"]) {
+      expect(snp07.falseRefusal(code, ""), code).toBe(true);
+      expect(snp07.falseRefusal(code, code), code).toBe(false);
+      expect(snp07.submitReactionOf(code, {}, "")).toEqual({ class: "fault", resubmit: true, retryAfter: 0n });
+      expect(snp07.submitReactionOf(code, {}, code)).toEqual(snp07.reactionOf("SubmitBlock", code, {}));
+    }
+    for (const code of ["template-unknown", "rate-limited", "auth-invalid"]) expect(snp07.falseRefusal(code, ""), code).toBe(false);
+  });
+
+  it("receiptNames: a signed refusal the own check does not give is false-refusal, checked after every naming rule", () => {
+    const b = freshBody();
+    const r = signed(b);
+    const s = submitted(validReceiptCase.submitted);
+    expect(errOf(() => snp07.receiptNames(r, s))).toBeNull();
+    const refused = signed({ ...b, chains: b.chains.map((c, i) => (i === 0 ? { ...c, reason: "coinbase-mismatch" } : c)) });
+    expect(errOf(() => snp07.receiptNames(refused, s))).toBe("false-refusal");
+    expect(errOf(() => snp07.receiptNames(refused, { ...s, refusal: "coinbase-mismatch" }))).toBeNull(); // the own check agrees
+    expect(errOf(() => snp07.receiptNames(refused, { ...s, sentAt: s.answeredAt + 10_000n }))).toBe("receipt-time"); // naming first
+    // AUD-05: each height the template's, tip_height ≥ height − 1
+    const lower = signed({ ...b, chains: b.chains.map((c, i) => (i === 0 ? { ...c, height: c.height - 1n } : c)) });
+    expect(errOf(() => snp07.receiptNames(lower, s))).toBe("receipt-other");
+    const tip = signed({ ...b, chains: b.chains.map((c, i) => (i === 0 ? { ...c, tipHeight: c.height - 2n } : c)) });
+    expect(errOf(() => snp07.receiptNames(tip, s))).toBe("receipt-other");
+    expect(errOf(() => snp07.receiptNames(r, { ...s, templateDigest: new Uint8Array(32).fill(9) }))).toBe("receipt-other");
+  });
+
+  it("receipt tag: \"\" and snp07-receipt-v1 are v1; any other is receipt-version before the shape or the signature (EXT-01)", () => {
+    const b = freshBody();
+    const r = signed(b);
+    expect(errOf(() => snp07.verifyReceipt(r, myKeys(b)))).toBeNull();
+    expect(errOf(() => snp07.verifyReceipt({ ...r, tag: "snp07-receipt-v1" }, myKeys(b)))).toBeNull();
+    for (const tag of ["snp07-receipt-v2", "SNP07-RECEIPT-V1", " snp07-receipt-v1", "x"]) {
+      expect(errOf(() => snp07.verifyReceipt({ ...r, tag }, myKeys(b))), tag).toBe("receipt-version");
+      expect(errOf(() => snp07.verifyReceipt({ ...r, tag, body: { ...r.body!, $unknown: Uint8Array.of(0x78, 1) } }, []))).toBe("receipt-version");
+    }
+  });
+
+  it("receipt keys count only via a service whose newest version holds the receipt's group (ATT-10)", () => {
+    const b = freshBody();
+    const r = signed(b);
+    const other = myKeys(b).map((v) => ({ ...v, groups: ["another-group"] }));
+    expect(errOf(() => snp07.verifyReceipt(r, other))).toBe("receipt-key");
+    expect(errOf(() => snp07.verifyReceipt(r, [...other, { ...myKeys(b)[0]!, service: "nsp2", receiptKeys: [] }]))).toBe("receipt-key");
+  });
+
+  it("credits: a payment is taken once by hash; past its horizon or short-paid it is refused, the account unchanged; an overpayment's excess is held OVERPAID (MON-02/04/05)", () => {
+    const book: snp07.Book = { versions: [{ id: "c".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 60_000n, minHours: 1n }] };
+    const v = book.versions[0]!;
+    const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
+    const pay = { hash: new Uint8Array(32).fill(1), msat: 50_000n, settledAt: 1000n, version: v.id };
+    const cap = 31n * 86400n;
+    const first = snp07.credit(acc, pay, book, 1000n, cap);
+    expect(first.error).toBeUndefined();
+    expect(first.account.payments).toHaveLength(1);
+    const again = snp07.credit(first.account, pay, book, 1001n, cap);
+    expect([again.credited, snp07.errName(again.error), again.account]).toEqual([false, "duplicate", first.account]);
+    const old = snp07.credit(acc, { ...pay, hash: new Uint8Array(32).fill(2) }, book, 1000n + cap, cap);
+    expect([old.credited, snp07.errName(old.error), old.account]).toEqual([false, "payment-horizon", acc]);
+    const short = snp07.credit(acc, { ...pay, receivedMsat: pay.msat - 1n }, book, 1000n, cap);
+    expect([short.credited, snp07.errName(short.error), short.account]).toEqual([false, "received", acc]);
+    const over = snp07.credit(acc, { ...pay, receivedMsat: pay.msat + v.priceMsat }, book, 1000n, cap);
+    expect(over.excess).toEqual({ reason: snp07.HeldReason.OVERPAID, msat: v.priceMsat, capSeconds: 0n, listed: true, whole: false });
+    expect(over.seconds).toBe(first.seconds); // credited at the zap request's amount, never at what was received
+    // a hash leaves the account only once settled_at + cap has passed: then a replay can no longer be told apart
+    const later = snp07.credit(first.account, { ...pay, hash: new Uint8Array(32).fill(3), settledAt: 1000n + cap }, book, 1000n + cap, cap);
+    expect(later.account.payments!.map((p) => p.hash[0])).toEqual([3]);
+  });
+
+  it("tips: a churn of fabricated tips still ages into the lazy check — the timer runs from the first unchecked tip (LAT-06)", () => {
+    const k = new snp07.TipTracker("flokicoin-regtest", "scrypt-aux");
+    for (let i = 0; i < 30; i++) {
+      const block = new Uint8Array(32).fill(i + 1);
+      const prev = new Uint8Array(32).fill(i);
+      k.apply(pb.ChainEvent.create({ chain: "flokicoin-regtest", kind: snp07.EventKind.CONNECTED, height: BigInt(100 + i), block, prevBlock: prev, header: new Uint8Array(80) }), i * 1000);
+      if (i * 1000 >= snp07.UNCONFIRMED_REOPEN_MS) {
+        expect(k.needsReopen(i * 1000), `at ${i} s`).toBe(true); // a fabricated tip never confirms: reopen
+        break;
+      }
+      expect(k.needsReopen(i * 1000)).toBe(false);
+    }
   });
 });
