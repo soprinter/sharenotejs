@@ -669,3 +669,27 @@ export const METHODS = {
   ChainInfo: `/${SERVICE}/ChainInfo`,
   Account: `/${SERVICE}/Account`,
 } as const;
+
+/**
+ * The enums of the tables above by their value-name table, with each enum's full name (for the descriptor,
+ * snp07/descriptor.ts): an enum field's `enumNames` is one of these.
+ *
+ * @internal
+ */
+export const ENUM_TYPES: ReadonlyMap<Readonly<Record<number, string>>, { readonly name: string; readonly values: Readonly<Record<string, number>>; readonly prefix: string }> = new Map([
+  [UNIT_NAMES, { name: "sharenote.types.v1.Unit", values: Unit, prefix: "UNIT_" }],
+  [MERGE_NAMES, { name: "sharenote.types.v1.MergeScheme", values: MergeScheme, prefix: "MERGE_SCHEME_" }],
+  [STATE_NAMES, { name: "sharenote.snp07.v1.State", values: State, prefix: "STATE_" }],
+  [HELD_NAMES, { name: "sharenote.snp07.v1.HeldReason", values: HeldReason, prefix: "HELD_REASON_" }],
+  [KIND_NAMES, { name: "sharenote.snp07.v1.ChainEvent.Kind", values: EventKind, prefix: "KIND_" }],
+]);
+
+/** Each method of {@link SERVICE}: its request and response messages and which side streams. */
+export const METHOD_TYPES = {
+  WorkStream: { input: "WorkRequest", output: "Template", clientStreaming: false, serverStreaming: true },
+  SubmitBlock: { input: "BlockSubmission", output: "BlockResult", clientStreaming: false, serverStreaming: false },
+  BlockStatus: { input: "BlockStatusRequest", output: "BlockState", clientStreaming: false, serverStreaming: true },
+  ChainEvents: { input: "ChainEventsRequest", output: "ChainEvent", clientStreaming: false, serverStreaming: true },
+  ChainInfo: { input: "ChainInfoRequest", output: "ChainInfoResponse", clientStreaming: false, serverStreaming: false },
+  Account: { input: "AccountRequest", output: "AccountInfo", clientStreaming: false, serverStreaming: true },
+} as const satisfies Record<keyof typeof METHODS, { input: keyof typeof pb; output: keyof typeof pb; clientStreaming: boolean; serverStreaming: boolean }>;

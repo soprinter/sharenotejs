@@ -7,11 +7,12 @@
  */
 import type { FileDescriptor } from "./proto.js";
 import { SNP03_V1 } from "./snp03/descriptor.js";
+import { snp07Descriptor } from "./snp07/descriptor.js";
 import { TYPES_V1 } from "./types/proto.js";
 
 export type { EnumDescriptor, FieldDescriptor, FileDescriptor, MessageDescriptor, MethodDescriptor, ServiceDescriptor } from "./proto.js";
 
 /** The shared proto files, in the order descriptors.json lists them. */
 export function descriptors(): FileDescriptor[] {
-  return [TYPES_V1, SNP03_V1];
+  return [TYPES_V1, SNP03_V1, snp07Descriptor()];
 }
