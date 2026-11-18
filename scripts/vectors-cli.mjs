@@ -779,6 +779,19 @@ function varint(v) {
 
 const HELD_NAMES = { 0: "unspecified", 1: "version-superseded", 2: "over-cap", 3: "next-pending", 4: "unmappable", 5: "overpaid" };
 
+/** The canonical submission of a decode case's `share` on `t` (the template's own version and time), null when none can be made. */
+function shareSubmission07(t, share) {
+  if (share === undefined || share === null) return null;
+  try {
+    const job = new snp07.Job(t, { algorithm: share.record.algorithm, identity: fixedHex(share.record.identity, 32), zbit: mustZ(share.record.zbit), binding: fromHex(share.record.binding) });
+    const cb = job.coinbase(fromHex(share.extranonce));
+    const hdr = job.header(job.merkleRoot(cb), t.version, share.nonce ?? 0, t.time);
+    return toHex(snp07.submissionBytes(snp07.submission(job, share.group ?? "", cb, hdr)));
+  } catch {
+    return null;
+  }
+}
+
 const SNP07_SECTIONS = {
   job(i) {
     const t = template07(i.template);
@@ -818,16 +831,24 @@ const SNP07_SECTIONS = {
       try {
         msg = snp07.pb.Template.decode(fromHex(m));
       } catch (e) {
-        if (e instanceof snp07.WireError) return { error: "wire", reopen: false, template: null, check: null };
+        if (e instanceof snp07.WireError) return { error: "wire", reopen: false, template: null, check: null, template_digest: null, submission: null };
         throw e;
       }
       let t;
       try {
         t = s.apply(msg);
       } catch (e) {
-        return { error: snp07.errName(e), reopen: snp07.reopens(e), template: null, check: null };
+        return { error: snp07.errName(e), reopen: snp07.reopens(e), template: null, check: null, template_digest: null, submission: null };
       }
-      const o = { error: null, reopen: false, template: template07Json(t), check: null };
+      // what protojson cannot show (P3R6-EXT-01): the CheckedTemplate digest and the submission bytes, so a decoder
+      // that kept an unknown AuxCommit field in either fails here
+      let digest = null;
+      try {
+        digest = toHex(snp07.templateDigestOf(t));
+      } catch {
+        digest = null;
+      }
+      const o = { error: null, reopen: false, template: template07Json(t), check: null, template_digest: digest, submission: shareSubmission07(t, i.share) };
       if (i.terms) {
         try {
           snp07.check(t, terms07(i.terms));
@@ -964,7 +985,7 @@ const SNP07_SECTIONS = {
           valid: true,
           why: null,
           claim_backed: true,
-          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName07(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view) })),
+          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName07(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view), text: snp07.standingText(c, snp07.standing(c, view)) })),
           unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
           receipt_digest: toHex(r.receiptDigest),
           author_is_submitter: r.authorIsSubmitter,
@@ -977,19 +998,22 @@ const SNP07_SECTIONS = {
       }
     };
     if (i.events === undefined || i.events === null) return one(i.event)[0];
-    const c = new snp07.ReportCounter();
-    const counted = i.events.map((ev) => {
+    const reps = [];
+    const valid = i.events.map((ev) => {
       const r = one(ev)[1];
-      return r ? c.add(r, view) : 0;
+      if (r) reps.push(r);
+      return r !== undefined;
     });
+    const j = snp07.judge(reps, view); // pure: the reports in any order, re-run whenever the view changes (P3F6-3)
     const an = fixedHex(i.against, 32);
     return {
-      counted,
-      against: c.against(an),
-      not_landed: c.count(an, "not-landed"),
-      unconfirmed: c.count(an, "unconfirmed"),
-      unverified: c.count(an, "unverified"),
-      landed: c.count(an, "landed"),
+      valid,
+      blocks: j.map((b) => ({ announcer: toHex(b.announcer), chain: b.claim.chain, block: toHex(b.claim.block), claim: b.claim.claim, receipt_digest: toHex(b.receiptDigest), standing: b.standing, text: b.text })),
+      against: snp07.against(j, an),
+      not_landed: snp07.countStanding(j, an, "not-landed"),
+      unconfirmed: snp07.countStanding(j, an, "unconfirmed"),
+      unverified: snp07.countStanding(j, an, "unverified"),
+      landed: snp07.countStanding(j, an, "landed"),
     };
   },
   order_fit(i) {

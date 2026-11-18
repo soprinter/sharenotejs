@@ -90,15 +90,16 @@ export function checkSubmissionSize(n: number): Refusal | undefined {
 /**
  * The NSP's block check (SNP-07 §Blocks steps 3–4, B-5) of a submission for the template it holds, under the
  * group's SNP-02 algorithm, after the size check and the template lookup. Pure. Returns the check (chains each to
- * submit unless their reason is set) and, when the submission is refused, the refusal: block-malformed or
- * template-unknown or target-not-met before the proof of work (never signable), then block-malformed or
- * coinbase-mismatch after it (signable).
+ * submit unless their reason is set) and, when the submission is refused, the refusal: block-malformed (header or
+ * zchain_leaf of the wrong size), template-unknown (token, announcement or id not `t`'s), block-malformed (more
+ * AuxCommits than `t` has — step 2's part on `t`, {@link templateAdmits}, P3F6-5) or target-not-met before the proof
+ * of work (never signable), then block-malformed or coinbase-mismatch after it (signable).
  */
 export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, reg: ChainRegistry = defaultChainRegistry()): { check: BlockCheck; refusal?: Refusal } {
   const none: BlockCheck = { pow: new Uint8Array(32), chains: [] };
   if (m.header.length !== HEADER_SIZE || m.zchainLeaf.length !== 32) return { check: none, refusal: new Refusal("block-malformed", "header or zchain_leaf of the wrong size") };
-  if (!bytesEqual(m.token, t.token) || m.announcement !== t.announcement || !bytesEqual(m.templateId, t.id))
-    return { check: none, refusal: new Refusal("template-unknown", "token, announcement or id not the template's") };
+  const admitted = admitted07(t, bytesEqual(m.templateId, t.id) && bytesEqual(m.token, t.token) && m.announcement === t.announcement, m.aux.length);
+  if (admitted) return { check: none, refusal: admitted };
   const hdr = m.header;
   if (headerBits(hdr) !== t.bits) return { check: none, refusal: new Refusal("target-not-met", "the header's bits are not the template's") };
   let c: { pow: Uint8Array; chains: ChainBlock[] };
@@ -265,11 +266,56 @@ export function decodeCanonicalSubmission(raw: Uint8Array): BlockSubmission | un
  * block-malformed, before the proof of work, so never signed: each submission has exactly one parse, the one every
  * reader of a report re-runs.
  */
-export function readSubmission(raw: Uint8Array): { submission: BlockSubmission } | { refusal: Refusal } {
+export function readSubmission(raw: Uint8Array, admit?: (head: SubmissionHead) => Refusal | undefined): { submission: BlockSubmission } | { refusal: Refusal } {
   const big = checkSubmissionSize(raw.length);
   if (big) return { refusal: big };
+  const head = readSubmissionHead(raw);
+  if (!head) return { refusal: notCanonical() };
+  const r = admit?.(head);
+  if (r) return { refusal: r };
   const m = decodeCanonicalSubmission(raw);
   return m ? { submission: m } : { refusal: notCanonical() };
+}
+
+/**
+ * What §Blocks step 2 reads of a submission, taken from the wire by the step-1 pass before any message is built
+ * (P3F6-5): the template id, group, token and announcement — views of the bytes received, not copies (the caller must
+ * not modify them) — and how many AuxCommits it carries.
+ */
+export interface SubmissionHead {
+  readonly templateId: Uint8Array;
+  readonly group: Uint8Array;
+  readonly token: Uint8Array;
+  readonly announcement: Uint8Array;
+  readonly aux: number;
+}
+
+/**
+ * Step 1 ({@link canonicalSubmissionWire}) returning the fields step 2 reads: `undefined` unless `raw` is the canonical
+ * bytes of a BlockSubmission within the list bounds. One pass, building no message: an NSP runs step 2 on the head
+ * ({@link templateAdmits}, the `admit` of {@link readSubmission}) and parses only a submission its step 2 admits, so
+ * keyless junk costs a scan and a template lookup, never a parse (SNP-07 §Blocks, P3R6-LAT-01).
+ */
+export function readSubmissionHead(raw: Uint8Array): SubmissionHead | undefined {
+  const empty = new Uint8Array(0);
+  const head = { templateId: empty, group: empty, token: empty, announcement: empty, aux: 0 };
+  return canonicalWire(raw, 0, raw.length, pb.BlockSubmission.def, 0, head) ? head : undefined;
+}
+
+/**
+ * Step 2's part on a template the NSP found for a submission's head (SNP-07 §Blocks step 2, P3F6-5): the submission's
+ * template id, token and announcement must be `t`'s (else template-unknown), and it carries at most as many AuxCommits
+ * as `t` (else block-malformed): an admitted parse is bounded by the template, not by the step-1 bounds. Both refusals
+ * come before the proof of work, so neither is ever signed; {@link checkBlock} runs the same check on the message.
+ */
+export function templateAdmits(t: Template, h: SubmissionHead): Refusal | undefined {
+  return admitted07(t, bytesEqual(h.templateId, t.id) && bytesEqual(h.token, t.token) && bytesEqual(h.announcement, new TextEncoder().encode(t.announcement)), h.aux);
+}
+
+function admitted07(t: Template, same: boolean, aux: number): Refusal | undefined {
+  if (!same) return new Refusal("template-unknown", "token, announcement or id not the template's");
+  if (aux > t.aux.length) return new Refusal("block-malformed", "more AuxCommits than the template's");
+  return undefined;
 }
 
 /** The most AuxCommits a submission carries (SNP-07 §Blocks step 1, P3F5-6): the bound a CheckedTemplate already has. */
@@ -288,8 +334,12 @@ const MAX_WIRE_DEPTH = 4;
  * oracle) and are within the bounds.
  */
 export function canonicalSubmissionWire(raw: Uint8Array): boolean {
-  return canonicalWire(raw, 0, raw.length, pb.BlockSubmission.def, 0);
+  return readSubmissionHead(raw) !== undefined;
 }
+
+/** The BlockSubmission field numbers step 2 reads on the wire. */
+const HEAD_FIELDS: Readonly<Record<number, "templateId" | "group" | "token" | "announcement">> = { 1: "templateId", 2: "group", 3: "token", 4: "announcement" };
+const SUB_AUX = 10;
 
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -321,7 +371,7 @@ function varintSize(v: bigint): number {
   return n;
 }
 
-function canonicalWire(b: Uint8Array, i: number, end: number, def: MessageDef, depth: number): boolean {
+function canonicalWire(b: Uint8Array, i: number, end: number, def: MessageDef, depth: number, head?: { -readonly [K in keyof SubmissionHead]: SubmissionHead[K] }): boolean {
   if (depth > MAX_WIRE_DEPTH) return false;
   let prev = 0;
   let count = 0;
@@ -351,6 +401,11 @@ function canonicalWire(b: Uint8Array, i: number, end: number, def: MessageDef, d
         if (!l || l[1] !== varintSize(l[0]) || l[0] > BigInt(end - i - l[1])) return false;
         const start = i + l[1];
         const stop = start + Number(l[0]);
+        if (head) {
+          const k = HEAD_FIELDS[no];
+          if (k) head[k] = b.subarray(start, stop);
+          else if (no === SUB_AUX) head.aux = count;
+        }
         if (f.kind === "message") {
           if (!canonicalWire(b, start, stop, f.msg!(), depth + 1)) return false;
         } else if (!f.repeated && stop === start) {

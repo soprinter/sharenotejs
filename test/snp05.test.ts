@@ -222,7 +222,7 @@ describe("snp05 zaps (snp05.json)", () => {
     const z: S.ZapRequest = { payee: pk(SK.ALICE), amountMsat: 21_000n, relays: ["wss://r.example"], tags: [["e", "ab".repeat(32)]], content: "", createdAt: NOW };
     const e = signEvent(S.zapRequestTemplate(z), sk(SK.BOB));
     const r = S.parseZapRequest(e);
-    expect(r).toEqual({ ok: true, zap: { ...z, signer: pk(SK.BOB) } }); // the signer read, for the payout checks
+    expect(r).toEqual({ ok: true, zap: { ...z, signer: pk(SK.BOB), id: e.id } }); // the signer read, for the payout checks
   });
 
   it("property: an amount past 2^53 stays exact (bigint), never a float", () => {
@@ -253,45 +253,39 @@ describe("snp05 settles (snp05.json)", () => {
     expect({ tags, rest }).toEqual(c.expect);
   });
 
-  it.each(cases("check_payout"))("$case", (c) => {
+  type Zap = { id: string; created_at: number; signer: string; amount: string; tags: string[][] };
+  const zapsOf = (c: { zaps: Zap[] }): S.PayoutZap[] => c.zaps.map((z) => ({ id: z.id, createdAt: z.created_at, signer: z.signer, amountMsat: BigInt(z.amount), tags: z.tags }));
+
+  it.each(cases("judge_payouts"))("$case", (c) => {
     const ledger: S.Ledger = {
       issuer: () => c.issuer ?? "",
       payee: () => c.payee ?? "",
       allFinal: (s) => !(c.not_final ?? []).some((p: number) => p >= s.from && p <= s.to),
       receipt: (id) => (Object.hasOwn(c.receipts, id) ? c.receipts[id] : undefined),
       owed: (s) => (s.pot ? BigInt(c.pot_owed || 0) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + BigInt(v as string) : sum), 0n)),
-      paid: (s) => (c.paid ?? []).some((p: number) => !s.pot && p >= s.from && p <= s.to),
     };
-    let out: { ok: boolean; spans: unknown; refused: unknown; paid_msat: string };
-    try {
-      const po = S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger);
-      // ok: the zap-level verdict; refused: [index, reason] per tag that settles nothing; paid_msat: what the good tags
-      // add to the guest's <paid>, each tag once (P3F4-7, P3F5-4)
-      out = { ok: true, spans: po.spans.map((s) => [s.pot, s.from, s.to]), refused: po.refused.map((r) => [r.index, r.reason]), paid_msat: S.paidMsat(ledger, po.spans).toString() };
-    } catch (e) {
-      if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, spans: null, refused: null, paid_msat: "0" };
-    }
+    // verdicts in the judging order (created_at, id), whatever order the file lists the zaps in (P3F6-4)
+    const vs = S.judgePayouts(zapsOf(c), ledger);
+    const out = {
+      verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+      paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
+    };
     expect(out).toEqual(c.expect);
   });
 
-  it.each(cases("ln_payout"))("$case", (c) => {
+  it.each(cases("judge_ln_payouts"))("$case", (c) => {
     const ledger: S.LnLedger = {
       issuer: () => c.issuer ?? "",
       owed: (offer, start) => {
         const o = (c.ln_owed ?? []).find((x: unknown[]) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
         return o && { end: Number(o[2]), msat: BigInt(o[3]) };
       },
-      paid: (offer, start) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
     };
-    let out: { ok: boolean; periods: unknown; refused: unknown; paid_msat: string };
-    try {
-      const lp = S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger);
-      out = { ok: true, periods: lp.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: lp.refused.map((r) => [r.index, r.reason]), paid_msat: S.lnPaidMsat(lp.periods).toString() };
-    } catch (e) {
-      if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, periods: null, refused: null, paid_msat: "0" };
-    }
+    const vs = S.judgeLnPayouts(zapsOf(c), c.guest, ledger);
+    const out = {
+      verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+      paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
+    };
     expect(out).toEqual(c.expect);
   });
 

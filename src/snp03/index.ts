@@ -14,7 +14,9 @@ import { bech32Decode } from "../bech32.js";
 import { endsInNumber, isHostUrl } from "../hostrule.js";
 import { type Nsp, parseNsp } from "./nsp.js";
 
+
 export * from "./nsp.js";
+export * from "./publicaddr.js";
 
 /** Provider announcement kind (SNP-06). */
 export const KIND_PROVIDER = 31724;
@@ -297,7 +299,10 @@ export function nspsFilter(chain: string): Filter {
 
 /** A payment destination. */
 export interface Destination {
-  /** v1: `lightning` (a Lightning address or LNURL); a tag of another method is kept and skipped by payers. */
+  /**
+   * v1: `lightning` (a Lightning address or LNURL); a tag of another method is kept and skipped by payers. Methods are
+   * compared byte for byte: `LIGHTNING` is another method (P3R6-PAR-06).
+   */
   readonly method: string;
   readonly destination: string;
 }
@@ -342,9 +347,45 @@ export function parsePay(e: unknown): Parsed<PayAnnouncement> {
   return r.ok ? { ok: true, value: { ...r.value, event: e } } : r;
 }
 
-/** Whether a destination carries a secret and must never be announced: a `nostr+walletconnect:` URI or any `secret=`. */
+/**
+ * Whether a destination carries a secret and must never be announced (SNP-03 §Pay): one starting with a
+ * `nostr+walletconnect:` URI scheme, or containing `secret=` anywhere, in any case — also once its `%HH` escapes are
+ * decoded, repeatedly (P3R6-ATT-04: a server decodes `%73ecret=` as `secret=`).
+ */
 export function isSecretDestination(s: string): boolean {
-  return s.toLowerCase().startsWith("nostr+walletconnect:") || s.toLowerCase().includes("secret=");
+  const raw = new TextEncoder().encode(s);
+  return [raw, percentDecoded(raw)].some((b) => {
+    const l = asciiLower(b);
+    return l.startsWith("nostr+walletconnect:") || l.includes("secret=");
+  });
+}
+
+/** The bytes as a string of one char per byte, A–Z lowered (a byte past 0x7F never lowers to ASCII). */
+function asciiLower(b: Uint8Array): string {
+  let out = "";
+  for (const c of b) out += String.fromCharCode(c >= 0x41 && c <= 0x5a ? c + 0x20 : c);
+  return out;
+}
+
+/** Every `%HH` escape of `b` replaced by its byte, repeatedly until none is left (`%2573` decodes as well). */
+function percentDecoded(b: Uint8Array): Uint8Array {
+  const hex = (c: number) => (c >= 0x30 && c <= 0x39 ? c - 0x30 : c >= 0x61 && c <= 0x66 ? c - 0x57 : c >= 0x41 && c <= 0x46 ? c - 0x37 : -1);
+  while (b.includes(0x25)) {
+    const out: number[] = [];
+    let changed = false;
+    for (let i = 0; i < b.length; i++) {
+      if (b[i] === 0x25 && i + 2 < b.length && hex(b[i + 1]!) >= 0 && hex(b[i + 2]!) >= 0) {
+        out.push((hex(b[i + 1]!) << 4) | hex(b[i + 2]!));
+        i += 2;
+        changed = true;
+        continue;
+      }
+      out.push(b[i]!);
+    }
+    if (!changed) break;
+    b = Uint8Array.from(out);
+  }
+  return b;
 }
 
 /** The longest LNURL a Pay announcement's lightning destination may be, in characters. */
@@ -352,31 +393,39 @@ export const MAX_LNURL = 2048;
 
 /**
  * Reads a LUD-01 LNURL: bech32 (not mixed case, a valid bech32 checksum, at most {@link MAX_LNURL} characters, no
- * 90-character cap) with the human-readable part `lnurl`, whose data is the URL's bytes. `undefined` for anything
- * else (data that is not UTF-8 included).
+ * 90-character cap) with the human-readable part `lnurl`, whose data is the URL's bytes, all ASCII (P3R6-PAR-04: a
+ * byte past 0x7F is no URL any reader takes alike). `undefined` for anything else.
  */
 export function decodeLnurl(s: string): string | undefined {
   const r = bech32Decode(s, MAX_LNURL);
-  if (!r || r.hrp !== "lnurl") return undefined;
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(r.data);
-  } catch {
-    return undefined;
-  }
+  if (!r || r.hrp !== "lnurl" || r.data.some((c) => c >= 0x80)) return undefined;
+  return String.fromCharCode(...r.data);
 }
 
 /**
- * Whether `s` is a Lightning destination a pay announcement may carry (SNP-03 §Pay, P3F5-10): a Lightning address
- * ({@link isLightningAddress}: its domain a DNS name, never an IP address), or an LNURL ({@link decodeLnurl}) whose
- * URL is `https://`, a host[:port] under §NSP's host rule (no IPv4 shorthand; a dotted quad allowed), then nothing, a
- * path, or a path and a `?` query — no user info, fragment, whitespace, non-ASCII character or `secret=`. Anything
- * else — a wallet connection string above all — makes the whole announcement not valid. A payer SHOULD still refuse
- * a loopback, link-local or private address (network policy, not grammar).
+ * Whether `s` is a Lightning destination a pay announcement may carry (SNP-03 §Pay, P3F5-10, P3F6-2): a Lightning
+ * address ({@link isLightningAddress}: its domain a DNS name, never an IP address), or an LNURL ({@link decodeLnurl})
+ * whose URL is `https://`, a host under the same rule — a DNS name ({@link isDomain}), never an IP literal or a single
+ * label such as `localhost` — with an optional port, then nothing, a path, or a path and a `?` query: no user info,
+ * fragment, whitespace, non-ASCII character or `secret=` (also behind `%HH` escapes). Anything else — a wallet
+ * connection string, a BOLT12 offer or an LUD-17 `lnurlp://` URL above all — makes the whole announcement not valid:
+ * a new destination form comes under a new method name, never under `lightning`. What a name resolves to is checked
+ * when dialling: a payer MUST dial only addresses {@link publicAddr} allows.
  */
 export function isLightningDestination(s: string): boolean {
   if (isLightningAddress(s)) return true;
   const u = decodeLnurl(s);
-  return u !== undefined && isHostUrl(u, "https", false, true) && !isSecretDestination(u);
+  return u !== undefined && isHostUrl(u, "https", false, true) && isDomain(lnurlHost(u)) && !isSecretDestination(u);
+}
+
+/** The host of an https URL {@link isHostUrl} accepted: the authority up to the path or query, its port cut. */
+function lnurlHost(u: string): string {
+  let a = u.slice("https://".length);
+  const i = a.search(/[/?]/);
+  if (i >= 0) a = a.slice(0, i);
+  if (a.startsWith("[")) return a; // an IPv6 literal: never a DNS name
+  const c = a.indexOf(":");
+  return c < 0 ? a : a.slice(0, c);
 }
 
 function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {

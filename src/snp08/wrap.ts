@@ -33,8 +33,9 @@ export interface Sealer {
   /** Encrypts `plaintext` for `peer` under the NIP-44 v2 conversation key of this key and `peer`'s. */
   nip44Encrypt(peer: string, plaintext: string): Promise<string>;
   /**
-   * Opens a NIP-44 v2 payload `peer` sent to this key. A remote signer decodes the plaintext itself: text it returns
-   * with U+FFFD in place of invalid UTF-8 cannot be told apart, so give {@link nip44DecryptBytes} where the key is local.
+   * Opens a NIP-44 v2 payload `peer` sent to this key. A remote signer decodes the plaintext itself, so invalid UTF-8
+   * may come back as U+FFFD: any U+FFFD in the plaintext makes the rumor malformed and it is dropped (P3F4-10), so a
+   * sender never writes one. Give {@link nip44DecryptBytes} where the key is local.
    */
   nip44Decrypt(peer: string, ciphertext: string): Promise<string>;
   /**

@@ -315,8 +315,26 @@ export function readCallerAuth(value: string): NostrEvent | undefined {
 }
 
 /**
+ * The tags NIP-98 readers read apart (SNP-09 §Caller proof, P3F6-1, P3R6-ATT-01): exactly one `u`, exactly one
+ * `method`, at most one `payload` — exactly one with a request body —, each of exactly two elements, the payload the
+ * lowercase hex SHA-256 of the body (of the empty body without one). Every tag with one of these names counts, whatever
+ * its length, and every value is compared byte for byte, so no reader takes the first of two, skips a short one or
+ * folds the payload's case. Checked before the NIP-98 checks.
+ */
+function callerTags(ev: NostrEvent, body: Uint8Array | string | undefined): boolean {
+  const named = (n: string) => ev.tags.filter((t) => t.length > 0 && t[0] === n);
+  const u = named("u");
+  const method = named("method");
+  const payload = named("payload");
+  if (u.length !== 1 || u[0]!.length !== 2 || method.length !== 1 || method[0]!.length !== 2 || payload.length > 1 || (body !== undefined && payload.length !== 1)) return false;
+  return payload.length === 0 || (payload[0]!.length === 2 && payload[0]![1] === sha256Hex(body ?? new Uint8Array()));
+}
+
+/**
  * Whether a call carries a valid caller proof for its payment (SNP-09 §Caller proof, check 9): every record parses
- * and all share one `identity`; `Sharenote-Auth`, read by {@link readCallerAuth}, is a NIP-98 `kind:27235` event signed by it, `created_at` within the
+ * and all share one `identity`; `Sharenote-Auth`, read by {@link readCallerAuth}, has exactly one `u` and `method`
+ * tag and at most one `payload` (exactly one with a body; byte for byte, P3F6-1), and is a NIP-98 `kind:27235` event
+ * signed by it, `created_at` within the
  * window of `now`, `u` the origin and request target, `method`, `payload` with a body, and exactly one `sharenote`
  * tag over the records.
  */
@@ -330,7 +348,7 @@ export function verifyCallerProof(c: CallerProofCheck): boolean {
   }
   if (c.auth === undefined || ids.size !== 1) return false;
   const ev = readCallerAuth(c.auth);
-  if (!ev) return false;
+  if (!ev || !callerTags(ev, c.body)) return false;
   const auth = checkHttpAuth(ev, {
     url: c.origin + c.requestTarget,
     method: c.method,

@@ -318,7 +318,6 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
   });
 
   it("counting: re-signed or replayed reports of one receipt count once per (receipt, chain, block)", () => {
-    const counter = new snp07.ReportCounter();
     const r1 = snp07.verifyBlockReport(ev, vs);
     // withheld over accepted, delivered answers: "accepted, did not land", never an accusation (P3F4-3), still once
     // per block
@@ -326,11 +325,11 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
       ["withheld", snp07.State.ACCEPTED, true, "not-landed"],
       ["withheld", snp07.State.ACCEPTED, true, "not-landed"],
     ]);
-    expect(counter.add(r1)).toBe(0);
-    expect(counter.add(r1)).toBe(0); // the same event replayed
-    expect(counter.add(snp07.verifyBlockReport(resign(ev.content), vs))).toBe(0); // re-signed by anyone
-    expect([counter.against(r1.announcer), counter.count(r1.announcer, "not-landed")]).toEqual([0, 2]);
-    expect([counter.against(new Uint8Array(32)), counter.count(new Uint8Array(32), "not-landed")]).toEqual([0, 0]);
+    // the same event replayed and re-signed by anyone: one judged block per (announcer, chain, block)
+    const j = snp07.judge([r1, r1, snp07.verifyBlockReport(resign(ev.content), vs)]);
+    expect(j).toHaveLength(2);
+    expect([snp07.against(j, r1.announcer), snp07.countStanding(j, r1.announcer, "not-landed")]).toEqual([0, 2]);
+    expect([snp07.against(j, new Uint8Array(32)), snp07.countStanding(j, new Uint8Array(32), "not-landed")]).toEqual([0, 0]);
   });
 
   it("newBlockReport refuses no claim, an unknown claim, a claim on a chain outside the receipt; sorts claims by chain", () => {

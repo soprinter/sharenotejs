@@ -289,13 +289,16 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
   if (capSeconds < MIN_CAP_SECONDS || capSeconds > MAX_CAP_SECONDS) return refuse("cap-range");
   // every amount, time, carry and credit_seq of the rule — the stored state included (P3R4-MON-03) — is a uint64
   if (!creditInputsInRange(acc0, p, now, capSeconds)) return overflow();
+  const e = book.versions.find((v) => v.id === p.version);
+  // the payment's hourly version priced outside 0…2^64 − 1 is an input no Prepaid can carry: overflow, before
+  // duplicate (P3F5-7, P3R6-MON-04)
+  if (e !== undefined && e.hourly && !isU64(e.priceMsat)) return overflow();
   const received = p.receivedMsat === undefined || p.receivedMsat === 0n ? p.msat : p.receivedMsat;
   // a hash the account holds first, whatever its age: a re-delivery past the horizon is a duplicate, never a payment
   // left for a manual credit, which would pay it twice
   const taken = acc0.payments ?? [];
   if (taken.some((r) => bytesEqual(r.hash, p.hash))) return refuse("duplicate");
   if (p.settledAt + capSeconds <= now) return refuse("payment-horizon");
-  const e = book.versions.find((v) => v.id === p.version);
   const mappable = e !== undefined && e.hourly && e.priceMsat !== 0n;
   if (mappable && received < p.msat) return refuse("received");
   // the hashes kept: those whose settled_at + 400 d (capSeconds ≤ MAX_CAP_SECONDS) lies ahead of now, and this payment's
@@ -318,7 +321,6 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       error: new Snp07Error("unmappable"),
     };
   }
-  if (typeof e.priceMsat !== "bigint" || e.priceMsat < 0n || e.priceMsat > U64) return overflow(); // a price no Prepaid can carry
   const excess: Held | undefined = x > 0n ? { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: x >= e.priceMsat, whole: false } : undefined;
   const withExcess = (o: CreditOutcome): CreditOutcome => (excess && !o.error ? { ...o, excess } : o);
   const whole = (reason: number, by?: Version): CreditOutcome =>

@@ -460,10 +460,9 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
     expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost", "extra"])), wvs))).toBe("report");
     const r = snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost"])), wvs);
     expect([r.claims.map((x) => x.chain), r.unknown.map((x) => [x.chain, x.claim])]).toEqual([[c0], [[c1, "lost"]]]);
-    const counter = new snp07.ReportCounter();
+    const j = snp07.judge([r]);
     // the unknown claim is not counted; the known withheld one is over an accepted, delivered answer: did not land
-    expect(counter.add(r)).toBe(0);
-    expect([counter.against(r.announcer), counter.count(r.announcer, "not-landed")]).toEqual([0, 1]);
+    expect([snp07.against(j, r.announcer), snp07.countStanding(j, r.announcer, "not-landed")]).toEqual([0, 1]);
     expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "lost"], ["claim", c1, "stolen"])), wvs))).toBe("claim-version");
     expect(snp07.isUnknownVersion((() => {
       try {

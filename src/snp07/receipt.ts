@@ -16,10 +16,21 @@ import { type BlockReportMsg, type ChainHeader, type ChainResult, type ReceiptBo
 import { ProtoJsonError, fromProtoJson, toProtoJson } from "./protojson.js";
 import { disproves, rerun } from "./falserefusal.js";
 import { MAX_SUBMISSION } from "./block.js";
-import { reasonKnown } from "./refusal.js";
 import type { Msg } from "./wire.js";
 import { MAX_AUX_ENTRIES, displayHex } from "./template.js";
 import type { ChainBlock } from "./block.js";
+
+/**
+ * The v1 receipt reason list (SNP-07 §Receipts, P3F6-7): frozen and apart from the display list — a reason appended
+ * to the display list never widens what a `snp07-receipt-v1` receipt may carry; a new one comes with a new receipt
+ * tag.
+ */
+const RECEIPT_V1_REASONS: readonly string[] = Object.freeze(["aux-root-mismatch", "not-delivered", "untracked", "node-rejected", "block-malformed", "coinbase-mismatch"]);
+
+/** Whether `r` may stand in a `snp07-receipt-v1` ChainResult: "" or a v1 receipt reason. */
+function receiptV1Reason(r: string): boolean {
+  return r === "" || RECEIPT_V1_REASONS.includes(r);
+}
 
 /** The domain tag that opens a receipt's canonical encoding. */
 export const RECEIPT_TAG = "snp07-receipt-v1";
@@ -65,10 +76,10 @@ const cmpBytes = (a: Uint8Array, b: Uint8Array) => {
  */
 export function receiptBytes(b: ReceiptBody | undefined): Uint8Array {
   if (!b || hasUnknown(b)) throw new Snp07Error("receipt-shape");
-  // a state not of v1 (0–6) or a reason neither empty nor a v1 code has no v1 encoding either (P3F5-9): a value a
-  // feature adds comes under a new tag, never inside a v1 receipt
+  // a state not of v1 (the literal 0–6) or a reason neither empty nor a frozen v1 receipt reason has no v1 encoding
+  // either (P3F5-9, P3F6-7): a value a feature adds comes under a new tag, never inside a v1 receipt
   for (const c of b.chains)
-    if (!c || hasUnknown(c) || !Number.isInteger(c.state) || c.state < State.UNSPECIFIED || c.state > State.ORPHANED || !reasonKnown(c.reason))
+    if (!c || hasUnknown(c) || !Number.isInteger(c.state) || c.state < 0 || c.state > 6 || !receiptV1Reason(c.reason))
       throw new Snp07Error("receipt-shape");
   const inst = utf8(b.instanceId);
   if (inst.length > MAX_INSTANCE_ID) throw new Snp07Error("receipt-shape");
@@ -264,7 +275,8 @@ const knownClaim = (c: unknown): c is Claim => c === "withheld" || c === "late" 
 
 /**
  * How much later, in ms, a report's `later_receipt` must have been received than its receipt (SNP-07 §Block report,
- * P3F5-3): the resubmit rule's 5 s, after which an NSP that has the block has delivered it.
+ * P3F5-3): the resubmit rule's 5 s, after which the server that held the block (the same `instance_id` and
+ * `receipt_pubkey`, P3F6-3) has delivered it.
  */
 export const LATER_RECEIPT_GAP = 5000;
 
@@ -302,6 +314,29 @@ export type MainChainView = (chain: ChainId, block: Uint8Array) => Landed;
 export type Standing = "accusation" | "landed" | "not-landed" | "unconfirmed" | "unverified";
 
 /**
+ * The display texts of the standings: SNP-07 §Block report's one standing-text table (P3F6-3), the only texts a reader
+ * shows for a claim — the vectors carry them, so every SDK shows the same words.
+ */
+export const STANDING_TEXT = Object.freeze({
+  /** accusation, false-refusal */
+  falseRefusal: "refused a valid block",
+  /** accusation, withheld */
+  withheld: "received it and never sent it",
+  /** accusation, late */
+  late: "sent it too late",
+  /** landed */
+  landed: "the block is in the main chain",
+  /** not-landed over an accepted answer */
+  accepted: "accepted, did not land",
+  /** not-landed over a pending answer said delivered */
+  saidDelivered: "said delivered, did not land",
+  /** unconfirmed */
+  unconfirmed: "pending once, not confirmed by a second receipt",
+  /** unverified */
+  unverified: "not yet seen out of the main chain",
+} as const);
+
+/**
  * Judges a valid known claim under the reader's main-chain view (SNP-07 §Block report, Counting; P3F5-2, P3F5-3), the
  * first that applies: a false-refusal is an `accusation` (its evidence is the re-run, not the chain); a withheld or
  * late claim is `landed` when the view holds the block; `not-landed` unless the receipt answered pending and not
@@ -319,41 +354,37 @@ export function standing(c: Pick<ReportClaim, "chain" | "block" | "claim" | "sta
 }
 
 /**
- * The one text a reader displays for a claim's standing (SNP-07 §Block report, Counting; P3F5-8): `not-landed` by
- * the receipt's answer, an `accusation` by its claim.
+ * The one text a reader displays for a claim's standing: the row of SNP-07's standing-text table ({@link STANDING_TEXT},
+ * P3F6-3) — by the claim for an `accusation`, by the receipt's answer for `not-landed`.
  */
-export function standingText(c: Pick<ReportClaim, "claim" | "delivered">, s: Standing): string {
+export function standingText(c: Pick<ReportClaim, "claim" | "state">, s: Standing): string {
   switch (s) {
     case "accusation":
-      return c.claim === "false-refusal" ? "refused a valid block" : c.claim === "late" ? "sent it too late" : "received it and never sent it";
+      return c.claim === "false-refusal" ? STANDING_TEXT.falseRefusal : c.claim === "late" ? STANDING_TEXT.late : STANDING_TEXT.withheld;
     case "landed":
-      return "the block is in the main chain";
+      return STANDING_TEXT.landed;
     case "not-landed":
-      return c.delivered ? "said delivered, did not land" : "accepted, did not land";
+      return c.state === State.ACCEPTED ? STANDING_TEXT.accepted : STANDING_TEXT.saidDelivered;
     case "unconfirmed":
-      return "pending once, not shown undelivered 5 s later";
-    case "unverified":
-      return "not yet seen out of the main chain";
+      return STANDING_TEXT.unconfirmed;
+    default:
+      return STANDING_TEXT.unverified;
   }
 }
 
-/** The order a counter keeps per block: the strongest standing a reader met wins, so counts never depend on report order. */
+/** The order of the standings of one block: {@link judge} keeps the strongest. */
 const STANDING_RANK: Readonly<Record<Standing, number>> = { landed: 1, "not-landed": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
 
 /**
- * Whether, before a client publishes, a withheld or late claim over the receipt's answer for `chain` can count as an
- * accusation (SNP-07 §Block report, Publish report; P3F5-8): the answer pending, not delivered, no reason, and a later
- * receipt (`undefined`: none) answering it so too. A client SHOULD warn the miner when it cannot — the claim is then
- * shown "did not land" or "unconfirmed", never counted — and SHOULD NOT offer it as an accusation. A false-refusal
- * claim always can (its backing is the re-run).
+ * {@link judge} on the single report a client is about to publish (SNP-07 §Block report, Publish report; P3F6-3): the
+ * report verified as every reader verifies it ({@link verifyBlockReport} — an invalid report throws its error, never
+ * "will count"), then each claim's standing and text under the client's own view (`undefined`: unknown). A client
+ * SHOULD tell the miner the standing and text of each claim that is not an accusation (unverified: one once the block
+ * is two deep out of the main chain) — it is shown, never counted — and SHOULD NOT offer it as an accusation. The
+ * client signs the report first (any key; the submitter's names the miner): judging it costs nothing to publish.
  */
-export function willCount(receipt: SubmitReceipt, later: SubmitReceipt | undefined, chain: ChainId, claim: Claim): boolean {
-  if (claim === "false-refusal") return true;
-  const held = (r: SubmitReceipt) => {
-    const c = (r.body?.chains ?? []).find((x) => x.chain === chain);
-    return c !== undefined && c.state === State.PENDING && !c.delivered && c.reason === "";
-  };
-  return later !== undefined && held(receipt) && held(later);
+export function willCount(ev: NostrEvent, versions: readonly AnnouncedVersion[], reg?: ChainRegistry, view?: MainChainView): Judgement {
+  return judge([verifyBlockReport(ev, versions, reg)], view);
 }
 
 /** A claim of a newer version a valid report carries beside its known ones: shown, never counted, its backing not judged. */
@@ -368,8 +399,8 @@ export interface UnknownClaim {
 }
 
 /**
- * A block report the receipt does not back (`report`, why `report-claim`): withheld on an answer other than pending
- * or accepted with no reason at the NSP's tip + 1, late on a refused chain or a block not at the tip, a
+ * A block report the receipt does not back (`report`, why `report-claim`): withheld or late on an answer other than
+ * pending or accepted with no reason at the NSP's tip + 1 (P3F6-3: late is backed exactly like withheld), a
  * false-refusal claim on a chain not refused or whose refusal the report's evidence does not disprove.
  */
 export class ReportClaimError extends ReportError {
@@ -453,23 +484,21 @@ export function refusalReason(r: string): boolean {
 }
 
 /**
- * Whether the receipt's answer for one chain backs a claim: withheld only on a chain answered pending (delivered or
- * not) or accepted, with no reason, at the NSP's tip + 1 (P3F3-2) — a stale, rejected, orphaned or matured answer, or
- * a block already behind the NSP's tip, shows the block lost or too late; late only on a chain not refused whose block
- * was at the NSP's tip + 1 when the request arrived; false-refusal only on a refused chain, whose disproof is checked
- * after the signatures ({@link refusalDisproved}).
+ * Whether the receipt's answer for one chain backs a claim: withheld and late alike (P3F6-3) only on a chain answered
+ * pending (delivered or not) or accepted, with no reason, at the NSP's tip + 1 (P3F3-2) — a stale, rejected, orphaned
+ * or matured answer, a reason, or a block already behind the NSP's tip shows the block lost or too late on its own;
+ * false-refusal only on a refused chain, whose disproof is checked after the signatures ({@link refusalDisproved}).
  */
 function backs(c: ChainResult, claim: Claim): boolean {
   const onTip = c.tipHeight < c.height && c.height === c.tipHeight + 1n;
-  if (claim === "withheld") return (c.state === State.PENDING || c.state === State.ACCEPTED) && c.reason === "" && onTip;
-  if (claim === "late") return !refusalReason(c.reason) && onTip;
+  if (claim === "withheld" || claim === "late") return (c.state === State.PENDING || c.state === State.ACCEPTED) && c.reason === "" && onTip;
   return refusalReason(c.reason);
 }
 
 /** The most aux headers, and receipt chains, a block report's content holds (SNP-07 §Block report, P3F4-8). */
 export const MAX_REPORT_CHAINS = 255;
-/** The most hashes in any branch of a block report's template (P3F4-8). */
-export const MAX_REPORT_BRANCH = 32;
+/** The most hashes in any branch of a block report's template (P3F4-8, P3R6-COR-06): a template's own bound. */
+export const MAX_REPORT_BRANCH = 30;
 
 const REPORT_LIMITS: ReadonlyMap<string, number> = new Map([
   ["sharenote.snp07.v1.BlockReport.aux", MAX_REPORT_CHAINS],
@@ -523,13 +552,17 @@ function signedPath(path: string): boolean {
 }
 
 /**
- * Whether `later` is a receipt of the same submission as `first`, received at least {@link LATER_RECEIPT_GAP} later
- * (SNP-07 §Block report, P3F5-3): the same announcer, group, submitter, template and submission digests. Another
- * endpoint of the group may have signed it (the resubmit rule goes to each of them).
+ * Whether `later` is the same server's receipt of the same submission as `first`, received at least
+ * {@link LATER_RECEIPT_GAP} later (SNP-07 §Block report, P3F5-3, P3F6-3): the same `instance_id` and `receipt_pubkey`
+ * — the server that held the block, a joined duplicate or its stored verdict, never another endpoint that got the
+ * block fresh or another clock — and the same announcer, group, submitter, template and submission digests. A cheap
+ * check, made before any key lookup.
  */
 function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
   return (
     later !== undefined &&
+    first.instanceId === later.instanceId &&
+    bytesEqual(first.receiptPubkey, later.receiptPubkey) &&
     bytesEqual(first.announcer, later.announcer) &&
     first.group === later.group &&
     bytesEqual(first.submitter, later.submitter) &&
@@ -575,8 +608,8 @@ export function isUnknownVersion(err: unknown): boolean {
  *   work meeting its bits; and each aux chain of the receipt carrying its header and an AuxPoW proof whose parent
  *   header is the report's parent, linking the aux block to it, the parent's work meeting the aux header's bits.
  *
- * Readers count reports by distinct (announcer, chain, block) — {@link ReportCounter} — never by event or receipt:
- * anyone can re-sign a published report, and one block resubmitted earns many receipts. Throws {@link ReportError},
+ * Readers count reports by distinct (announcer, chain, block) — {@link judge} — never by event or receipt: anyone
+ * can re-sign a published report, and one block resubmitted earns many receipts. Throws {@link ReportError},
  * its `why` the stable code (`receipt-*`, `claim-version`, `report-claim`, `report`); {@link isUnknownVersion} tells
  * one of a newer version.
  */
@@ -629,7 +662,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
   for (const [chain] of [...sorted, ...unknownSorted]) if (!results.has(chain)) bad(`a claim on ${chain}, not a chain of the receipt`);
   for (const [chain, claim] of sorted) if (!backs(results.get(chain)!, claim)) throw new ReportClaimError(`${claim} ${chain}`);
   const later = rep.laterReceipt;
-  if (later && !laterOf(b, later.body)) bad("later_receipt is not the same submission received at least 5 s later");
+  if (later && !laterOf(b, later.body)) bad("later_receipt is not the same server's receipt of the submission at least 5 s later");
   // The receipts: each key listed, then each signature; then the event's.
   for (const x of later ? [r, later] : [r]) {
     try {
@@ -717,46 +750,71 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
 }
 
 /**
- * Counts valid block reports against NSPs by distinct (announcer, chain, block), never by event or receipt (SNP-07
- * §Block report): the same receipt re-published under other keys counts once, and so do the many receipts one block
- * earns by resubmission, a joined duplicate or another endpoint. Each block keeps the strongest standing any of its
- * claims has ({@link standing}) under the reader's main-chain view, so the counts never depend on the order the
- * reports were met: only accusations count ({@link against}); the others are tallied apart ({@link count}) and shown,
- * never counted (P3F4-3, P3F5-2, P3F5-3). A reader whose view changes adds the reports again.
+ * One distinct reported block — (announcer, chain, block), what readers count by — with the strongest standing any
+ * valid known claim on it has under the reader's view, the claim giving it (the evidence shown: among claims of that
+ * standing the lowest receipt digest, then the lowest claim value) and that claim's text.
  */
-export class ReportCounter {
-  private readonly seen = new Map<string, Standing>();
-  private readonly by = new Map<string, Map<Standing, number>>();
+export interface JudgedBlock {
+  readonly announcer: Uint8Array;
+  readonly claim: ReportClaim;
+  readonly receiptDigest: Uint8Array;
+  readonly standing: Standing;
+  readonly text: string;
+}
 
-  /** Judges `r`'s claims under `view` and returns how many new accusations it added. */
-  add(r: VerifiedReport, view?: MainChainView): number {
-    let n = 0;
-    const a = toHex(r.announcer);
-    let tally = this.by.get(a);
-    if (!tally) {
-      tally = new Map();
-      this.by.set(a, tally);
+/**
+ * What a reader shows of a set of valid block reports under one chain view: one {@link JudgedBlock} per distinct
+ * (announcer, chain, block), sorted by announcer, chain and block.
+ */
+export type Judgement = readonly JudgedBlock[];
+
+/**
+ * Judges valid block reports under the reader's main-chain view (SNP-07 §Block report, Counting; P3F6-3): a pure
+ * function of the reports and the view, so the order the reports were met never matters, and a reader whose view
+ * changes — a block two deep, a reorg landing an accused block — calls it again with the new view: an accusation is
+ * taken back as the view says landed, an unverified block becomes landed or an accusation. Counted by distinct
+ * (announcer, chain, block), never by event or receipt: the same receipt re-published under other keys, and the many
+ * receipts one block earns by resubmission, give one block. Only accusations count ({@link against}); the others are
+ * tallied apart ({@link countStanding}) and shown, never counted (P3F4-3, P3F5-2, P3F5-3). Claims of a newer version
+ * (`VerifiedReport.unknown`) are not judged.
+ */
+export function judge(reports: readonly VerifiedReport[], view?: MainChainView): Judgement {
+  const best = new Map<string, JudgedBlock>();
+  for (const r of reports) {
+    for (const cl of r.claims) {
+      const k = `${toHex(r.announcer)}|${cl.chain}|${toHex(cl.block)}`;
+      const st = standing(cl, view);
+      const j: JudgedBlock = { announcer: r.announcer, claim: cl, receiptDigest: r.receiptDigest, standing: st, text: standingText(cl, st) };
+      const was = best.get(k);
+      if (was !== undefined && !stronger(j, was)) continue;
+      best.set(k, j);
     }
-    for (const c of r.claims) {
-      const k = `${a}|${toHex(c.block)}|${c.chain}`;
-      const st = standing(c, view);
-      const was = this.seen.get(k);
-      if (was !== undefined && STANDING_RANK[was] >= STANDING_RANK[st]) continue;
-      if (was !== undefined) tally.set(was, tally.get(was)! - 1);
-      this.seen.set(k, st);
-      tally.set(st, (tally.get(st) ?? 0) + 1);
-      if (st === "accusation") n++;
-    }
-    return n;
   }
+  return [...best.values()].sort((x, y) => cmpBytes(x.announcer, y.announcer) || cmpBytes(utf8(x.claim.chain), utf8(y.claim.chain)) || cmpBytes(x.claim.block, y.claim.block));
+}
 
-  /** The number of distinct accused blocks counted against `announcer`. */
-  against(announcer: Uint8Array): number {
-    return this.count(announcer, "accusation");
-  }
+/**
+ * Whether `j` is the evidence shown over `was` for one block: the stronger standing, then the lower receipt digest,
+ * then the lower claim value — one answer whatever the order (then the answer and the later receipt, kept total).
+ */
+function stronger(j: JudgedBlock, was: JudgedBlock): boolean {
+  const a = STANDING_RANK[j.standing];
+  const b = STANDING_RANK[was.standing];
+  if (a !== b) return a > b;
+  const c = cmpBytes(j.receiptDigest, was.receiptDigest);
+  if (c !== 0) return c < 0;
+  if (j.claim.claim !== was.claim.claim) return j.claim.claim < was.claim.claim;
+  if (j.claim.state !== was.claim.state) return j.claim.state < was.claim.state;
+  if (j.claim.delivered !== was.claim.delivered) return !j.claim.delivered;
+  return j.claim.stillHeld && !was.claim.stillHeld;
+}
 
-  /** The number of distinct blocks reported against `announcer` whose strongest standing is `st`. */
-  count(announcer: Uint8Array, st: Standing): number {
-    return this.by.get(toHex(announcer))?.get(st) ?? 0;
-  }
+/** The number of distinct accused blocks a judgement counts against `announcer`. */
+export function against(j: Judgement, announcer: Uint8Array): number {
+  return countStanding(j, announcer, "accusation");
+}
+
+/** The number of distinct blocks reported against `announcer` whose strongest standing is `st`. */
+export function countStanding(j: Judgement, announcer: Uint8Array, st: Standing): number {
+  return j.filter((b) => bytesEqual(b.announcer, announcer) && b.standing === st).length;
 }

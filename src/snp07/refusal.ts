@@ -290,15 +290,27 @@ export function codeReaction(code: string): Reaction {
 export const REASON_NOT_DELIVERED = "not-delivered";
 export const REASON_UNTRACKED = "untracked";
 export const REASON_NODE_REJECTED = "node-rejected";
-/** The v1 reason list: the four reasons and the two signed refusal codes. */
-export const REASON_CODES: readonly string[] = Object.freeze(["aux-root-mismatch", REASON_NOT_DELIVERED, REASON_UNTRACKED, REASON_NODE_REJECTED, "block-malformed", "coinbase-mismatch"]);
+/**
+ * The reason list for display (SNP-07 §Verdicts): append-only — a reason a feature adds is appended here. It is NOT the
+ * v1 receipt list (receipt.ts, unexported), which is frozen (P3F6-7).
+ */
+const DISPLAY_REASONS: readonly string[] = ["aux-root-mismatch", REASON_NOT_DELIVERED, REASON_UNTRACKED, REASON_NODE_REJECTED, "block-malformed", "coinbase-mismatch"];
 
-/** Whether `r` is "" or a v1 reason code. */
-export function reasonKnown(r: string): boolean {
-  return r === "" || REASON_CODES.includes(r);
+/**
+ * A copy of the reason list for display (SNP-07 §Verdicts): the four reasons and the two signed refusal codes. A copy,
+ * so no importer changes what this package shows or accepts.
+ */
+export function reasonCodes(): string[] {
+  return [...DISPLAY_REASONS];
 }
 
-/** The reaction to a ChainResult or BlockState reason: a code outside {@link REASON_CODES} is shown as unknown, never as node text. */
+/** Whether `r` is "" or a code of the reason list for display. A v1 receipt is checked against its own frozen list. */
+export function reasonKnown(r: string): boolean {
+  return r === "" || DISPLAY_REASONS.includes(r);
+}
+
+
+/** The reaction to a ChainResult or BlockState reason: a code outside {@link reasonCodes} is shown as unknown, never as node text. */
 export function blockReasonReaction(reason: string): Reaction {
   return reasonKnown(reason) ? "accept" : "show-unknown";
 }

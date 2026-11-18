@@ -98,7 +98,7 @@ describe("parity CLI over the vectors", () => {
         expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
         n++;
       });
-    expect(n).toBe(613);
+    expect(n).toBe(644);
   });
 
   it("snp09: payments and the header", () => {

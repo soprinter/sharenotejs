@@ -44,6 +44,11 @@ const big = (s) => {
   return BigInt(s);
 };
 
+/** A judge_payouts / judge_ln_payouts case's zaps (P3F6-4), in the order the file lists them (the judgement ignores it). */
+function payoutZaps(c) {
+  return (c.zaps ?? []).map((z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] }));
+}
+
 function mustOffer(e) {
   const r = snp04.validateOffer(ev(e), REG);
   if (!r.ok) throw new Error(`invalid offer: ${r.rule}`);
@@ -149,6 +154,10 @@ async function outcome(c) {
       const p = snp03.parseProvider(ev(c.event));
       return p.ok ? { valid: true, zap: snp03.providerZap(p.value)?.address ?? null } : { valid: false, zap: null };
     }
+    case "public_addr": {
+      if (!snp03.parseIpAddr(c.ip ?? "")) throw new Error(`not an IP address: ${JSON.stringify(c.ip)}`);
+      return { public: snp03.publicAddr(c.ip) };
+    }
     case "pay": {
       const p = snp03.parsePay(ev(c.event));
       return p.ok ? { valid: true, lightning: snp03.lightningDestination(p.value)?.destination ?? null } : { valid: false, lightning: null };
@@ -252,7 +261,7 @@ async function outcome(c) {
         throw e;
       }
     }
-    case "check_payout": {
+    case "judge_payouts": {
       const receipts = c.receipts ?? {};
       const ledger = {
         issuer: () => c.issuer ?? "",
@@ -260,34 +269,27 @@ async function outcome(c) {
         allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
         receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
         owed: (s) => (s.pot ? big(c.pot_owed) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + big(v) : sum), 0n)),
-        paid: (s) => (c.paid ?? []).some((p) => !s.pot && p >= s.from && p <= s.to),
       };
-      try {
-        const po = snp05.checkPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
-        return { ok: true, spans: po.spans.map((s) => [s.pot, s.from, s.to]), refused: po.refused.map((r) => [r.index, r.reason]), paid_msat: snp05.paidMsat(ledger, po.spans).toString() };
-      } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, spans: null, refused: null, paid_msat: "0" };
-        throw e;
-      }
+      const vs = snp05.judgePayouts(payoutZaps(c), ledger);
+      return {
+        verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
+      };
     }
-    case "ln_payout": {
-      // ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed; ln_paid the (offer, start)
-      // already paid by the issuer's zaps
+    case "judge_ln_payouts": {
+      // ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed
       const ledger = {
         issuer: () => c.issuer ?? "",
         owed: (offer, start) => {
           const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
           return o && { end: Number(o[2]), msat: big(String(o[3])) };
         },
-        paid: (offer, start) => (c.ln_paid ?? []).some((p) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
       };
-      try {
-        const lp = snp05.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", ledger);
-        return { ok: true, periods: lp.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: lp.refused.map((r) => [r.index, r.reason]), paid_msat: snp05.lnPaidMsat(lp.periods).toString() };
-      } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, periods: null, refused: null, paid_msat: "0" };
-        throw e;
-      }
+      const vs = snp05.judgeLnPayouts(payoutZaps(c), c.guest ?? "", ledger);
+      return {
+        verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
+      };
     }
     case "pot_audit": {
       const o = mustOffer(c.offer);

@@ -3,7 +3,7 @@
  * for a per_note offer one series of parts per period (period, part, final, cap_applied) — their malformed rules,
  * the audits with every finding, equivocation, and the payments: every payment is a NIP-57 zap whose request has one
  * canonical serialization, paid only against an invoice that matches it exactly and counted only once the payee's
- * own wallet confirms it; a payout names what it settles (settles tags). No message carries an invoice.
+ * own wallet confirms it; a payout names what it settles (settles tags; judgePayouts, judgeLnPayouts). No message carries an invoice.
  *
  * @module
  */

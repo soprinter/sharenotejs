@@ -101,6 +101,11 @@ export interface ZapRequest {
    * a zap request that pays an order or access; a payout's is the issuer's (SNP-05 §Settling).
    */
   readonly signer?: string;
+  /**
+   * The zap request's event id (set by {@link parseZapRequest}; ignored when building one): with `createdAt` it orders
+   * a payee's payout zaps (`zapBefore`, P3F6-4).
+   */
+  readonly id?: string;
   /** The payee's key (for a bare Lightning address, its server's nostrPubkey). */
   readonly payee: string;
   readonly amountMsat: bigint;
@@ -161,6 +166,7 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
     ok: true,
     zap: {
       signer: e.pubkey,
+      id: e.id,
       payee: ps[0]![1]!,
       amountMsat: BigInt(as[0]![1]!),
       relays: rs[0]!.slice(1),

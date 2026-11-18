@@ -197,7 +197,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   const issuer = "a".repeat(64);
   const payee = "b".repeat(64);
   const id = (n: number) => n.toString(16).padStart(64, "0");
-  const ledger = (owed: Record<number, bigint>, paid: number[] = []): S.Ledger => ({
+  const ledger = (owed: Record<number, bigint>): S.Ledger => ({
     issuer: () => issuer,
     payee: () => payee,
     allFinal: () => true,
@@ -206,28 +206,28 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
       return n >= 1 && n <= 30 ? { offer: "o", pot: false, period: n, final: true } : undefined;
     },
     owed: (s) => Object.entries(owed).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + v : sum), 0n),
-    paid: (s) => paid.some((p) => p >= s.from && p <= s.to),
   });
-  const zap = (amount: bigint, tags: string[][]) => ({ signer: issuer, amountMsat: amount, tags: [["payee", payee], ...tags] });
+  const zap = (amount: bigint, tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: issuer, amountMsat: amount, tags: [["payee", payee], ...tags] });
+  const one = (z: S.PayoutZap, l: S.Ledger) => S.judgePayouts([z], l)[0]!;
 
   it("one range over 30 periods: <paid> is its msat once, never 30 times", () => {
     const owed = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [i + 1, 100n]));
-    const l = ledger(owed);
-    const po = S.checkPayout(zap(3000n, [["settles", id(1), "3000", id(30)]]), l);
-    expect(S.paidMsat(l, po.spans)).toBe(3000n);
+    expect(one(zap(3000n, [["settles", id(1), "3000", id(30)]]), ledger(owed)).paidMsat).toBe(3000n);
   });
 
   it("a range 1 msat short settles none of its periods; singles and a range sum each tag once", () => {
     const l = ledger({ 1: 100n, 2: 100n, 3: 100n, 5: 7n });
-    const short = S.checkPayout(zap(299n, [["settles", id(1), "299", id(3)]]), l);
-    expect([short.spans, short.refused, S.paidMsat(l, short.spans)]).toEqual([[], [{ index: 0, reason: "amount" }], 0n]);
-    const po = S.checkPayout(zap(307n, [["settles", id(5), "7"], ["settles", id(1), "300", id(3)]]), l);
-    expect(S.paidMsat(l, po.spans)).toBe(307n);
+    const short = one(zap(299n, [["settles", id(1), "299", id(3)]]), l);
+    expect([short.spans, short.refused, short.paidMsat]).toEqual([[], [{ index: 0, reason: "amount" }], 0n]);
+    expect(one(zap(307n, [["settles", id(5), "7"], ["settles", id(1), "300", id(3)]]), l).paidMsat).toBe(307n);
   });
 
   it("ln: the period tags' msat, each once", () => {
-    expect(S.lnPaidMsat([{ offer: "o", start: 1, end: 2, msat: 5n }, { offer: "o", start: 2, end: 3, msat: 7n }] as Any)).toBe(12n);
-    expect(S.lnPaidMsat([])).toBe(0n);
+    const l: S.LnLedger = { issuer: () => issuer, owed: (_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined) };
+    const off = "ab".repeat(32);
+    const z = { ...S.lnGuestPayout("g@example.com", [{ offer: off, start: 1, end: 2, msat: 5n }, { offer: off, start: 2, end: 3, msat: 7n }]), signer: issuer, id: id(1), createdAt: 1 };
+    expect(S.judgeLnPayouts([z], "g@example.com", l)[0]!.paidMsat).toBe(12n);
+    expect(S.judgeLnPayouts([{ ...z, signer: payee }], "g@example.com", l)[0]!.paidMsat).toBe(0n); // refused whole: nothing
   });
 });
 
@@ -433,11 +433,13 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
     expect(whyOf(() => snp07.verifyBlockReport(forged(resign(fev, JSON.stringify(c))), fvs))).toBe("report");
   });
 
-  it("at the caps: 255 aux headers and a 32-hash branch pass the cheap check (refused later, never by the cap)", () => {
+  it("at the caps: 255 aux headers and a 30-hash branch pass the cheap check (refused later, never by the cap); 31 is refused (P3R6-COR-06)", () => {
     const c = JSON.parse(fev.content);
     c.aux = Array.from({ length: 255 }, () => ({}));
-    c.template.coinbase_branch = Array.from({ length: 32 }, () => "");
+    c.template.coinbase_branch = Array.from({ length: 30 }, () => "");
     expect(() => snp07.decodeReportContent(JSON.stringify(c))).not.toThrow();
+    c.template.coinbase_branch.push("");
+    expect(() => snp07.decodeReportContent(JSON.stringify(c))).toThrow(/at most 30/);
   });
 
   it("E-SNP07-106: a 32 760-entry aux list is refused in under 30 ms (median of 7)", () => {
@@ -482,10 +484,10 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
     const an = fixedHex(C.input.against, 32);
     fc.assert(
       fc.property(fc.shuffledSubarray(reports, { minLength: reports.length, maxLength: reports.length }), fc.array(fc.nat(reports.length - 1), { maxLength: 4 }), (order, dups) => {
-        const counter = new snp07.ReportCounter();
-        let added = 0;
-        for (const r of [...order, ...dups.map((i) => reports[i]!)]) added += counter.add(r, view);
-        expect([counter.against(an), counter.count(an, "not-landed"), added]).toEqual([C.expect.against, C.expect.not_landed, C.expect.against]);
+        // judge is pure (P3F6-3): any order, any duplicates, one judgement
+        const j = snp07.judge([...order, ...dups.map((i) => reports[i]!)], view);
+        expect([snp07.against(j, an), snp07.countStanding(j, an, "not-landed")]).toEqual([C.expect.against, C.expect.not_landed]);
+        expect(j).toEqual(snp07.judge(reports, view));
       }),
       { numRuns: 200 },
     );

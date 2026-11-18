@@ -134,7 +134,7 @@ function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[], view?: snp0
         claim_backed: true,
         // each claim with the receipt's answer for its chain, whether the later receipt still holds it, and its standing
         // under the reader's chain view (P3F4-3, P3F5-2/3)
-        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view) })),
+        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view), text: snp07.standingText(c, snp07.standing(c, view)) })),
         unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
         receipt_digest: toHex(r.receiptDigest),
         author_is_submitter: r.authorIsSubmitter,
@@ -213,14 +213,18 @@ describe("snp07 vectors through the source", () => {
         expect(reportOutcome(c.input.event, vs, view)[0], c.case).toEqual(c.expect);
         continue;
       }
-      const counter = new snp07.ReportCounter();
-      const counted = c.input.events.map((ev: NostrEvent) => {
+      const reps: snp07.VerifiedReport[] = [];
+      const valid = c.input.events.map((ev: NostrEvent) => {
         const r = reportOutcome(ev, vs, view)[1];
-        return r ? counter.add(r, view) : 0;
+        if (r) reps.push(r);
+        return r !== undefined;
       });
+      const j = snp07.judge(reps, view); // pure: re-run whenever the view changes (P3F6-3)
+      expect(snp07.judge([...reps].reverse(), view), c.case).toEqual(j); // order-free
       const an = fixedHex(c.input.against, 32);
-      const n = (st: snp07.Standing) => counter.count(an, st);
-      expect({ counted, against: counter.against(an), not_landed: n("not-landed"), unconfirmed: n("unconfirmed"), unverified: n("unverified"), landed: n("landed") }, c.case).toEqual(c.expect);
+      const n = (st: snp07.Standing) => snp07.countStanding(j, an, st);
+      const blocks = j.map((b) => ({ announcer: toHex(b.announcer), chain: b.claim.chain, block: toHex(b.claim.block), claim: b.claim.claim, receipt_digest: toHex(b.receiptDigest), standing: b.standing, text: b.text }));
+      expect({ valid, blocks, against: snp07.against(j, an), not_landed: n("not-landed"), unconfirmed: n("unconfirmed"), unverified: n("unverified"), landed: n("landed") }, c.case).toEqual(c.expect);
     }
     for (const c of V.adjust) {
       let got: Any;

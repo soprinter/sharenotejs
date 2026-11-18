@@ -63,7 +63,7 @@ export function readAuthHeader(v: string): NostrEvent | undefined {
 }
 
 /** The `why` values of auth-invalid. */
-export type Why = "header" | "clock-skew" | "payload-mismatch" | "bad-sig" | "url" | "method";
+export type Why = "header" | "shape" | "clock-skew" | "payload-mismatch" | "bad-sig" | "url" | "method";
 
 // ---------------------------------------------------------------------------------------------- replay guard
 
@@ -256,9 +256,30 @@ function lowerHex64(s: string): boolean {
 }
 
 /**
+ * Whether a readable event has the shape of a call's NIP-98 event (SNP-07 §Auth, P3F6-6): kind 27235 and exactly one
+ * `u` and exactly one `method` tag, each with a value. A repeated tag is refused, never read first-wins, so every
+ * reader checks the one `u` and `method` the signer wrote. Checked before the signature.
+ */
+function authShape(e: NostrEvent): boolean {
+  if (e.kind !== KIND_HTTP_AUTH || !Array.isArray(e.tags)) return false;
+  let u = 0;
+  let m = 0;
+  for (const t of e.tags) {
+    if (!Array.isArray(t) || t.length === 0) continue;
+    if (t[0] === "u" || t[0] === "method") {
+      if (t.length < 2) return false;
+      if (t[0] === "u") u++;
+      else m++;
+    }
+  }
+  return u === 1 && m === 1;
+}
+
+/**
  * Checks one call's auth event over the exact request bytes received and returns the client key, or the refusal:
- * auth-invalid (why: header for no event — no value, or one {@link readAuthHeader} does not read — clock-skew,
- * payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
+ * auth-invalid (why: header for no event — no value, or one {@link readAuthHeader} does not read — shape for a
+ * readable event of another kind or without exactly one `u` and one `method` tag, each with a value (P3F6-6), then
+ * clock-skew, payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
  * in Unix ms — or rate-limited when the key holds its quota of live ids, the replay memory is nearly full for a key
  * the NSP does not serve, or full. The checks run in the reference's order; the id is recorded (for
  * {@link REPLAY_MEMORY} seconds) only once every other check passed, so a forged event never takes a place.
@@ -273,6 +294,7 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   // no authorization value, or one readAuthHeader does not read: why header (P3F5-8, P3F5S7-5)
   if (typeof ev !== "object" || ev === null) return refuse("auth-invalid", "header");
   const e = ev as NostrEvent;
+  if (!authShape(e)) return refuse("auth-invalid", "shape");
   const createdAt = e.created_at;
   if (a.started !== 0 && typeof createdAt === "number" && createdAt < a.started && createdAt <= 2 ** 62) return refuse("auth-replayed");
   // 1. kind 27235 from a key in its one spelling; 2. the signature
@@ -280,21 +302,16 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   // 3. the window
   if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > MAX_UNIX || createdAt < now - AUTH_WINDOW || createdAt > now + AUTH_WINDOW) return refuse("auth-invalid", "clock-skew");
   // 4. the tags
-  let hasUrl = false;
-  let hasMethod = false;
   const payloads: string[] = [];
   const want = callUrl(a.endpointUrl, fullMethod);
   for (const t of e.tags) {
     if (t.length < 2) continue;
     if (t[0] === "u") {
-      hasUrl = true;
       if (t[1] !== want) return refuse("auth-invalid", "url");
     } else if (t[0] === "method") {
-      hasMethod = true;
       if (t[1] !== "POST") return refuse("auth-invalid", "method");
     } else if (t[0] === "payload") payloads.push(t[1]!);
   }
-  if (!hasUrl || !hasMethod) return refuse("auth-invalid", "bad-sig");
   // 5. the payload, over the exact bytes received
   if (payloads.length === 0) return refuse("auth-invalid", "payload-mismatch");
   const sum = payloadHash(received);
