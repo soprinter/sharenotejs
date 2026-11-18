@@ -6,9 +6,10 @@
  * @module
  */
 import { toHex } from "../bytes.js";
-import { type EventTemplate, type UnsignedEvent, eventId } from "../nostr.js";
+import { type EventTemplate, type UnsignedEvent, eventId, createdAtOutOfRange } from "../nostr.js";
 import { KIND_ORDER, type Order, type Reason, type Terms, isOverLimit, orderCap, parseOrder, parseService, rumorExpiration, validateOrder } from "./order.js";
-import { type Quote, invoiceExpiry, quoteTemplate } from "./quote.js";
+import { type Quote, quoteTemplate } from "./quote.js";
+import { type Settled, received } from "../snp05/zap.js";
 import { type OrderState, type Status, isFinal, statusTemplate } from "./status.js";
 
 /** How long a provider keeps a quoted or queued order after it is done or failed, at least: 30 days, in seconds. */
@@ -24,7 +25,7 @@ export interface ProviderConfig {
   readonly services: ReadonlyMap<string, Terms> | Readonly<Record<string, Terms>>;
   /** At most this many orders quoted or queued and not ended; one more is refused `busy`. Absent or 0: no bound. */
   readonly maxOpen?: number;
-  /** How long a quote stays payable, in seconds, at least 1: its expiration is `now + quoteTtl`, and the invoice must expire no later. */
+  /** How long a quote stays payable, in seconds, at least 1: its expiration is `now + quoteTtl`. */
   readonly quoteTtl: number;
   /** Where the order book keeps its entries; absent ⇒ a fresh {@link MemoryProviderStore}. */
   readonly store?: ProviderStore;
@@ -38,7 +39,7 @@ export type Action =
   | "repeat"
   /** Answer a `failed` status with the reason. */
   | "refuse"
-  /** Taken, a payment due: issue an invoice and answer with the quote. */
+  /** Taken, a payment due: price it and answer with the quote. */
   | "quote"
   /** Taken, nothing due: answer `queued`. */
   | "take";
@@ -49,7 +50,7 @@ export interface Decision {
   readonly reason?: Reason;
   readonly order?: Order;
   readonly cap?: { readonly amount: bigint; readonly unit: string };
-  /** For `quote`: the quote's expiration, `now + quoteTtl`; the invoice must expire no later (SNP-06 §Paying, step 1). */
+  /** For `quote`: the quote's expiration, `now + quoteTtl`. */
   readonly quoteExpiration?: number;
 }
 
@@ -62,7 +63,7 @@ function servicesMap(s: ProviderConfig["services"]): ReadonlyMap<string, Terms> 
  * holds an order with the rumor's id, `open` how many orders it has quoted or queued and not ended. It is pure.
  */
 export function decide(cfg: ProviderConfig, held: boolean, r: { kind: number; tags: string[][] }, now: number, open: number): Decision {
-  if (r.kind !== KIND_ORDER) return { action: "drop" };
+  if (r.kind !== KIND_ORDER || createdAtOutOfRange(r)) return { action: "drop" }; // created_at past 2^53 − 1: no answer
   if (held) return { action: "repeat" };
   const exp = rumorExpiration(r);
   if (exp === undefined || exp <= now) return { action: "drop" };
@@ -107,6 +108,12 @@ export interface Entry {
   /** When the quote was issued. */
   readonly quotedAt?: number;
   readonly paid: boolean;
+  /**
+   * Payments received for the order that do not take it — settled after its quote expired, a second one, or another
+   * amount — kept for the operator to refund, never silently (SNP-06 §Paying, step 5). An entry holding one is not
+   * forgotten until {@link OrderBook.refunded}.
+   */
+  readonly held?: readonly HeldPayment[];
   readonly notes: readonly string[];
   /** When it became done or failed. */
   readonly ended?: number;
@@ -145,22 +152,58 @@ export class MemoryProviderStore implements ProviderStore {
 }
 
 function copyEntry<T extends Entry>(e: T): T {
-  return { ...e, notes: [...e.notes] };
+  return { ...e, notes: [...e.notes], ...(e.held ? { held: e.held.map((h) => ({ ...h })) } : {}) };
+}
+
+/** What a received payment does to the order book (SNP-06 §Paying). */
+export type PaymentOutcome =
+  /** Not a payment the provider counts (not received by SNP-05 §Zaps, or naming no order in exactly one `e`): nothing changes. */
+  | "none"
+  /** The quote is paid — settled at or before its expiration — and the order queued. */
+  | "taken"
+  /** Settled after the quote's expiration: held for refund, the order not taken. */
+  | "late"
+  /** A payment for an order already paid, ended or never quoted: held for refund. */
+  | "second"
+  /** Naming the order with an amount other than its quote's: held for refund. */
+  | "amount"
+  /** Naming an order the provider does not hold: the caller holds it for refund. */
+  | "unknown";
+
+/** A payment kept for the operator to refund. */
+export interface HeldPayment {
+  readonly outcome: PaymentOutcome;
+  readonly amountMsat: bigint;
+  readonly settledAt: number;
+  /** The event id of the zap request it paid. */
+  readonly zapRequest: string;
 }
 
 type Held = { -readonly [K in keyof ProviderEntry]: ProviderEntry[K] } & { notes: string[] };
 
-/** Makes the invoice of a quote due for `d.order` (`d.cap` when the service prices it); `undefined` when none can be issued: the order is then not held, and the customer's resend tries again. */
-export type InvoiceIssuer = (d: Decision) => string | undefined | Promise<string | undefined>;
+/**
+ * Prices a quote due for `d.order`, in msat: positive, and at most the cap (`d.cap` in its unit) when the service
+ * prices the order's algorithm in sat or msat. `undefined` when none can be given: the order is then not held, and the
+ * customer's resend tries again.
+ */
+export type QuotePricer = (d: Decision) => bigint | undefined | Promise<bigint | undefined>;
+
+/** The cap of a decision in msat, when the service prices the order's algorithm in sat or msat. */
+function capMsat(d: Decision): bigint | undefined {
+  if (!d.cap) return undefined;
+  if (d.cap.unit === "sat") return d.cap.amount * 1000n;
+  if (d.cap.unit === "msat") return d.cap.amount;
+  return undefined;
+}
 
 /** An order quoted and not paid or ended. */
 const quoted = (e: Held): boolean => Boolean(e.quote) && !e.paid && e.state === undefined;
 
-/** An invoice issuer that threw, or an invoice not in BOLT11 form or expiring after its quote: nothing is sent and the order is not held. */
-export class IssueError extends Error {
+/** A pricer that threw, or a price that is not positive or above the announced cap (a provider MUST NOT ask more): nothing is sent and the order is not held. */
+export class PriceError extends Error {
   constructor(readonly cause: unknown) {
-    super(`snp06: issue an invoice: ${cause instanceof Error ? cause.message : String(cause)}`);
-    this.name = "IssueError";
+    super(`snp06: price the quote: ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "PriceError";
   }
 }
 
@@ -241,7 +284,7 @@ export class OrderBook {
 
   /**
    * The orders whose quote has expired unpaid at `now`, in arrival order. Nothing ends them: look up each one's payment
-   * (by its invoice's payment hash), then call {@link paid} with its settle time if one was found, else {@link unpaid}
+   * (in the wallet and among the zap receipts naming the order), then call {@link payment} with its settle time if one was found, else {@link unpaid}
    * (SNP-06 §Paying, step 4). Until then each stays quoted, counts as open and is answered with its quote.
    */
   expired(now: number): string[] {
@@ -257,25 +300,24 @@ export class OrderBook {
   }
 
   /**
-   * A received `kind:1724` rumor at `now`. When a quote is due, `issue` makes its invoice; the decision is taken again
-   * once it is issued, so concurrent calls never make a second order. An issuer that throws, or an invoice not in
-   * BOLT11 form or expiring after its quote, rejects with an {@link IssueError}: nothing is sent and the order is not
-   * held.
+   * A received `kind:1724` rumor at `now`. When a quote is due, `price` sets its amount in msat; the decision is
+   * taken again once it is priced, so concurrent calls never make a second order. A pricer that throws, or a price
+   * not positive or above the cap, rejects with a {@link PriceError}: nothing is sent and the order is not held.
    */
-  async receive(r: UnsignedEvent, now: number, issue: InvoiceIssuer): Promise<ProviderMessage[]> {
+  async receive(r: UnsignedEvent, now: number, price: QuotePricer): Promise<ProviderMessage[]> {
     const id = eventId(r);
     let d = decide(this.cfg, this.orders.has(id), r, now, this.open());
-    let invoice: string | undefined;
+    let amount: bigint | undefined;
     if (d.action === "quote") {
       try {
-        invoice = await issue(d);
+        amount = await price(d);
       } catch (cause) {
-        throw new IssueError(cause);
+        throw new PriceError(cause);
       }
-      if (invoice === undefined) return [];
-      const at = invoiceExpiry(invoice);
-      if (at === undefined || at > d.quoteExpiration!)
-        throw new IssueError(new Error("the invoice is not BOLT11 in form, or expires after its quote (SNP-06 §Paying, step 1)"));
+      if (amount === undefined) return [];
+      const ceiling = capMsat(d);
+      if (typeof amount !== "bigint" || amount <= 0n || (ceiling !== undefined && amount > ceiling))
+        throw new PriceError(new Error("the price is not positive, or above the announced cap"));
       d = decide(this.cfg, this.orders.has(id), r, now, this.open()); // the book may have changed meanwhile
     }
     const fresh = { id, customer: r.pubkey, expiration: rumorExpiration(r) ?? 0, taken: false, paid: false, notes: [] as string[] };
@@ -289,14 +331,14 @@ export class OrderBook {
       case "take":
         return [this.status(this.add({ ...fresh, order: d.order!, taken: true, state: "queued" }), now)];
       case "quote": {
-        const quote: Quote = { order: id, invoice: invoice!, expiration: d.quoteExpiration! };
+        const quote: Quote = { order: id, amountMsat: amount!, expiration: d.quoteExpiration! };
         return [this.latest(this.add({ ...fresh, order: d.order!, taken: true, quote, quotedAt: now }), now)];
       }
     }
   }
 
   /**
-   * A payment matched, at `now`, to the order's invoice (by its payment hash), settled at `settledAt`: one settled at
+   * A payment matched, at `now`, to the order's quote (a received zap naming it, {@link payment}), settled at `settledAt`: one settled at
    * or before the quote's expiration makes the order `queued`, even when `now` is past it (a restart, a lookup in
    * flight). A payment settled later, or for an order not quoted, already paid or ended, changes nothing (SNP-06
    * §Paying, step 3).
@@ -308,6 +350,42 @@ export class OrderBook {
     e.state = "queued";
     this.save(e);
     return [this.status(e, now)];
+  }
+
+  /**
+   * Applies, at `now`, a payment the provider's own wallet confirmed settled for zap request `zr` (SNP-06 §Paying,
+   * steps 3 and 5): it counts only when SNP-05 `received` holds and the request names one order in exactly one `e`. A
+   * payment of the quote's amount settled at or before the quote's expiration takes the order — even when matched
+   * after it — and queues it. A payment settled later, a second one, or one of another amount is held on the order
+   * for refund, never silently kept; one naming an order the provider does not hold is `unknown`, for the caller to
+   * hold. A zap receipt alone credits nothing.
+   */
+  payment(zr: unknown, s: Settled, now: number): { messages: ProviderMessage[]; outcome: PaymentOutcome } {
+    const z = received(zr, s);
+    const none = { messages: [], outcome: "none" as const };
+    if (!z.ok) return none;
+    const es = z.zap.tags.filter((t) => t[0] === "e");
+    const orderId = es.length === 1 ? (es[0]![1] ?? "") : "";
+    if (orderId === "") return none;
+    const e = this.orders.get(orderId);
+    if (!e) return { messages: [], outcome: "unknown" };
+    const hold = (outcome: PaymentOutcome) => {
+      e.held = [...(e.held ?? []), { outcome, amountMsat: z.zap.amountMsat, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id }];
+      this.save(e);
+      return { messages: [], outcome };
+    };
+    if (!quoted(e)) return hold("second");
+    if (z.zap.amountMsat !== e.quote!.amountMsat) return hold("amount");
+    if (s.settledAt > e.quote!.expiration) return hold("late");
+    return { messages: this.paid(orderId, s.settledAt, now), outcome: "taken" };
+  }
+
+  /** Clears the payments held on an order once its operator refunded them; the order may then be forgotten. */
+  refunded(id: string): void {
+    const e = this.orders.get(id);
+    if (!e?.held?.length) return;
+    delete e.held;
+    this.save(e);
   }
 
   /** A queued order starts being mined: `mining`. */
@@ -351,7 +429,7 @@ export class OrderBook {
     for (const [id, e] of this.orders) {
       const refusedGone = !e.taken && Math.min(e.expiration, e.ended! + KEEP_REFUSED) <= now;
       const takenGone = e.taken && e.expiration <= now && e.state !== undefined && isFinal(e.state) && e.ended! + KEEP <= now;
-      if (refusedGone || takenGone) {
+      if ((refusedGone || takenGone) && !(e.held && e.held.length > 0)) {
         this.orders.delete(id);
         this.store.delete(id);
       }

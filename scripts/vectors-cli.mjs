@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bytes, nostr, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
+import { isP3, p3File } from "./vectors-cli-p3.mjs";
 
 const { fromHex, toHex } = bytes;
 const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
@@ -42,7 +43,7 @@ function enc(v) {
 // ------------------------------------------------------------------------------------------------ snp01
 
 /** SNP-01 checks 1–5: the verdict, the deciding check (null when ATTRIBUTED) and H (hex when ATTRIBUTED). */
-function verdict(raw) {
+export function verdict(raw) {
   const v = snp01.verifyRecord(raw, REG);
   if (v.verdict === "ATTRIBUTED") return { verdict: v.verdict, check: null, H: toHex(v.hash) };
   return { verdict: v.verdict, check: v.check ?? null, H: null };
@@ -139,11 +140,11 @@ function providerOut(ev) {
   };
 }
 
-function nspOut(ev) {
+/** An NSP announcement parsed (NspTerms content) and the ids of the groups a v1 reader uses. */
+export function nspOut(ev) {
   const n = snp03.parseNsp(ev);
-  if (!n.ok) return { valid: false };
-  const x = n.value;
-  return { valid: true, address: snp03.address(ev), chains: [...x.chains], g: [...x.algorithms], url: x.url, fee: x.fee ?? null };
+  if (!n.ok) return { valid: false, address: null, usable: null };
+  return { valid: true, address: snp03.address(ev), usable: snp03.usableGroups(n.value, snp03.defaultReader()) };
 }
 
 function payOut(ev) {
@@ -204,21 +205,28 @@ function minDueOut(announcement, [amount, unit]) {
 
 // ------------------------------------------------------------------------------------------------ snp04
 
-function mustOffer(ev) {
+export function mustOffer(ev) {
   const r = snp04.validateOffer(ev, REG);
   if (!r.ok) throw new Error(`invalid offer: ${r.rule}`);
   return r.offer;
 }
 
 /** The answering checks: whether it answers, the failing check in the spec's words, and H. */
-function answer(o, record, event) {
+export function answer(o, record, event) {
   const a = snp04.answers(o, fromHex(record), event ?? undefined, REG);
   if (a.ok) return { answers: true, fails: null, H: toHex(a.note.hash) };
   return { answers: false, fails: snp04.answerFailureText(o, a.failure), H: null };
 }
 
 function snp04File(v) {
-  const o = mustOffer(v.offer);
+  const first = snp04.validateOffer(v.offer, REG);
+  if (!first.ok)
+    // the file's offers predate the pricing tag: not valid now (the current rules are in snp04-pricing.json)
+    return {
+      offer: { valid: false, rule: snp04.OFFER_RULE_TEXT[first.rule] },
+      ...Object.fromEntries(["invalid_offers", "offer_edges", "notes", "not_answering", "duplicate", "contributions", "split", "on_target", "via_events"].map((k) => [k, null])),
+    };
+  const o = first.offer;
   const offer = {
     valid: true,
     mode: snp04.rewardMode(o),
@@ -273,7 +281,11 @@ function snp04File(v) {
 // ------------------------------------------------------------------------------------------------ snp05
 
 function snp05File(v) {
-  const o = mustOffer(v.offer);
+  const first = snp04.validateOffer(v.offer, REG);
+  if (!first.ok || first.offer.pricing?.case !== "pot")
+    // the file's offer predates the pricing tag: no receipt of it is well-formed
+    return { offer_valid: first.ok, receipts: null, cutoffs: null, malformed: null, equivocation: null, equivocation_pairs: null };
+  const o = first.offer;
   const foundAt = (shown) => {
     if (shown.length !== v.relay_notes.length) throw new Error(`${shown.length} shown times for ${v.relay_notes.length} relay notes`);
     return v.relay_notes.map((h, i) => (shown[i] === null ? fromHex(h) : { record: fromHex(h), shown: shown[i] }));
@@ -293,12 +305,8 @@ function snp05File(v) {
   });
   const malformed = v.malformed.map((c) => ({ case: c.case, malformed: !snp05.parseReceipt(c.receipt, c.offer ? mustOffer(c.offer) : o).ok }));
   const [a, b] = v.equivocation.receipts.map((e, i) => receipt(e, `equivocation ${i}`));
-  const dr = v.destination_request;
-  const req = snp05.parseDestinationRequest(nostr.makeRumor(dr.request, dr.request.pubkey));
-  if (!req) throw new Error("malformed destination request");
-  const owed = snp05.owedMsat(req.amount, req.unit);
-  const invoices = dr.invoices.map((c) => ({ case: c.case, pay: snp05.hrpAmountMsat(c.hrp, "bc") === owed }));
   return {
+    offer_valid: true,
     receipts: list(receipts),
     cutoffs: list(cutoffs),
     malformed: list(malformed),
@@ -310,49 +318,48 @@ function snp05File(v) {
         return { case: c.case, equivocation: snp05.equivocates(rs[0], rs[1], o), cutoff, findings: rs.map((r) => audit(r, foundAt(c.shown_at), cutoff)) };
       }),
     ),
-    destination_request: { owed_msat: Number(owed), invoices: list(invoices) },
   };
 }
 
 // ------------------------------------------------------------------------------------------------ snp06
 
 /** A delivery outcome: the failing check, "filled" for a passing note after count passing ones, or null. */
-function deliveryCheck(d) {
+export function deliveryCheck(d) {
   if (d.failed !== undefined) return d.failed;
   return d.filled ? "filled" : null;
 }
 
-function termsOf(ev) {
+export function termsOf(ev) {
   const p = snp03.parseProvider(ev, REG);
   if (!p.ok) throw new Error(`invalid announcement: ${p.reason}`);
   return snp06.termsOf(p.value);
 }
 
-function mustOrder(r) {
+export function mustOrder(r) {
   const p = snp06.parseOrder(r);
   if (!p.ok) throw new Error(`invalid order: ${p.error}`);
   return p.order;
 }
 
 /** A provider message as the vectors write it. */
-function message(m) {
-  if (m.type === "quote") return { kind: snp06.KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
+export function message(m) {
+  if (m.type === "quote") return { kind: snp06.KIND_QUOTE, e: m.quote.order, amount: m.quote.amountMsat.toString(), expiration: m.quote.expiration };
   const s = m.status;
   return { kind: snp06.KIND_STATUS, e: s.order, state: s.state, notes: [...s.notes], ...(s.from ? { from: s.from } : {}), ...(s.reason ? { reason: s.reason } : {}) };
 }
 
-function decisionOut(d) {
+export function decisionOut(d) {
   return { action: d.action, reason: d.reason ?? null };
 }
 
-function quoteOut(r) {
+export function quoteOut(r) {
   return { pay: r.pay, reason: r.pay ? null : r.reason };
 }
 
-async function providerStep(book, i) {
+export async function providerStep(book, i) {
   switch (i.kind) {
     case "order":
-      return book.receive(i.rumor, i.now, () => i.invoice);
+      return book.receive(i.rumor, i.now, () => BigInt(i.amount));
     case "paid":
       return book.paid(i.order, i.settled_at, i.now);
     case "start":
@@ -372,7 +379,7 @@ async function providerStep(book, i) {
   throw new Error(`step kind ${i.kind}`);
 }
 
-function customerStep(c, i) {
+export function customerStep(c, i) {
   if (i.kind === "quote") {
     const r = c.quote(i.rumor, i.now);
     return { pay: r.pay, state: c.phase, ...(r.pay ? {} : { reason: r.reason }) };
@@ -386,14 +393,14 @@ function customerStep(c, i) {
   return { state: r.phase, checks: r.notes.map(deliveryCheck), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
 }
 
-function mustStatus(r) {
+export function mustStatus(r) {
   const s = snp06.parseStatus(r);
   if (!s) throw new Error(`not a valid status: ${r.id}`);
   return s;
 }
 
 /** The status replacing `a` by `b` (SNP-06 §Statuses): state, reason, from and notes; null when they do not merge. */
-function mergedOut(a, b) {
+export function mergedOut(a, b) {
   try {
     const m = snp06.mergeStatus(a, b);
     return { state: m.state, reason: m.reason ?? null, from: m.from ?? 0, notes: [...m.notes] };
@@ -404,7 +411,7 @@ function mergedOut(a, b) {
 }
 
 /** The rumors a status is sent as under maxBytes (null: no limit): per part its from, part and number of notes; null when one note alone does not fit. */
-function partsOut(r, maxBytes) {
+export function partsOut(r, maxBytes) {
   let rs;
   try {
     rs = snp06.statusRumors(mustStatus(r), r.pubkey, r.created_at, maxBytes ?? undefined);
@@ -435,13 +442,19 @@ async function snp06File(v) {
   const cfg = { pubkey: v.provider, services, quoteTtl: 1 };
   const decisions = v.decisions.map((c) => ({ case: c.case, ...decisionOut(snp06.decide(cfg, false, c.rumor, c.now, 0)) }));
   const ps = v.provider_script;
-  const book = new snp06.OrderBook({ ...cfg, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
-  const providerScript = [];
-  for (const s of ps.steps) {
-    const out = await providerStep(book, s.input);
-    providerScript.push({ case: s.case, messages: s.input.kind === "expired" ? out : out.map(message) }); // expired: the ids
+  const hasTag = (r, name) => Boolean(r?.tags?.some((t) => t[0] === name));
+  // a file written before SNP-06 quotes carried an amount (an order step with an invoice, a quote with an invoice
+  // tag): those sections are null until snps regenerates it; the current rules are in snp06-zap.json
+  let providerScript = null;
+  if (!ps.steps.some((s) => s.input.invoice !== undefined && s.input.invoice !== null)) {
+    const book = new snp06.OrderBook({ ...cfg, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
+    providerScript = [];
+    for (const s of ps.steps) {
+      const out = await providerStep(book, s.input);
+      providerScript.push({ case: s.case, messages: s.input.kind === "expired" ? out : out.map(message) }); // expired: the ids
+    }
   }
-  const quotes = v.quotes.map((c) => ({
+  const quotes = v.quotes.some((c) => hasTag(c.quote, "invoice")) ? null : v.quotes.map((c) => ({
     case: c.case,
     ...quoteOut(
       snp06.checkQuote({
@@ -450,7 +463,6 @@ async function snp06File(v) {
         orderId: nostr.eventId(c.order),
         terms: termsOf(c.announcement),
         now: c.now,
-        network: c.network,
         margin: c.margin,
         paidBefore: c.paid_before,
       }),
@@ -464,10 +476,10 @@ async function snp06File(v) {
   const customers = new Map(
     Object.entries(cs.orders).map(([name, r]) => [
       name,
-      new snp06.Customer({ order: mustOrder(r), orderId: nostr.eventId(r), terms: main, ledger: shared, network: cs.network, margin: cs.margin }),
+      new snp06.Customer({ order: mustOrder(r), orderId: nostr.eventId(r), terms: main, ledger: shared, margin: cs.margin }),
     ]),
   );
-  const customerScript = cs.steps.map((s) => {
+  const customerScript = cs.steps.some((s) => s.input.kind === "quote" && hasTag(s.input.rumor, "invoice")) ? null : cs.steps.map((s) => {
     const c = customers.get(s.order);
     if (!c) throw new Error(`${s.case}: no order ${s.order}`);
     return { case: s.case, result: customerStep(c, s.input) };
@@ -478,14 +490,9 @@ async function snp06File(v) {
     return { passes: check === null, H: check === null ? toHex(d.note.hash) : "0".repeat(64) };
   });
   const rejected = v.rejected.map((r, i) => ({ case: r.case, check: deliveryCheck(ledger.receive(`rejected ${i}`, { ...o, count: 10 }, [r.record])[0]) }));
-  const providerInvoices = (v.provider_invoices ?? []).map((c) => {
-    const expiry = snp06.invoiceExpiry(c.invoice) ?? null;
-    return { case: c.case, expiry, ok: expiry !== null && expiry <= c.now + c.quote_ttl };
-  });
   return {
     order,
     decisions,
-    provider_invoices: list(providerInvoices),
     provider_script: providerScript,
     quotes,
     statuses,
@@ -828,7 +835,7 @@ async function extraCase(c) {
     case "provider":
       return { valid: snp03.parseProvider(c.event, REG).ok };
     case "nsp":
-      return { valid: snp03.parseNsp(c.event).ok };
+      return nspOut(c.event);
     case "pay":
       return { valid: snp03.parsePay(c.event).ok };
     case "withdrawal":
@@ -858,7 +865,6 @@ async function extraCase(c) {
           orderId: nostr.eventId(c.order),
           terms: termsOf(c.announcement),
           now: c.now,
-          network: c.network,
           margin: c.margin,
           paidBefore: c.paid_before,
         }),
@@ -898,11 +904,6 @@ async function extraCase(c) {
         registry: REG,
       });
       return { ok };
-    }
-    case "invoice": {
-      // the network is given as its BOLT11 prefix (lnbc); the SDK takes what follows ln
-      if (!c.network.startsWith("ln")) throw new Error(`network ${c.network}`);
-      return { pay: snp05.hrpAmountMsat(c.hrp, c.network.slice(2)) === BigInt(c.owed_msat) };
     }
     case "block_zbit": {
       const m = snp07.maxZBitForBits(c.bits);
@@ -965,9 +966,12 @@ const FILES = {
 /** The outcomes of one file, dispatched on its base name. */
 export async function run(path) {
   const name = basename(path, ".json");
+  const v = JSON.parse(readFileSync(path, "utf8"));
+  // a file of cases with expectations (the P3 layout), whatever its name: snps may ship it as snpNN.json
+  if (isP3(v)) return p3File(v);
   const f = FILES[name];
   if (!f) throw new Error(`no outcomes defined for ${basename(path)}`);
-  return f(JSON.parse(readFileSync(path, "utf8")));
+  return f(v);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

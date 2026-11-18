@@ -1,21 +1,24 @@
 /**
- * SNP-05 Payout Receipts: the `kind:1727` receipt (build, parse), its audit with every finding, equivocation, and
- * the destination request DM with the BOLT11 exact-amount rule.
+ * SNP-05 Payout Receipts: the issuer's `kind:1727` receipts of an offer — one pot receipt splitting the reward, or
+ * for a per_note offer one series of parts per period (period, part, final, cap_applied) — their malformed rules,
+ * the audits with every finding, equivocation, and the payments: every payment is a NIP-57 zap whose request has one
+ * canonical serialization, paid only against an invoice that matches it exactly and counted only once the payee's
+ * own wallet confirms it; a payout names what it settles (settles tags). No message carries an invoice.
  *
  * @module
  */
-import { bytesToBigInt, fromHex, isDecimal, isLowerHexOf, isPositiveDecimal, toHex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Rumor, type Tag, eventId, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
+import { bytesToBigInt, fromHex, isDecimal, isLowerHexOf, isPositiveDecimal, parseNumber, toHex } from "../bytes.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, isAlgorithmId, noteKey, split, verifyRecord, weight } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
-import { type Contribution, type OfferEvent, answers, splitReward } from "../snp04/index.js";
+import { type Contribution, type OfferEvent, answers, isPeriod, splitReward } from "../snp04/index.js";
 
 /** The receipt kind. */
 export const KIND_RECEIPT = 1727;
-/** The NIP-17 direct message kind a destination request and its answer use. */
-export const KIND_DM = 14;
-/** The largest `closed` value: a decimal without leading zeros, at most 2^53 − 1. */
-export const MAX_CLOSED = Number.MAX_SAFE_INTEGER;
+/** The largest time a receipt carries (`closed`, `period`): a decimal without leading zeros, at most 2^53 − 1. */
+export const MAX_TIME = Number.MAX_SAFE_INTEGER;
+/** The most `n` tags one receipt lists. */
+export const MAX_NOTES = 700;
 
 /** One `pay` tag: an identity's amount, its weight and its tie-breaker. */
 export interface PayLine {
@@ -26,16 +29,32 @@ export interface PayLine {
   readonly minH: string;
 }
 
-/** A well-formed receipt. */
+/** A per_note part's `period`: one of the offer's periods, [start, end), with its index. */
+export interface ReceiptPeriod {
+  readonly start: number;
+  readonly end: number;
+  readonly index: number;
+}
+
+/** A well-formed receipt: a pot receipt (`reward` set) or a per_note part (`period` set). */
 export interface Receipt {
   readonly event: NostrEvent;
   readonly offerId: string;
-  readonly reward: { readonly amount: bigint; readonly unit: string };
+  /** The pot receipt's reward; absent for a part. */
+  readonly reward?: { readonly amount: bigint; readonly unit: string };
+  /** When the issuer stopped counting (`closed`), for a pot offer without `closes`; absent when none. */
+  readonly closed?: number;
+  /** The part's period; absent for a pot receipt. */
+  readonly period?: ReceiptPeriod;
+  /** The part's index, from 1 (0 for a pot receipt). */
+  readonly part: number;
+  /** The period's last part. */
+  readonly final: boolean;
+  /** The units of the cap the period's earlier parts spent (0 for a pot receipt). */
+  readonly capApplied: bigint;
   readonly pay: readonly PayLine[];
   /** The `n` keys `<algorithm>:<H>`, in tag order, repeats kept. */
   readonly notes: readonly string[];
-  /** When the issuer stopped counting (`closed`), Unix seconds, for an offer without `closes`; absent when none. */
-  readonly closed?: number;
 }
 
 /**
@@ -64,8 +83,8 @@ export function latestCutoff(offer: OfferEvent, receipts: Iterable<Receipt>): nu
  * when given — `closed`, when counting stopped (the issuer SHOULD give it).
  */
 export function receiptTemplate(offer: OfferEvent, counted: ReadonlyMap<string, Contribution>, createdAt: number, closed?: number): EventTemplate {
-  const shares = splitReward(offer, counted);
-  if (!shares) throw new TypeError("a receipt needs an offer with a reward and at least one counted note");
+  const shares = offer.pricing?.case === "pot" ? splitReward(offer, counted) : undefined;
+  if (!shares) throw new TypeError("a pot receipt needs an offer priced pot and at least one counted note");
   if (closed !== undefined && (offer.closes !== undefined || !Number.isSafeInteger(closed) || closed < 0)) {
     throw new TypeError("closed is a Unix time of at most 2^53 - 1, for an offer without closes only");
   }
@@ -73,14 +92,30 @@ export function receiptTemplate(offer: OfferEvent, counted: ReadonlyMap<string, 
     ["e", offer.event.id],
     ["reward", offer.reward!.amount.toString(), offer.reward!.unit],
   ];
+  if (closed !== undefined) tags.push(["closed", String(closed)]);
   for (const c of counted.values()) tags.push(["pay", c.identity, shares.get(c.identity)!.toString(), c.weight.toString(), c.minH]);
   for (const c of counted.values()) for (const k of c.keys) tags.push(["n", k]);
-  if (closed !== undefined) tags.push(["closed", String(closed)]);
   return { kind: KIND_RECEIPT, created_at: createdAt, tags, content: "" };
 }
 
 /** Why a receipt is malformed (ignored by auditors). */
-export type MalformedReason = "signature" | "kind" | "issuer" | "content" | "offer" | "e" | "reward" | "pay" | "n" | "closed";
+export type MalformedReason =
+  | "signature"
+  | "created-at-range"
+  | "kind"
+  | "issuer"
+  | "content"
+  | "offer"
+  | "e"
+  | "case"
+  | "reward"
+  | "closed"
+  | "period"
+  | "part"
+  | "final"
+  | "cap_applied"
+  | "pay"
+  | "n";
 
 /** Whether `s` is a note key `<algorithm>:<H>`, `H` in 64 lowercase hex. */
 export function isNoteKey(s: string): boolean {
@@ -88,46 +123,80 @@ export function isNoteKey(s: string): boolean {
   return i > 0 && isAlgorithmId(s.slice(0, i)) && isLowerHexOf(s.slice(i + 1), 32);
 }
 
+const POT_TAGS = ["reward", "closed"];
+const PART_TAGS = ["period", "part", "final", "cap_applied"];
+
 /**
- * Parses a receipt for an offer (SNP-05 §The receipt). Malformed: not signed by the offer's issuer, non-empty
- * `content`, `e` not this valid offer with a `reward`, a `closed` while the offer has `closes`, or a tag missing,
- * repeated where unique, or not in form (`closed`: at most one, a decimal without leading zeros of at most
- * {@link MAX_CLOSED}).
+ * Parses a receipt of `offer` (SNP-05 §Malformed and false). Malformed: not a `kind:1727` signed by the offer's
+ * issuer; non-empty content; the offer not priced pot or per_note; `e` not exactly one tag naming the offer; a tag of
+ * the other case; for a pot, `reward` not exactly one positive decimal and a unit, `closed` repeated, malformed or
+ * present while the offer has `closes`, or no pay or no n; for a part, `period` not exactly one of the offer's
+ * periods, `part` not exactly one number from 1, `final` repeated, `cap_applied` not exactly one decimal, or pay
+ * without n or n without pay; pay tags each a valid x-only identity, a decimal amount, a weight of at least 1 and a
+ * 64-hex min H, no two sharing an identity or a min H; n tags each `<algorithm>:<64 hex H>`, at most
+ * {@link MAX_NOTES}. Extra elements and unlisted tags are ignored.
  */
 export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt: Receipt } | { ok: false; reason: MalformedReason } {
   const bad = (reason: MalformedReason) => ({ ok: false as const, reason });
+  if (createdAtOutOfRange(e)) return bad("created-at-range");
   if (!verifyEvent(e)) return bad("signature");
   if (e.kind !== KIND_RECEIPT) return bad("kind");
+  const pc = offer.pricing?.case;
+  if (pc !== "pot" && pc !== "per_note") return bad("offer");
   if (e.pubkey !== offer.event.pubkey) return bad("issuer");
   if (e.content !== "") return bad("content");
-  if (!offer.reward) return bad("offer");
   const es = tagsNamed(e.tags, "e");
-  if (es.length !== 1 || !isLowerHexOf(es[0]![0] ?? "", 32)) return bad("e");
-  if (es[0]![0] !== offer.event.id) return bad("offer");
-  const rw = tagsNamed(e.tags, "reward");
-  if (rw.length !== 1) return bad("reward");
-  const [ra, ru] = rw[0]!;
-  if (ra === undefined || !isPositiveDecimal(ra) || !ru) return bad("reward");
+  if (es.length !== 1 || es[0]![0] !== offer.event.id) return bad("e");
+  const pot = pc === "pot";
+  for (const name of pot ? PART_TAGS : POT_TAGS) if (e.tags.some((t) => t[0] === name)) return bad("case");
+  let head: Pick<Receipt, "reward" | "closed" | "period" | "part" | "final" | "capApplied">;
+  if (pot) {
+    if (!offer.reward) return bad("offer");
+    const rw = tagsNamed(e.tags, "reward");
+    if (rw.length !== 1) return bad("reward");
+    const [ra, ru] = rw[0]!;
+    if (ra === undefined || !isPositiveDecimal(ra) || !ru) return bad("reward");
+    let closed: number | undefined;
+    const cl = tagsNamed(e.tags, "closed");
+    if (cl.length > 0) {
+      if (offer.closes !== undefined || cl.length > 1) return bad("closed");
+      const v = cl[0]![0];
+      if (v === undefined || !isDecimal(v) || v.length > 16 || Number(v) > MAX_TIME) return bad("closed");
+      closed = Number(v);
+    }
+    head = { reward: { amount: BigInt(ra), unit: ru }, ...(closed === undefined ? {} : { closed }), part: 0, final: false, capApplied: 0n };
+  } else {
+    const ps = tagsNamed(e.tags, "period");
+    if (ps.length !== 1 || ps[0]!.length < 2) return bad("period");
+    const start = parseNumber(ps[0]![0]);
+    const end = parseNumber(ps[0]![1]);
+    if (start === undefined || end === undefined) return bad("period");
+    const index = isPeriod(offer, start, end);
+    if (index === undefined) return bad("period");
+    const pt = tagsNamed(e.tags, "part");
+    if (pt.length !== 1) return bad("part");
+    const part = parseNumber(pt[0]![0], 1);
+    if (part === undefined) return bad("part");
+    const finals = e.tags.filter((t) => t[0] === "final").length;
+    if (finals > 1) return bad("final");
+    const ca = tagsNamed(e.tags, "cap_applied");
+    if (ca.length !== 1 || ca[0]![0] === undefined || !isDecimal(ca[0]![0])) return bad("cap_applied");
+    head = { period: { start, end, index }, part, final: finals === 1, capApplied: BigInt(ca[0]![0]) };
+  }
   const pay: PayLine[] = [];
   for (const [identity, amount, w, minH] of tagsNamed(e.tags, "pay")) {
-    if (identity === undefined || !isXOnlyHex(identity)) return bad("pay");
-    if (amount === undefined || !isDecimal(amount) || w === undefined || !isPositiveDecimal(w)) return bad("pay");
-    if (minH === undefined || !isLowerHexOf(minH, 32)) return bad("pay");
+    if (identity === undefined || amount === undefined || w === undefined || minH === undefined) return bad("pay");
+    if (!isDecimal(amount) || !isPositiveDecimal(w) || !isLowerHexOf(identity, 32) || !isLowerHexOf(minH, 32) || !isXOnlyHex(identity)) return bad("pay");
     if (pay.some((p) => p.identity === identity || p.minH === minH)) return bad("pay");
     pay.push({ identity, amount: BigInt(amount), weight: BigInt(w), minH });
   }
-  if (pay.length === 0) return bad("pay");
-  const notes = tagsNamed(e.tags, "n").map((n) => n[0] ?? "");
-  if (notes.length === 0 || !notes.every(isNoteKey)) return bad("n");
-  const cl = tagsNamed(e.tags, "closed");
-  let closed: number | undefined;
-  if (cl.length > 0) {
-    const v = cl[0]![0];
-    if (offer.closes !== undefined || cl.length > 1 || v === undefined || !isDecimal(v) || v.length > 16 || Number(v) > MAX_CLOSED) return bad("closed");
-    closed = Number(v);
-  }
-  const receipt: Receipt = { event: e, offerId: offer.event.id, reward: { amount: BigInt(ra), unit: ru }, pay, notes };
-  return { ok: true, receipt: closed === undefined ? receipt : { ...receipt, closed } };
+  const ns = tagsNamed(e.tags, "n");
+  if (ns.length > MAX_NOTES) return bad("n");
+  const notes = ns.map((n) => n[0] ?? "");
+  if (!notes.every(isNoteKey)) return bad("n");
+  if (pot && (pay.length === 0 || notes.length === 0)) return bad(pay.length === 0 ? "pay" : "n");
+  if (!pot && (pay.length === 0) !== (notes.length === 0)) return bad("pay");
+  return { ok: true, receipt: { event: e, offerId: offer.event.id, ...head, pay, notes } };
 }
 
 /** The query for an issuer's receipts on an offer. */
@@ -216,8 +285,13 @@ export interface AuditInput {
 }
 
 /** Recomputes each `pay` amount from the receipt's own weights and tie-breakers (needs no notes). */
-export function expectedAmounts(r: Receipt): bigint[] {
-  return split(r.reward.amount, r.pay.map((p) => ({ key: p.identity, weight: p.weight, minH: bytesToBigInt(fromHex(p.minH)) })));
+export function expectedAmounts(r: Receipt): bigint[] | undefined {
+  if (!r.reward) return undefined;
+  try {
+    return split(r.reward.amount, r.pay.map((p) => ({ key: p.identity, weight: p.weight, minH: bytesToBigInt(fromHex(p.minH)) })));
+  } catch {
+    return undefined;
+  }
 }
 
 /** Audits a well-formed receipt (SNP-05 §Auditing), returning every finding. */
@@ -225,9 +299,9 @@ export function audit(input: AuditInput): Audit {
   const { offer, receipt } = input;
   const reg = input.registry ?? REGISTRY;
   const findings = new Set<Finding>();
-  if (receipt.reward.amount !== offer.reward!.amount || receipt.reward.unit !== offer.reward!.unit) findings.add("reward");
+  if (!receipt.reward || !offer.reward || receipt.reward.amount !== offer.reward.amount || receipt.reward.unit !== offer.reward.unit) findings.add("reward");
   const want = expectedAmounts(receipt);
-  if (receipt.pay.some((p, i) => p.amount !== want[i])) findings.add("amounts");
+  if (!want || receipt.pay.some((p, i) => p.amount !== want[i])) findings.add("amounts");
   const listed = new Set(receipt.notes);
   if (listed.size !== receipt.notes.length) findings.add("duplicate");
 
@@ -241,7 +315,7 @@ export function audit(input: AuditInput): Audit {
     const key = noteKey(v.fields.algorithm, v.hash);
     const prev = pool.get(key);
     const earliest = prev?.shown === undefined || (shown !== undefined && shown < prev.shown) ? shown : prev.shown;
-    if (prev) {
+    if (prev?.answers) {
       prev.shown = earliest;
       continue;
     }
@@ -284,141 +358,32 @@ export function audit(input: AuditInput): Audit {
 }
 
 /**
- * Whether two well-formed receipts for one offer equivocate (SNP-05 §The receipt): their `reward`, `pay` or `n` tags
- * differ as sets, on their listed elements, or — given the offer — their cutoffs differ. Republishing identical tags
- * with the same cutoff is not equivocation. Pass the offer: without it only the tags are compared.
+ * Whether two well-formed receipts of `offer` by one issuer equivocate (SNP-05 §Auditing). Two pot receipts
+ * equivocate when their `reward`, `pay` or `n` tags differ as sets on their listed elements, or their cutoffs differ.
+ * Two parts of one period equivocate when they share an index and differ in their tags, or when both are final and
+ * are not the same part. The same event twice never equivocates; receipts of different offers, issuers, cases or
+ * periods are not compared.
  */
-export function equivocates(a: Receipt, b: Receipt, offer?: OfferEvent): boolean {
-  if (a.offerId !== b.offerId || a.event.pubkey !== b.event.pubkey) return false;
-  if (offer !== undefined && cutoff(offer, a) !== cutoff(offer, b)) return true;
-  const set = (r: Receipt) => ({
-    reward: `${r.reward.amount}:${r.reward.unit}`,
-    pay: new Set(r.pay.map((p) => `${p.identity}:${p.amount}:${p.weight}:${p.minH}`)),
-    n: new Set(r.notes),
-  });
-  const x = set(a);
-  const y = set(b);
-  const same = (p: Set<string>, q: Set<string>) => p.size === q.size && [...p].every((v) => q.has(v));
-  return x.reward !== y.reward || !same(x.pay, y.pay) || !same(x.n, y.n);
-}
-
-// ---------------------------------------------------------------------------------------------- destination request
-
-/** Units a destination request may be sent for. */
-export const DM_UNITS = ["sat", "msat"] as const;
-
-/** Inputs of a destination request. */
-export interface DestinationRequest {
-  readonly identity: string;
-  readonly receiptId: string;
-  /** The identity's amount in that receipt. */
-  readonly amount: bigint;
-  readonly unit: string;
-  /** Text for people. */
-  readonly content: string;
-}
-
-/** The `kind:14` request rumor's template (SNP-05 §Asking for a destination). Only for `sat` or `msat`. */
-export function destinationRequestTemplate(r: DestinationRequest, createdAt: number): EventTemplate {
-  if (!(DM_UNITS as readonly string[]).includes(r.unit)) throw new TypeError("a destination request is only for sat or msat");
-  if (!isXOnlyHex(r.identity) || !isLowerHexOf(r.receiptId, 32) || r.amount < 1n) throw new TypeError("invalid destination request");
-  return {
-    kind: KIND_DM,
-    created_at: createdAt,
-    tags: [
-      ["p", r.identity],
-      ["e", r.receiptId],
-      ["amount", r.amount.toString(), r.unit],
-    ],
-    content: r.content,
+export function equivocates(a: Receipt, b: Receipt, offer: OfferEvent): boolean {
+  if (a.offerId !== b.offerId || a.event.pubkey !== b.event.pubkey || a.event.id === b.event.id || (a.period === undefined) !== (b.period === undefined)) return false;
+  const set = (r: Receipt, names: string[]) =>
+    new Set([
+      ...(names.includes("reward") && r.reward ? [`reward:${r.reward.amount}:${r.reward.unit}`] : []),
+      ...(names.includes("cap_applied") ? [`cap:${r.capApplied}`] : []),
+      ...r.pay.map((p) => `pay:${p.identity}:${p.amount}:${p.weight}:${p.minH}`),
+      ...r.notes.map((n) => `n:${n}`),
+    ]);
+  const sameTags = (names: string[]) => {
+    const x = set(a, names);
+    const y = set(b, names);
+    return x.size === y.size && [...x].every((v) => y.has(v));
   };
+  if (!a.period) return cutoff(offer, a) !== cutoff(offer, b) || !sameTags(["reward"]);
+  if (a.period.start !== b.period!.start || a.period.end !== b.period!.end) return false;
+  if (a.part === b.part) return !(a.final === b.final && sameTags(["cap_applied"]));
+  return a.final && b.final;
 }
 
-/** A destination request as the identity reads it: the request with its rumor id and its issuer. */
-export interface ReceivedDestinationRequest extends DestinationRequest {
-  /** The request rumor's id: the answer's `e`. */
-  readonly id: string;
-  /** The issuer asking. */
-  readonly issuer: string;
-}
-
-/**
- * Reads a request rumor (SNP-05 §Asking for a destination): `kind:14` with its NIP-01 id, exactly one `p` (the
- * identity), one `e` (the receipt) and one `amount` (a positive decimal in `sat` or `msat`).
- */
-export function parseDestinationRequest(r: Rumor): ReceivedDestinationRequest | undefined {
-  if (r.kind !== KIND_DM || !isLowerHexOf(r.pubkey, 32) || r.id !== eventId(r)) return undefined;
-  const [p, e, a] = ["p", "e", "amount"].map((n) => tagsNamed(r.tags, n));
-  if (p!.length !== 1 || e!.length !== 1 || a!.length !== 1) return undefined;
-  const [identity] = p![0]!;
-  const [receiptId] = e![0]!;
-  const [amount, unit] = a![0]!;
-  if (!identity || !isLowerHexOf(identity, 32) || !receiptId || !isLowerHexOf(receiptId, 32) || !amount || !isPositiveDecimal(amount)) return undefined;
-  if (!(DM_UNITS as readonly string[]).includes(unit ?? "")) return undefined;
-  return { id: r.id, issuer: r.pubkey, identity, receiptId, amount: BigInt(amount), unit: unit!, content: r.content };
-}
-
-/** The amount owed in millisatoshi. */
-export function owedMsat(amount: bigint, unit: string): bigint {
-  if (unit === "sat") return amount * 1000n;
-  if (unit === "msat") return amount;
-  throw new TypeError("unit must be sat or msat");
-}
-
-/** The human-readable part of a BOLT11 invoice: everything before its last `1`, lowercased. */
-export function invoiceHrp(invoice: string): string | undefined {
-  const lower = invoice.toLowerCase();
-  if (lower !== invoice && invoice.toUpperCase() !== invoice) return undefined; // bech32: one case only
-  const i = lower.lastIndexOf("1");
-  return i > 0 ? lower.slice(0, i) : undefined;
-}
-
-const PICO_PER_UNIT: Record<string, bigint> = { m: 10n ** 9n, u: 10n ** 6n, n: 10n ** 3n, p: 1n };
-
-/**
- * The amount of a BOLT11 human-readable part in millisatoshi, for the network prefix `ln<network>` (`bc` for
- * mainnet, `tb` testnet, `bcrt` regtest): a decimal without leading zeros and an optional multiplier. `undefined`
- * when it has no amount, is on another network (`lnbcrt…` is not on `lnbc`), or is not a whole msat.
- */
-export function hrpAmountMsat(hrp: string, network = "bc"): bigint | undefined {
-  const prefix = `ln${network}`;
-  if (!hrp.startsWith(prefix)) return undefined;
-  const m = /^([1-9][0-9]*)([munp]?)$/.exec(hrp.slice(prefix.length));
-  if (!m) return undefined;
-  const pico = BigInt(m[1]!) * (m[2] ? PICO_PER_UNIT[m[2]]! : 10n ** 12n);
-  return pico % 10n === 0n ? pico / 10n : undefined;
-}
-
-/** Why an invoice answer is not paid. */
-export type InvoiceRefusal = "kind" | "author" | "reference" | "invoice" | "amount" | "paid";
-
-/** What the issuer checks before paying an invoice answer. */
-export interface InvoiceAnswerCheck {
-  /** The request rumor the issuer sent. */
-  readonly request: Rumor;
-  /** The identity's answer rumor (already unwrapped and its seal checked). */
-  readonly answer: Rumor;
-  /** BOLT11 network prefix after `ln`; default `bc`. */
-  readonly network?: string;
-  /** Whether an invoice was already paid for this request: at most one is. */
-  readonly alreadyPaid: boolean;
-}
-
-/**
- * Whether to pay an invoice answer (SNP-05 §Asking for a destination): a `kind:14` from the requested identity,
- * tagged `["e", <request rumor id>]`, whose `content` is a BOLT11 invoice for exactly the requested amount on the
- * network the issuer pays on, when no invoice was paid for that request before.
- */
-export function checkInvoiceAnswer(c: InvoiceAnswerCheck): { pay: true; invoice: string } | { pay: false; reason: InvoiceRefusal } {
-  const no = (reason: InvoiceRefusal) => ({ pay: false as const, reason });
-  if (c.answer.kind !== KIND_DM) return no("kind");
-  const p = tagsNamed(c.request.tags, "p")[0]?.[0];
-  if (c.answer.pubkey !== p) return no("author");
-  if (!c.answer.tags.some((t) => t[0] === "e" && t[1] === c.request.id)) return no("reference");
-  const amt = tagsNamed(c.request.tags, "amount")[0];
-  const hrp = invoiceHrp(c.answer.content.trim());
-  if (!amt || !hrp) return no("invoice");
-  if (hrpAmountMsat(hrp, c.network) !== owedMsat(BigInt(amt[0]!), amt[1]!)) return no("amount");
-  if (c.alreadyPaid) return no("paid");
-  return { pay: true, invoice: c.answer.content.trim() };
-}
+export * from "./parts.js";
+export * from "./zap.js";
+export * from "./settles.js";

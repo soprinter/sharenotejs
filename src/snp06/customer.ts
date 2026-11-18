@@ -42,8 +42,6 @@ export interface CustomerConfig {
   readonly terms: Terms;
   /** The ledger of received notes, shared across the customer's orders and ordering keys. */
   readonly ledger: DeliveryLedger;
-  /** The network the customer pays on, as a BOLT11 prefix: `lnbc`, `lntb`, `lntbs`, `lnbcrt`. */
-  readonly network: string;
   /** Quotes within this many seconds of their expiration are not paid; default 60. */
   readonly margin?: number;
   /** Where the order's phase is kept; absent ⇒ a fresh {@link MemoryPhases}. The ledger keeps the checked notes. */
@@ -126,12 +124,12 @@ export class Customer {
   }
 
   /**
-   * A quote rumor at `now`: `pay` means pay its invoice, and the order is `quoted`. Only one quote is ever paid per
+   * A quote rumor at `now`: `pay` means pay it by zap (`orderZap`), and the order is `quoted`. Only one quote is ever paid per
    * order: once one is accepted, every later quote, the same one resent included, is `paid-before`.
    */
   quote(r: UnsignedEvent, now: number): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
     const c = this.cfg;
-    const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, network: c.network, margin: c.margin ?? 60, paidBefore: this.current !== "placed" });
+    const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, margin: c.margin ?? 60, paidBefore: this.current !== "placed" });
     if (res.pay) this.set("quoted");
     return res;
   }

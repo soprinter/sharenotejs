@@ -58,6 +58,20 @@ export function makeRumor(template: EventTemplate, pubkey: string): Rumor {
   return { ...unsigned, id: eventId(unsigned) };
 }
 
+/** The largest `created_at` a Sharenote event may carry: 2^53 − 1, the SNP number bound every SDK holds exactly. */
+export const MAX_CREATED_AT = Number.MAX_SAFE_INTEGER;
+/** The stable name of the `created_at` bound, as every SDK's refusals and the vectors write it. */
+export const CREATED_AT_RANGE = "created-at-range";
+
+/**
+ * Whether `e` carries a `created_at` past 2^53 − 1 (a number past the safe range, or any integer form above the
+ * bound): such an event is refused everywhere (`created-at-range`), and {@link verifyEvent} never accepts it.
+ */
+export function createdAtOutOfRange(e: unknown): boolean {
+  const c = (e as { created_at?: unknown } | null)?.created_at;
+  return (typeof c === "number" && Number.isInteger(c) && c > MAX_CREATED_AT) || (typeof c === "bigint" && c > BigInt(MAX_CREATED_AT));
+}
+
 /** Whether `e` is a well-shaped signed event whose id is its NIP-01 hash and whose signature verifies. */
 export function verifyEvent(e: unknown): e is NostrEvent {
   if (!isEventShape(e)) return false;

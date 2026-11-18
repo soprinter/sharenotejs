@@ -1,0 +1,335 @@
+// The P3 vector files (go-sharenote testdata/vectors-p3: snp03-nsp, snp04-pricing, snp05-zaps, snp06-zap; snps may
+// ship them as snpNN.json): {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is
+// {"cases": [{"case", "kind", …outcome}]} in input order, each outcome holding exactly the keys of its expect; no
+// expected value is read. See go-sharenote scripts/parity/README.md, "The P3 files".
+import { bytes, nostr, snp01, snp03, snp04, snp05, snp06 } from "../dist/index.js";
+import { answer, customerStep, decisionOut, deliveryCheck, mergedOut, message, mustOrder, mustStatus, partsOut, providerStep, quoteOut, termsOf } from "./vectors-cli.mjs";
+
+const { fromHex } = bytes;
+const REG = undefined; // each SDK call's default registry: every algorithm this SDK knows
+
+/** Whether a parsed vector file is in the P3 layout: cases with a kind and an expectation on the first. */
+export function isP3(v) {
+  const c = v && Array.isArray(v.cases) ? v.cases[0] : undefined;
+  return Boolean(c && typeof c.kind === "string" && c.kind !== "" && c.expect !== undefined && c.expect !== null);
+}
+
+const LONE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** The value as the reference decoder reads JSON: a lone surrogate escape is U+FFFD. */
+function wellFormed(v) {
+  if (typeof v === "string") return v.replace(LONE, "�");
+  if (Array.isArray(v)) return v.map(wellFormed);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [wellFormed(k), wellFormed(x)]));
+  return v;
+}
+
+/** An event as the reference reads one: absent fields at their zero value. */
+function ev(e) {
+  if (e === null || e === undefined) return e;
+  return { id: "", pubkey: "", created_at: 0, kind: 0, tags: [], content: "", sig: "", ...e };
+}
+
+const big = (s) => {
+  if (s === undefined || s === null || s === "") return 0n;
+  if (!/^-?[0-9]+$/.test(s)) throw new Error(`not a decimal: ${JSON.stringify(s)}`);
+  return BigInt(s);
+};
+
+function mustOffer(e) {
+  const r = snp04.validateOffer(ev(e), REG);
+  if (!r.ok) throw new Error(`invalid offer: ${r.rule}`);
+  return r.offer;
+}
+
+function mustNsp(e) {
+  const r = snp03.parseNsp(ev(e));
+  if (!r.ok) throw new Error(`invalid NSP: ${r.reason}`);
+  return r.value;
+}
+
+function mustProvider(e) {
+  const r = snp03.parseProvider(ev(e));
+  if (!r.ok) throw new Error(`invalid provider: ${r.reason}`);
+  return r.value;
+}
+
+function mustReceipt(e, o) {
+  const r = snp05.parseReceipt(ev(e), o);
+  if (!r.ok) throw new Error(`malformed receipt: ${r.reason}`);
+  return r.receipt;
+}
+
+function mustZ(s) {
+  const z = snp01.parseZBit(s);
+  if (!z) throw new Error(`not a Z-bit: ${s}`);
+  return z;
+}
+
+function id32(s) {
+  if (!bytes.isLowerHexOf(s, 32)) throw new Error(`identity ${s}`);
+  return s;
+}
+
+function providerConfig(c) {
+  const services = new Map();
+  let pubkey = "";
+  for (const a of c.announcements) {
+    const p = mustProvider(a);
+    pubkey = p.event.pubkey;
+    services.set(p.d, snp06.termsOf(p));
+  }
+  return { pubkey, services, quoteTtl: 600 };
+}
+
+const potFound = (c) => (c.found ?? []).map((f) => (f.shown === null || f.shown === undefined ? { record: fromHex(f.record) } : { record: fromHex(f.record), shown: f.shown }));
+
+async function outcome(c) {
+  switch (c.kind) {
+    // ------------------------------------------------------------ SNP-03
+    case "nsp": {
+      const n = snp03.parseNsp(ev(c.event));
+      return n.ok ? { valid: true, usable: snp03.usableGroups(n.value, snp03.defaultReader()) } : { valid: false, usable: null };
+    }
+    case "nsp_group": {
+      const u = snp03.usable(mustNsp(c.event), c.group, snp03.defaultReader());
+      return u.ok ? { usable: true, aux: u.value.aux.map((a) => a.id), endpoints: u.value.endpoints.map((e) => e.url) } : { usable: false, aux: null, endpoints: null };
+    }
+    case "auto_accept":
+      return { auto_acceptable: snp03.autoAcceptable(mustNsp(c.old), mustNsp(c.new), c.group, snp03.defaultReader()) };
+    case "group_id": {
+      const vs = c.versions.map(mustNsp);
+      return { taken: snp03.groupIdTaken(vs[c.index ?? 0], vs, c.group) };
+    }
+    case "group_newest":
+      return { newest: snp03.groupNewest(c.versions.map(mustNsp), c.group)?.id ?? null };
+    case "provider_payment": {
+      const p = snp03.parseProvider(ev(c.event));
+      return p.ok ? { valid: true, zap: snp03.providerZap(p.value)?.address ?? null } : { valid: false, zap: null };
+    }
+    case "pay": {
+      const p = snp03.parsePay(ev(c.event));
+      return p.ok ? { valid: true, lightning: snp03.lightningDestination(p.value)?.destination ?? null } : { valid: false, lightning: null };
+    }
+    // ------------------------------------------------------------ SNP-04
+    case "offer": {
+      const r = snp04.validateOffer(ev(c.event), REG);
+      if (!r.ok) return { valid: false, rule: snp04.OFFER_RULE_TEXT[r.rule], pays: false, per_note: false };
+      return { valid: true, rule: null, pays: snp04.pays(r.offer), per_note: snp04.perNote(r.offer) };
+    }
+    case "period_of": {
+      const o = mustOffer(c.offer);
+      const k = snp04.periodOf(o, c.at ?? 0);
+      if (k === undefined) return { period: null, start: null, end: null };
+      const p = snp04.period(o, k);
+      return { period: k, start: p.start, end: p.end };
+    }
+    case "part_amounts": {
+      const w = snp01.weight(mustZ(c.z));
+      const dues = (c.notes ?? []).map((n) => ({ identity: id32(n.identity), weight: snp01.weight(mustZ(n.zbit)) }));
+      const s = snp04.spendCap(big(c.rate), big(c.cap), w, big(c.cap_applied), dues);
+      const a = snp04.partAmounts(big(c.rate), big(c.cap), w, big(c.cap_applied), dues);
+      return { paid: s.paid.map(String), spent: s.spent.toString(), amounts: a.amounts.map((x) => [x.identity, x.amount.toString()]) };
+    }
+    case "ln_guest": {
+      const r = snp04.lnGuestPay(big(c.rate), snp01.weight(mustZ(c.z)), big(c.carry), (c.shares ?? []).map((s) => snp01.weight(mustZ(s))));
+      return { pay: r.pay.toString(), rest: r.rest.toString() };
+    }
+    case "username": {
+      const u = snp04.parseUsername(c.input);
+      if (!u) return { error: snp04.CODE_BAD_USERNAME, identity: null, key: null, name: null, worker: null };
+      return { error: null, identity: u.kind, key: u.kind === "key" ? u.key : null, name: u.kind === "key" ? null : u.name, worker: u.worker };
+    }
+    case "options": {
+      const o = snp04.parseOptions(c.password ?? "", c.known ?? []);
+      return o ? { error: null, options: o.map((x) => [x.key, x.value, x.critical]) } : { error: snp04.CODE_BAD_OPTION, options: null };
+    }
+    case "answer": {
+      const a = answer(mustOffer(c.offer), c.record, c.via_event ? ev(c.via_event) : undefined);
+      return { answers: a.answers, fails: a.fails };
+    }
+    case "contributions": {
+      const o = mustOffer(c.offer);
+      const cs = new snp04.Contributions(o);
+      for (const r of c.records) cs.add(fromHex(r));
+      const ws = [...cs.workers().values()].sort((a, b) => (a.identity < b.identity ? -1 : 1));
+      const shares = snp01.split(o.reward.amount, ws.map((w) => ({ key: w.identity, weight: w.weight, minH: BigInt(`0x${w.minH}`) })));
+      return {
+        workers: ws.map((w) => [w.identity, w.weight.toString(), snp01.formatZBit(snp01.zbitOfWeight(w.weight)), w.keys.length]),
+        split: ws.map((w, i) => [w.identity, shares[i].toString()]),
+      };
+    }
+    // ------------------------------------------------------------ SNP-05
+    case "canonical": {
+      const s = snp05.canonicalZapRequest(ev(c.event));
+      return s === undefined ? { serialization: null, description_hash: null } : { serialization: s, description_hash: snp05.descriptionHash(ev(c.event)) };
+    }
+    case "zap_request": {
+      const r = snp05.parseZapRequest(ev(c.event));
+      return { valid: r.ok, error: r.ok ? null : r.reason };
+    }
+    case "check_invoice": {
+      if (!bytes.isLowerHexOf(c.invoice.description_hash, 32)) throw new Error("description hash");
+      const server = { minSendable: big(c.server.min_sendable), maxSendable: big(c.server.max_sendable), allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey ?? "" };
+      const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", ...(c.invoice.amount === null || c.invoice.amount === undefined ? {} : { amountMsat: big(c.invoice.amount) }) };
+      const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "");
+      return { pay: err === undefined, error: err ?? null };
+    }
+    case "part":
+    case "receipt":
+      return { malformed: !snp05.parseReceipt(ev(c.receipt), mustOffer(c.offer)).ok };
+    case "audit_period": {
+      const o = mustOffer(c.offer);
+      const parts = c.parts.map((p) => mustReceipt(p, o));
+      const found = (c.found ?? []).map((f) => ({ record: fromHex(f.record), ...(f.created_at === null || f.created_at === undefined ? {} : { createdAt: f.created_at }), minted: Boolean(f.minted) }));
+      return { findings: snp05.auditPeriod(o, parts, found).map(snp05.reportKinds) };
+    }
+    case "equivocation": {
+      const o = mustOffer(c.offer);
+      return { equivocates: snp05.equivocates(mustReceipt(c.pair[0], o), mustReceipt(c.pair[1], o), o) };
+    }
+    case "plan_settles": {
+      try {
+        const ss = snp05.planSettles((c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })));
+        return { tags: ss.map(snp05.settlesTag) };
+      } catch (e) {
+        if (e instanceof snp05.SettlesError) return { tags: null };
+        throw e;
+      }
+    }
+    case "check_payout": {
+      const receipts = c.receipts ?? {};
+      const ledger = {
+        receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
+        owed: (s) => (s.pot ? big(c.pot_owed) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + big(v) : sum), 0n)),
+        paid: (s) => (c.paid ?? []).some((p) => !s.pot && p >= s.from && p <= s.to),
+      };
+      try {
+        const spans = snp05.checkPayout({ amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
+        return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]) };
+      } catch (e) {
+        if (e instanceof snp05.SettlesError) return { ok: false, spans: null };
+        throw e;
+      }
+    }
+    case "pot_audit": {
+      const o = mustOffer(c.offer);
+      const r = mustReceipt(c.receipt, o);
+      return { cutoff: snp05.cutoff(o, r), findings: snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records: potFound(c) })) };
+    }
+    case "pot_pair":
+    case "pot_equivocation": {
+      const o = mustOffer(c.offer);
+      const rs = c.pair.map((p) => mustReceipt(p, o));
+      const eq = snp05.equivocates(rs[0], rs[1], o);
+      if (c.kind === "pot_equivocation") return { equivocates: eq, second_alone: snp05.findingKinds(snp05.audit({ offer: o, receipt: rs[1], records: potFound(c) })) };
+      const cut = snp05.latestCutoff(o, rs);
+      return { equivocates: eq, cutoff: cut, findings: rs.map((r) => snp05.findingKinds(snp05.audit({ offer: o, receipt: r, records: potFound(c), cutoff: cut }))) };
+    }
+    // ------------------------------------------------------------ SNP-06
+    case "quote":
+      return quoteOut(
+        snp06.checkQuote({
+          quote: ev(c.quote),
+          order: mustOrder(ev(c.order)),
+          orderId: nostr.eventId(ev(c.order)),
+          terms: snp06.termsOf(mustProvider(c.announcement)),
+          now: c.now ?? 0,
+          margin: c.margin ?? 0,
+          paidBefore: Boolean(c.paid_before),
+        }),
+      );
+    case "where_to_pay": {
+      const p = mustProvider(c.announcement);
+      let pay;
+      if (c.pay) {
+        const r = snp03.parsePay(ev(c.pay));
+        if (!r.ok) throw new Error(`invalid pay: ${r.reason}`);
+        pay = r.value;
+      }
+      const to = snp06.whereToPay(p, pay);
+      return to ? { address: to.address, relays: [...to.relays] } : { address: null, relays: null };
+    }
+    case "payment_script": {
+      const p = mustProvider(c.announcement);
+      const book = new snp06.OrderBook({ pubkey: p.event.pubkey, services: new Map([[p.d, snp06.termsOf(p)]]), quoteTtl: 600 });
+      const price = big(c.price);
+      await book.receive(ev(c.order), c.now ?? 0, () => price);
+      const outcomes = [];
+      for (const s of c.steps ?? []) {
+        const zr = ev(s.zap_request);
+        let hash = "0".repeat(64);
+        if (s.description_hash !== null && s.description_hash !== undefined) {
+          if (!bytes.isLowerHexOf(s.description_hash, 32)) throw new Error("hash");
+          hash = s.description_hash;
+        } else hash = snp05.descriptionHash(zr) ?? hash;
+        const r = book.payment(zr, { amountMsat: big(s.amount), descriptionHash: hash, settledAt: s.settled_at ?? 0 }, s.now ?? 0);
+        const m = r.messages[0];
+        outcomes.push([r.outcome, m && m.type === "status" ? m.status.state : null]);
+      }
+      const e = book.get(c.order.id);
+      return { outcomes, held: e?.held?.length ?? 0, paid: e?.paid ?? false };
+    }
+    case "cost": {
+      const cap = snp06.orderCap(termsOf(ev(c.announcement)), mustOrder(ev(c.order)));
+      return cap ? { cost: cap.amount.toString(), unit: cap.unit } : { cost: null, unit: null };
+    }
+    case "order_decision":
+      return decisionOut(snp06.decide(providerConfig(c), false, ev(c.rumor), c.now ?? 0, 0));
+    case "status":
+      return { valid: snp06.parseStatus(ev(c.rumor)) !== undefined };
+    case "status_merge":
+      return { merged: mergedOut(mustStatus(ev(c.earlier)), mustStatus(ev(c.later))) };
+    case "status_split":
+      return { parts: partsOut(ev(c.rumor), c.max_bytes) };
+    case "provider_script": {
+      const book = new snp06.OrderBook({ ...providerConfig(c), maxOpen: c.max_open ?? 0, quoteTtl: c.quote_ttl ?? 0 });
+      const messages = [];
+      for (const s of c.steps) {
+        const out = await providerStep(book, s.input);
+        messages.push(s.input.kind === "expired" ? out : out.map(message)); // expired: the ids
+      }
+      return { messages };
+    }
+    case "customer_script": {
+      const terms = termsOf(ev(c.announcement));
+      const ledger = new snp06.DeliveryLedger(); // one received store for the customer's orders
+      const customers = new Map(
+        Object.entries(c.orders).map(([name, r]) => [name, new snp06.Customer({ order: mustOrder(ev(r)), orderId: nostr.eventId(ev(r)), terms, ledger, margin: c.margin ?? 0 })]),
+      );
+      return {
+        results: c.steps.map((s) => {
+          const cu = customers.get(s.order);
+          if (!cu) throw new Error(`${s.case}: no order ${s.order}`);
+          return customerStep(cu, s.input);
+        }),
+      };
+    }
+    case "delivery": {
+      const ledger = new snp06.DeliveryLedger(); // one checker per order, one received store for all
+      const orders = c.orders.map((r, i) => {
+        const o = mustOrder(ev(r));
+        const n = (c.count ?? [])[i];
+        return n === null || n === undefined ? o : { ...o, count: n };
+      });
+      return { checks: c.deliveries.map((d) => deliveryCheck(ledger.receive(String(d.order), orders[d.order], [d.record])[0])) };
+    }
+  }
+  throw new Error(`unknown kind ${c.kind}`);
+}
+
+/** The outcomes of a P3 file. */
+export async function p3File(raw) {
+  const v = wellFormed(raw);
+  const cases = [];
+  for (const c of v.cases) {
+    let o;
+    try {
+      o = await outcome(c);
+    } catch (e) {
+      throw new Error(`${c.case}: ${e.message}`);
+    }
+    cases.push({ ...o, case: c.case, kind: c.kind });
+  }
+  return { cases };
+}

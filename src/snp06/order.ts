@@ -5,7 +5,7 @@
  * @module
  */
 import { isDecimal, isLowerHex, isLowerHexOf } from "../bytes.js";
-import { type EventTemplate, type Rumor, type Tag, isWssUrl, isXOnlyHex, makeRumor, tagsNamed } from "../nostr.js";
+import { type EventTemplate, type Rumor, type Tag, isWssUrl, isXOnlyHex, makeRumor, tagsNamed, createdAtOutOfRange } from "../nostr.js";
 import { type ZBit, parseZBit, target, weight } from "../snp01/index.js";
 import * as snp03 from "../snp03/index.js";
 import { DEFAULT_HORIZON, KIND_PROVIDER, type Price, type ProviderAnnouncement } from "../snp03/index.js";
@@ -107,7 +107,7 @@ export function orderRumor(o: Order, customer: string, createdAt: number): Rumor
 }
 
 /** Why {@link parseOrder} read no order: another kind, or no valid expiration (both dropped without answer), or check 1. */
-export type OrderParseError = "kind" | "expiration" | "invalid-tag";
+export type OrderParseError = "kind" | "created-at-range" | "expiration" | "invalid-tag";
 
 /**
  * Reads a `kind:1724` rumor's tags (SNP-06 §The order, check 1, and §Expiration): `kind` for another kind,
@@ -117,6 +117,7 @@ export type OrderParseError = "kind" | "expiration" | "invalid-tag";
  */
 export function parseOrder(r: { kind: number; tags: Tag[] }): { ok: true; order: Order } | { ok: false; error: OrderParseError } {
   if (r.kind !== KIND_ORDER) return { ok: false, error: "kind" };
+  if (createdAtOutOfRange(r)) return { ok: false, error: "created-at-range" };
   const expiration = rumorExpiration(r);
   if (expiration === undefined) return { ok: false, error: "expiration" };
   const bad = { ok: false as const, error: "invalid-tag" as const };
@@ -200,7 +201,7 @@ export function orderCost(price: Pick<Price, "amount" | "zbit">, z: ZBit, count:
   return (num + den - 1n) / den;
 }
 
-/** An order's cost cap under the terms, in the price's unit; `undefined` when the terms do not price its algorithm (the price is then whatever the invoice asks) or `z` is not a Z-bit. */
+/** An order's cost cap under the terms, in the price's unit; `undefined` when the terms do not price its algorithm (the price is then whatever the quote asks) or `z` is not a Z-bit. */
 export function orderCap(t: Terms, o: Pick<Order, "g" | "z" | "count">): { amount: bigint; unit: string } | undefined {
   const p = t.prices.get(o.g);
   const z = parseZBit(o.z);
