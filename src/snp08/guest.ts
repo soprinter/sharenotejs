@@ -207,7 +207,7 @@ export function rigReport(v: RigView, e: string, requester: string, scope: Scope
     totals.set(w.algorithm, (totals.get(w.algorithm) ?? 0n) + (typeof w.rate === "bigint" ? w.rate : 0n));
   }
   const rates: AlgorithmRate[] = [...totals.keys()].sort(byBytes).map((algorithm) => ({ algorithm, rate: totals.get(algorithm)! }));
-  const found: FoundBlock[] = (v.found ?? []).filter((f) => mine(f.identities)).map(({ chain, hash, state }) => ({ chain, hash, state }));
+  const found: FoundBlock[] = (v.found ?? []).filter((f) => mine(f.identities)).map(({ chain, hash, state, reason }) => ({ chain, hash, state, ...(reason !== undefined ? { reason } : {}) }));
   const rp: Report = {
     scope,
     e,

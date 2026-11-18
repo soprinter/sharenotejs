@@ -32,16 +32,24 @@ export type Work = "ask" | "usual";
  * Why some of a balance is not paid yet (SNP-08 §Amounts): `no-pay-address` — the guest has no usable Pay
  * announcement (SNP-05 §Zaps), its pay waits until it publishes one; `cap-reached` — the current period's cap is
  * spent, notes until its end are not paid (SNP-04 §Per note); `below-min` — some unpaid amount is below the guest's
- * Pay min (SNP-03) and carried to a later zap (SNP-05).
+ * Pay min (SNP-03) and carried to a later zap (SNP-05); `period-open` — some unpaid amount is from a period not yet
+ * ended, or whose final part is not yet published: it is paid after that part (SNP-05 §Settling) — routine settlement
+ * lag, never money owed late.
  */
-export type Flag = "no-pay-address" | "cap-reached" | "below-min";
+export type Flag = "no-pay-address" | "cap-reached" | "below-min" | "period-open";
 /** A balance's unit, as the `balance` tag spells a sharenote.types.v1 Amount unit. */
 export type UnitName = "lightning-msat" | "chain-sat" | "chain-msat";
 /** A found block's state. */
 export type BlockState = "pending" | "accepted" | "stale" | "rejected" | "matured" | "orphaned";
 
 export const UNIT_NAMES: readonly UnitName[] = Object.freeze(["lightning-msat", "chain-sat", "chain-msat"]);
-export const FLAGS: readonly Flag[] = Object.freeze(["no-pay-address", "cap-reached", "below-min"]);
+export const FLAGS: readonly Flag[] = Object.freeze(["no-pay-address", "cap-reached", "below-min", "period-open"]);
+/** SNP-07's reason for a block the NSP never sent: with `stale`, shown as "not sent by the NSP", never as a lost race. */
+export const REASON_NOT_DELIVERED = "not-delivered";
+/** SNP-07's block reasons, as a `found` tag carries them (closed and append-only there). */
+export const FOUND_REASONS: readonly string[] = Object.freeze(["aux-root-mismatch", "not-delivered", "untracked", "node-rejected", "block-malformed", "coinbase-mismatch"]);
+/** Whether `s` is a reason code: one or more of `a-z 0-9 -` (one this reader may not know: shown as unknown). */
+export const isFoundReason = (s: unknown): s is string => typeof s === "string" && /^[a-z0-9-]+$/.test(s);
 export const BLOCK_STATES: readonly BlockState[] = Object.freeze(["pending", "accepted", "stale", "rejected", "matured", "orphaned"]);
 
 const isUnitName = (s: unknown): s is UnitName => typeof s === "string" && (UNIT_NAMES as readonly string[]).includes(s);
@@ -84,8 +92,8 @@ export interface Worker {
 
 /**
  * A guest's pay under one offer in one (unit, chain): earned, paid and unpaid (= earned − paid) over every period of
- * that offer since the guest's identity first worked under it at this rig (SNP-08 §Amounts), and why some is not
- * paid yet. Amounts of different (unit, chain) are never added. `chain` is `""` for lightning-msat.
+ * that offer since the guest's identity first worked under it at any rig of the offer — issuer-wide, as the offer's
+ * SNP-05 receipts and payouts know no rig (SNP-08 §Amounts) —, and why some is not paid yet. Amounts of different (unit, chain) are never added. `chain` is `""` for lightning-msat.
  */
 export interface Balance {
   /** The SNP-04 offer's event id, 64 lowercase hex. */
@@ -98,12 +106,22 @@ export interface Balance {
   readonly flags: readonly Flag[];
 }
 
+/** The `found` tag of a block: chain, hash, state, and the reason when there is one. */
+function foundTag(f: FoundBlock): Tag {
+  return f.reason !== undefined ? ["found", f.chain, f.hash, f.state, f.reason] : ["found", f.chain, f.hash, f.state];
+}
+
 /** A report's `found` tag: a block found by the workers the report covers. */
 export interface FoundBlock {
   readonly chain: string;
   /** 64 lowercase hex, the chain's display order. */
   readonly hash: string;
   readonly state: BlockState;
+  /**
+   * The block's SNP-07 BlockState reason the rig copied (SNP-08 §Found reasons): absent for none, else a code of
+   * `a-z 0-9 -` — one this reader may not know, shown as unknown. A value that is not a code is dropped when read.
+   */
+  readonly reason?: string;
 }
 
 /**
@@ -218,7 +236,7 @@ export function checkReport(rp: Report): string | undefined {
   }
   const blocks = new Set<string>();
   for (const f of found) {
-    if (!isChainId(f?.chain) || !hex64(f.hash) || !isBlockState(f.state)) return "found";
+    if (!isChainId(f?.chain) || !hex64(f.hash) || !isBlockState(f.state) || (f.reason !== undefined && !isFoundReason(f.reason))) return "found";
     const k = `${f.chain}\u0000${f.hash}`;
     if (blocks.has(k)) return "found";
     blocks.add(k);
@@ -260,7 +278,7 @@ function workerTags(w: Worker): Tag[] {
 export function reportRumors(rp: Report, rig: string, createdAt: number, maxBytes = 0): Rumor[] {
   const why = checkReport({ ...rp, count: undefined });
   if (why) throw new TypeError(`snp08: malformed report: ${why}`);
-  const items: Tag[][] = [...rp.workers.map(workerTags), ...(rp.found ?? []).map((f) => [["found", f.chain, f.hash, f.state]])];
+  const items: Tag[][] = [...rp.workers.map(workerTags), ...(rp.found ?? []).map((f) => [foundTag(f)])];
   const global = globalTags(rp, rp.workers.length);
   const build = (group: Tag[][], part: number, parts: number): Rumor => {
     const tags: Tag[] = global.map((t) => [...t]);
@@ -448,7 +466,8 @@ export function parseReport(r: { kind: number; tags: Tag[]; created_at?: number 
         if (blocks.has(k)) return bad("a block found twice");
         blocks.add(k);
         if (!isBlockState(t[3])) skipped.push([...t]);
-        else found.push({ chain: t[1]!, hash: t[2]!, state: t[3] });
+        // a 5th element that is a reason code is the block's reason; any other value is dropped (the state shown alone)
+        else found.push({ chain: t[1]!, hash: t[2]!, state: t[3], ...(isFoundReason(t[4]) ? { reason: t[4] } : {}) });
         break;
       }
       case "part": {

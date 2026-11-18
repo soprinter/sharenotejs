@@ -40,7 +40,7 @@ function reportOut(rumor, scope) {
     work: rp.work ?? null,
     workers: rp.workers.map((w) => w.name),
     balances: (rp.balances ?? []).map((b) => [b.offer, b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), [...b.flags]]),
-    found: (rp.found ?? []).map((f) => [f.chain, f.hash, f.state]),
+    found: (rp.found ?? []).map((f) => (f.reason !== undefined ? [f.chain, f.hash, f.state, f.reason] : [f.chain, f.hash, f.state])),
     skipped: (rp.skipped ?? []).map((t) => t[0]),
   };
 }
@@ -97,7 +97,7 @@ function rigView(r) {
     queue: r.queue ?? 0,
     workers,
     balances,
-    found: (r.found ?? []).map((f) => ({ chain: f.chain ?? "", hash: f.hash ?? "", state: f.state ?? "", identities: f.identities ?? [] })),
+    found: (r.found ?? []).map((f) => ({ chain: f.chain ?? "", hash: f.hash ?? "", state: f.state ?? "", ...(f.reason ? { reason: f.reason } : {}), identities: f.identities ?? [] })),
   };
 }
 
@@ -105,7 +105,8 @@ function rigView(r) {
 const list = (a) => (a.length > 0 ? a : null);
 
 function statusOut(s) {
-  const m = { d: s.d, e: s.e, state: s.state };
+  const m = { d: s.d, state: s.state };
+  if (s.e !== "") m.e = s.e; // a created-at-range refusal names no rumor
   if (s.g !== undefined) m.g = s.g;
   if (s.z !== undefined) m.z = s.z;
   if (s.queue !== undefined) m.queue = s.queue;

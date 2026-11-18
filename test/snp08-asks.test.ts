@@ -10,8 +10,12 @@ type Any = any;
 const CASES = vector("snp08-asks.json").cases as Any[];
 const of = (k: string) => CASES.filter((c) => c.kind === k);
 
-/** A status as the vectors write it: progress as [notes, Z-bit]. */
-const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
+/** A status as the vectors write it: progress as [notes, Z-bit], no e when it names no rumor (created-at-range). */
+const asVector = (st: Status) => {
+  const { e, ...rest } = st;
+  const out: Any = e === "" ? rest : st;
+  return st.progress ? { ...out, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : out;
+};
 
 function step(rig: Rig, i: Any): Status[] {
   switch (i.kind) {
@@ -84,8 +88,9 @@ describe("snp08-asks.json", () => {
     expect(r.ok ? "valid" : r.reason).toBe(c.expect.answer);
   });
 
-  // P3 R1 PAR-03: an ask created after 2^53 − 1 is refused created-at-range before any tag is read, and the status
-  // names its rumor; a later in-range version is not blocked by it, and a running ask is never displaced by one
+  // P3 R1 PAR-03, P3 R2 P3F2-1: an ask created after 2^53 − 1 is refused created-at-range before any tag is read, and
+  // the status names no rumor (no id is computed over such a created_at: no e tag); a later in-range version is not
+  // blocked by it, and a running ask is never displaced by one
   describe("attack: created_at past 2^53 − 1", () => {
     const OWNER = "a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102";
     const D = "dd".repeat(32);
@@ -98,16 +103,30 @@ describe("snp08-asks.json", () => {
     });
     const rig = () => new Rig({ owners: { [OWNER]: 1 }, algorithms: ["scrypt-aux"], defaultZ: "10z00", store: new MemoryRigStore() });
 
-    it("at 2^53 − 1 accepted, at 2^53 and past refused created-at-range naming the rumor", () => {
+    it("at 2^53 − 1 accepted, at 2^53 and past refused created-at-range naming no rumor", () => {
       const ok = rig();
       expect(ok.ask(ask(Number.MAX_SAFE_INTEGER), NOW).map((st) => st.state)).not.toContain("refused");
       expect(ok.running?.d).toBe(D);
       for (const c of [2 ** 53, 2 ** 53 + 2, 1e300]) {
         const [st] = rig().ask(ask(c), NOW);
         expect(st, String(c)).toMatchObject({ d: D, state: "refused", reason: "created-at-range" });
-        expect(st!.e).toMatch(/^[0-9a-f]{64}$/);
-        expect(parseStatus(statusTemplate(st!, NOW))).toEqual(st);
+        expect(st!.e).toBe("");
+        const t = statusTemplate(st!, NOW);
+        expect(t.tags.some((x) => x[0] === "e")).toBe(false);
+        expect(parseStatus(t)).toEqual(st);
       }
+    });
+
+    it("a status reader holds e to the reason: none exactly on a created-at-range refusal", () => {
+      const status = (tags: string[][]) => ({ kind: 1729, tags: [["d", D], ...tags] });
+      const E = ["e", "ee".repeat(32)];
+      expect(parseStatus(status([["state", "refused"], ["reason", "created-at-range"]]))).toMatchObject({ e: "" });
+      expect(parseStatus(status([E, ["state", "refused"], ["reason", "created-at-range"]]))).toBeUndefined(); // names a rumor it cannot have
+      expect(parseStatus(status([["state", "refused"], ["reason", "invalid-tag"]]))).toBeUndefined(); // every other status names one
+      expect(parseStatus(status([E, E, ["state", "refused"], ["reason", "invalid-tag"]]))).toBeUndefined();
+      expect(parseStatus(status([["state", "done"]]))).toBeUndefined();
+      expect(() => statusTemplate({ d: D, e: "", state: "done" }, NOW)).toThrow();
+      expect(() => statusTemplate({ d: D, e: "ee".repeat(32), state: "refused", reason: "created-at-range" }, NOW)).toThrow();
     });
 
     it("refused even when its tags are also malformed: the bound is checked first", () => {

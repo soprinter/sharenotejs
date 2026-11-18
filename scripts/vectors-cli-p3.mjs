@@ -96,10 +96,20 @@ async function outcome(c) {
   switch (c.kind) {
     // ------------------------------------------------------------ SNP-01
     case "event_id": {
-      // the event as JSON.parse reads its text (an unpaired surrogate escape stays one, and the serialization reads
-      // it as U+FFFD), its NIP-01 serialization and id, and whether it verifies (never an exception)
-      const e = ev(JSON.parse(c.event_json));
+      // the event as SNP-01 §Reading an event reads its text (an unpaired surrogate escape becomes U+FFFD), its
+      // NIP-01 serialization and id, and whether it verifies (never an exception)
+      const r = nostr.readEvent(c.event_json);
+      if (!r.ok) throw new Error(`event_id: ${r.error}`);
+      const e = ev(r.event);
       return { id: nostr.eventId(e), serialized: nostr.serializeEvent(e), valid: nostr.verifyEvent(e) };
+    }
+    case "event_read": {
+      // SNP-01 §Reading an event: malformed, created-at-range (no id computed), or the event read: its id, its
+      // content and whether it verifies
+      const r = nostr.readEvent(c.event_json);
+      if (!r.ok) return { read: r.error };
+      const e = ev(r.event);
+      return { read: "ok", id: nostr.eventId(e), content: e.content, valid: nostr.verifyEvent(e) };
     }
     // ------------------------------------------------------------ SNP-03
     case "nsp": {

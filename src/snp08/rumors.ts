@@ -135,7 +135,10 @@ export type AskReason =
 export interface Status {
   /** The ask id; empty when the refused rumor had none. */
   readonly d: string;
-  /** Rumor id of the version applied; for a refused version, the refused rumor. */
+  /**
+   * Rumor id of the version applied; for a refused version, the refused rumor. `""` (no `e` tag) exactly for a
+   * `created-at-range` refusal: SNP-01 computes no id over such a created_at, so that refusal names no rumor.
+   */
   readonly e: string;
   readonly state: AskState;
   /** Resolved algorithm, when queued or running. */
@@ -159,7 +162,9 @@ export interface StatusExtras {
 
 /** The status rumor template. Throws when the tags do not fit the state ({@link parseStatus}). */
 export function statusTemplate(s: Status, createdAt: number, extras: StatusExtras = {}): EventTemplate {
-  const tags: Tag[] = [["d", s.d], ["e", s.e], ["state", s.state]];
+  const tags: Tag[] = [["d", s.d]];
+  if (s.e !== "") tags.push(["e", s.e]);
+  tags.push(["state", s.state]);
   if (s.g !== undefined) tags.push(["g", s.g]);
   if (s.z !== undefined) tags.push(["z", s.z]);
   if (s.queue !== undefined) tags.push(["queue", String(s.queue)]);
@@ -182,7 +187,8 @@ export function isReasonOf(reason: string, state: AskState): reason is AskReason
 }
 
 /**
- * Reads a status rumor; `undefined` when it is not one. `d`, `e` (64 hex) and `state` are required; `g` and `z`
+ * Reads a status rumor; `undefined` when it is not one. `d` and `state` are required, `e` (64 hex) on every status
+ * but a `created-at-range` refusal, which has none (SNP-08 §The status); `g` and `z`
  * present exactly while queued or running; `queue` (at least 1) exactly while queued; `progress` in any state, with at
  * least one note and a Z-bit; `rate` only while running; `reason` exactly when refused or failed, a code of that
  * state. No tag of these appears twice.
@@ -195,7 +201,7 @@ export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusE
   const d = one("d");
   const e = one("e");
   const state = one("state");
-  if (d === undefined || e === undefined || !isLowerHexOf(e, 32) || state === undefined || !STATES.includes(state)) return undefined;
+  if (d === undefined || (e !== undefined && !isLowerHexOf(e, 32)) || state === undefined || !STATES.includes(state)) return undefined;
   const live = state === "queued" || state === "running";
   const g = one("g");
   const z = one("z");
@@ -220,9 +226,10 @@ export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusE
   const reason = one("reason");
   if ((reasonTags.length > 0) !== (state === "refused" || state === "failed")) return undefined;
   if (reasonTags.length > 0 && (reason === undefined || !isReasonOf(reason, state as AskState))) return undefined;
+  if ((e !== undefined) === (reason === "created-at-range")) return undefined; // e names the version, except there
   return {
     d,
-    e,
+    e: e ?? "",
     state: state as AskState,
     ...(live ? { g: g!, z: z! } : {}),
     ...(queue !== undefined ? { queue: Number(queue) } : {}),

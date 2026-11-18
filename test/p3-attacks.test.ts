@@ -51,8 +51,9 @@ describe("protojson reader: JSON abuse", () => {
     expect(() => parseStrictJson('{"id":1,"\\u0069d":2}')).toThrow(ProtoJsonError);
   });
 
-  it("numbers keep their token: 2^64 + 1 is not 2^64, and a uint32 past 2^32 − 1 is refused", () => {
-    expect(canonicalJson(parseStrictJson("[18446744073709551617, 1.0, 1e2, -0]"))).toBe("[18446744073709551617,1.0,1e2,-0]");
+  it("numbers keep their token: 2^64 + 1 is not 2^64; a non-integer literal anywhere is refused; a uint32 has one form", () => {
+    expect(canonicalJson(parseStrictJson("[18446744073709551617, -5]"))).toBe("[18446744073709551617,-5]");
+    for (const n of ["1.0", "1e2", "-0", "1E0", "0.5"]) expect(() => parseStrictJson(`[${n}]`), n).toThrow(ProtoJsonError);
     const big = (ppm: string) => BASE.replace('"ppm":10000', `"ppm":${ppm}`);
     const usable = (c: string) => {
       const r = parse(c);
@@ -60,11 +61,10 @@ describe("protojson reader: JSON abuse", () => {
     };
     expect(usable(big("4294967296"))).toEqual(["other"]); // not a uint32: that group malformed
     expect(usable(big("9007199254740993"))).toEqual(["other"]);
-    expect(usable(big('"10000"'))).toEqual(["scrypt-main", "other"]); // protojson: a uint32 may be a string
-    expect(usable(big("1e4"))).toEqual(["scrypt-main", "other"]); // and an integral exponent form
-    expect(usable(big("10000.5"))).toEqual(["other"]);
-    expect(usable(big('" 10000"'))).toEqual(["other"]);
-    expect(usable(big("-1"))).toEqual(["other"]);
+    expect(usable(big('"10000"'))).toEqual(["scrypt-main", "other"]); // a uint32 may be a string holding exactly the literal
+    expect(usable(big("1e4"))).toBe("content"); // P3R2-ATT-05: an exponent form is no integer literal: the whole content
+    expect(usable(big("10000.0"))).toBe("content");
+    for (const f of ['"1e4"', '"+10000"', '"010000"', '" 10000"', '"-0"', '"0x2710"', "-1"]) expect(usable(big(f)), f).toEqual(["other"]);
   });
 
   it("an hourly price is a decimal string of at most 40 digits, never a JSON number", () => {
@@ -107,7 +107,7 @@ describe("protojson reader: JSON abuse", () => {
   it("unknowns compare as canonical JSON: key order and escaping do not matter, values do", () => {
     const a = strictDecode(parseStrictJson('{"id":"g","x":{"b":1,"a":"\\u00e9"}}'), "Group").unknowns;
     const b = strictDecode(parseStrictJson('{"x":{"a":"é","b":1},"id":"g"}'), "Group").unknowns;
-    const c = strictDecode(parseStrictJson('{"id":"g","x":{"a":"é","b":1.0}}'), "Group").unknowns;
+    const c = strictDecode(parseStrictJson('{"id":"g","x":{"a":"é","b":2}}'), "Group").unknowns;
     expect(a).toEqual(b);
     expect(a).not.toEqual(c);
   });

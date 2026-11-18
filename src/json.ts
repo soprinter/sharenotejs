@@ -124,3 +124,172 @@ class Reader {
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------- strict reading
+
+/** A JSON value as read: objects keep their key order, numbers their token. */
+export type JsonValue = null | boolean | string | JsonNumber | JsonValue[] | JsonObject;
+
+/** A JSON object as read: each key once, in order. */
+export class JsonObject {
+  readonly vals = new Map<string, JsonValue>();
+  get keys(): string[] {
+    return [...this.vals.keys()];
+  }
+  get(k: string): JsonValue | undefined {
+    return this.vals.get(k);
+  }
+  has(k: string): boolean {
+    return this.vals.has(k);
+  }
+}
+
+/** The deepest nesting of objects and arrays any SNP JSON text may have, the outermost value at depth 1 (SNP-01 §Reading JSON). */
+export const MAX_DEPTH = 64;
+
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+/** Text that is not strict JSON: not exactly one RFC 8259 value, a duplicate key, or nesting past {@link MAX_DEPTH}. */
+export class StrictJsonError extends SyntaxError {
+  constructor(message: string) {
+    super(`not strict JSON: ${message}`);
+    this.name = "StrictJsonError";
+  }
+}
+
+/**
+ * Reads JSON text the one way every Sharenote SDK reads it (SNP-01 §Reading JSON): exactly one RFC 8259 value and
+ * nothing after it; object keys compared exactly (case-sensitive), each at most once per object; nesting at most
+ * {@link MAX_DEPTH}; objects as {@link JsonObject} (a `Map`, so no key reaches a prototype), numbers as
+ * {@link JsonNumber} (their literal, never rounded). A lone surrogate escape decodes to U+FFFD, as the reference
+ * decoder reads it. Iterative: deep text never exhausts the stack. Throws {@link StrictJsonError}.
+ */
+export function parseStrictJson(text: string): JsonValue {
+  let i = 0;
+  const fail = (m = "syntax error"): never => {
+    throw new StrictJsonError(`${m} at ${i}`);
+  };
+  const ws = () => {
+    for (let c = text.charCodeAt(i); c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d; c = text.charCodeAt(++i));
+  };
+  const str = (): string => {
+    const start = i++;
+    for (;;) {
+      const c = text[i++];
+      if (c === undefined) fail("unterminated string");
+      if (c === "\\") i++;
+      else if (c === '"') break;
+    }
+    let s: string;
+    try {
+      s = JSON.parse(text.slice(start, i)) as string;
+    } catch {
+      return fail("bad string");
+    }
+    return s.replace(LONE_SURROGATE, "�");
+  };
+  const scalar = (): JsonValue => {
+    const c = text[i];
+    if (c === '"') return str();
+    for (const [w, v] of [["true", true], ["false", false], ["null", null]] as const)
+      if (text.startsWith(w, i)) {
+        i += w.length;
+        return v;
+      }
+    NUMBER.lastIndex = i;
+    const m = NUMBER.exec(text);
+    if (!m) return fail();
+    i += m[0].length;
+    return new JsonNumber(m[0]);
+  };
+  // containers under construction; for an object, the key awaiting its value
+  type Frame = { c: JsonValue[] | JsonObject; key?: string };
+  const stack: Frame[] = [];
+  let root: JsonValue | undefined;
+  const put = (v: JsonValue) => {
+    const top = stack[stack.length - 1];
+    if (!top) root = v;
+    else if (Array.isArray(top.c)) top.c.push(v);
+    else top.c.vals.set(top.key!, v);
+  };
+  const open = (): boolean => {
+    ws();
+    const c = text[i];
+    if (c === "{" || c === "[") {
+      if (stack.length >= MAX_DEPTH) fail("nested too deeply");
+      i++;
+      const f: Frame = { c: c === "{" ? new JsonObject() : [] };
+      put(f.c);
+      stack.push(f);
+      return true;
+    }
+    put(scalar());
+    return false;
+  };
+  const key = (f: Frame) => {
+    ws();
+    if (text[i] !== '"') fail();
+    const k = str();
+    if ((f.c as JsonObject).has(k)) fail(`duplicate key ${JSON.stringify(k)}`);
+    ws();
+    if (text[i++] !== ":") fail();
+    f.key = k;
+    (f.c as JsonObject).vals.set(k, null); // reserves the key in order
+  };
+  // the first value
+  let opened = open();
+  for (;;) {
+    const f = stack[stack.length - 1];
+    if (!f) break;
+    ws();
+    const isObj = !Array.isArray(f.c);
+    const empty = isObj ? (f.c as JsonObject).vals.size === 0 : (f.c as JsonValue[]).length === 0;
+    if (opened && empty) {
+      // just opened: either closes at once or holds a first element
+      if (text[i] === (isObj ? "}" : "]")) {
+        i++;
+        stack.pop();
+        opened = false;
+        continue;
+      }
+      if (isObj) key(f);
+      opened = open();
+      continue;
+    }
+    const c = text[i++];
+    if (c === (isObj ? "}" : "]")) {
+      stack.pop();
+      opened = false;
+      continue;
+    }
+    if (c !== ",") fail();
+    if (isObj) key(f);
+    opened = open();
+  }
+  ws();
+  if (i !== text.length) fail("data after the value");
+  return root!;
+}
+
+/** Whether `s` is an unsigned integer literal: `0`, or 1–9 followed by digits — no sign, fraction, exponent or leading zero. */
+export function isUintLiteral(s: string): boolean {
+  return /^(?:0|[1-9][0-9]*)$/.test(s);
+}
+
+/** Whether `s` is an integer literal: {@link isUintLiteral}, or `-` followed by a non-zero one (`-0` is not one). */
+export function isIntLiteral(s: string): boolean {
+  return isUintLiteral(s) || /^-[1-9][0-9]*$/.test(s);
+}
+
+/** Whether every number in `v` (a {@link parseStrictJson} value) is an integer literal. Iterative. */
+export function allIntegers(v: JsonValue): boolean {
+  const todo: JsonValue[] = [v];
+  while (todo.length > 0) {
+    const x = todo.pop()!;
+    if (x instanceof JsonNumber) {
+      if (!isIntLiteral(x.source)) return false;
+    } else if (Array.isArray(x)) for (const e of x) todo.push(e);
+    else if (x instanceof JsonObject) for (const e of x.vals.values()) todo.push(e);
+  }
+  return true;
+}

@@ -1,10 +1,11 @@
-// SNP-01 §Event ids (P3 R1 PAR-01/02): every case of test/fixtures/vectors/snp01-events.json (a byte copy of snps
-// vectors/, its SHA-256 in MANIFEST) read through the package source — the event as JSON.parse reads its text, its
-// serialization, id and verdict — plus this SDK's attacks on the serialization and on verification.
+// SNP-01 §Event ids and §Reading an event (P3 R1 PAR-01/02, P3 R2 P3F2-1): every case of
+// test/fixtures/vectors/snp01-events.json (a byte copy of snps vectors/, its SHA-256 in MANIFEST) read through the
+// package source — the event as readEvent reads its text, its serialization, id and verdict, or the reading refused —
+// plus this SDK's attacks on the reading, the serialization and on verification.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/bytes.js";
-import { eventId, serializeEvent, signEvent, verifyEvent } from "../src/nostr.js";
+import { eventId, readEvent, serializeEvent, signEvent, verifyEvent } from "../src/nostr.js";
 import { NOW, SK, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -12,16 +13,85 @@ type Any = any;
 const CASES = vector("snp01-events.json").cases as Any[];
 
 describe("snp01-events.json", () => {
-  it("has the 15 event_id cases", () => {
-    expect(CASES.length).toBe(15);
-    expect(CASES.every((c) => c.kind === "event_id")).toBe(true);
+  it("has the 15 event_id and 67 event_read cases", () => {
+    expect(CASES.filter((c) => c.kind === "event_id").length).toBe(15);
+    expect(CASES.filter((c) => c.kind === "event_read").length).toBe(67);
+    expect(CASES.length).toBe(82);
   });
 
   it.each(CASES.map((c) => [c.case, c]))("%s", (_name, c) => {
-    const e = JSON.parse(c.event_json);
-    expect(serializeEvent(e)).toBe(c.expect.serialized);
-    expect(eventId(e)).toBe(c.expect.id);
-    expect(verifyEvent(e)).toBe(c.expect.valid);
+    const r = readEvent(c.event_json);
+    if (c.kind === "event_id") {
+      expect(r.ok).toBe(true);
+      const e = { id: "", sig: "", ...(r as Any).event };
+      expect(serializeEvent(e)).toBe(c.expect.serialized);
+      expect(eventId(e)).toBe(c.expect.id);
+      expect(verifyEvent(e)).toBe(c.expect.valid);
+      return;
+    }
+    if (!r.ok) {
+      expect({ read: r.error }).toEqual(c.expect);
+      return;
+    }
+    const e = { id: "", sig: "", ...r.event };
+    expect({ read: "ok", id: eventId(e), content: e.content, valid: verifyEvent(e) }).toEqual(c.expect);
+  });
+});
+
+describe("attack: reading an event (SNP-01 §Reading an event)", () => {
+  const good = signEvent({ kind: 1, created_at: NOW, tags: [["t", "x"]], content: "hi" }, sk(SK.ALICE));
+  const text = JSON.stringify(good);
+  const swap = (from: string, to: string) => text.replace(from, to);
+
+  it("JSON.parse would read these as the event; readEvent refuses every one (no equivocation across SDKs)", () => {
+    const forms = [
+      text.slice(0, -1) + `,"content":"other"}`, // a duplicate key: JSON.parse keeps the last
+      text.slice(0, -1) + `,"Content":"other"}`, // a case variant: another SDK might fold it
+      swap(`"kind":1`, `"kind":1.0`),
+      swap(`"kind":1`, `"kind":1e0`),
+      swap(`"created_at":${NOW}`, `"created_at":${NOW}.0`),
+      swap(`"created_at":${NOW}`, `"created_at":0${NOW}`),
+      swap(good.sig, good.sig.toUpperCase()),
+      text + " {}",
+    ];
+    for (const f of forms) expect(readEvent(f), f.slice(-60)).toEqual({ ok: false, error: "malformed" });
+  });
+
+  it("created_at past 2^53 − 1 is decided on the literal (no id), even where a double would round it into range", () => {
+    for (const lit of ["9007199254740992", "9007199254740993", "18446744073709551615", "18446744073709551616", "1" + "0".repeat(30)]) {
+      const r = readEvent(swap(`"created_at":${NOW}`, `"created_at":${lit}`));
+      expect(r.ok, lit).toBe(false);
+      expect((r as Any).error).toBe("created-at-range");
+    }
+    expect(readEvent(swap(`"created_at":${NOW}`, `"created_at":9007199254740991`)).ok).toBe(true);
+    // malformed wins over the range
+    expect(readEvent(swap(`"created_at":${NOW}`, `"created_at":9007199254740992`).replace(`"kind":1`, `"kind":1.0`))).toEqual({ ok: false, error: "malformed" });
+  });
+
+  it("an empty tag [] is a tag: read, hashed, and verifies when signed over it (P3R2-ATT-03)", () => {
+    const e = signEvent({ kind: 31725, created_at: NOW, tags: [[], ["d", "x"], []], content: "" }, sk(SK.ALICE));
+    expect(verifyEvent(e)).toBe(true);
+    const r = readEvent(JSON.stringify(e));
+    expect(r.ok && r.event.tags).toEqual([[], ["d", "x"], []]);
+    expect(verifyEvent({ ...e, tags: [["d", "x"]] })).toBe(false); // dropping it changes the id
+  });
+
+  it("nesting past 64 levels is refused without exhausting the stack", () => {
+    const deep = swap(`"tags":[["t","x"]]`, `"tags":${"[".repeat(100000)}${"]".repeat(100000)}`);
+    expect(deep).not.toBe(text);
+    expect(readEvent(deep)).toEqual({ ok: false, error: "malformed" });
+  });
+
+  it("property: readEvent(JSON.stringify(signed)) is the event, for any content and tag", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.string(), (content, tag) => {
+        const e = signEvent({ kind: 1, created_at: NOW, tags: [["t", tag]], content }, sk(SK.BOB));
+        const r = readEvent(JSON.stringify(e));
+        expect(r.ok).toBe(true);
+        expect(verifyEvent({ id: "", sig: "", ...(r as Any).event })).toBe(true);
+      }),
+      { numRuns: 100 },
+    );
   });
 });
 

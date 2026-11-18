@@ -6,10 +6,8 @@
  */
 import { randomBytes } from "@noble/hashes/utils.js";
 import { decrypt, encrypt, getConversationKey } from "nostr-tools/nip44";
-import { isLowerHexOf } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isEventShape, isWssUrl, isXOnlyHex, makeRumor, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
+import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isWssUrl, isXOnlyHex, makeRumor, readEvent, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
 import type { Filter } from "../snp01/index.js";
-import { parseJson } from "../json.js";
 
 /** The seal kind. */
 export const KIND_SEAL = 13;
@@ -107,30 +105,29 @@ function isWrapFor(w: unknown, recipient: string): w is NostrEvent {
   return verifyEvent(w) && w.kind === KIND_GIFT_WRAP && tagsNamed(w.tags, "p").some((t) => t[0] === recipient);
 }
 
-/** Reads the seal out of the decrypted wrap content. */
+/** Reads the seal out of the decrypted wrap content under SNP-01 §Reading an event: a signed `kind:13`. */
 function readSeal(json: string): NostrEvent | undefined {
-  let seal: unknown;
-  try {
-    seal = parseJson(json); // a kind or created_at with a fraction or exponent is no NIP-01 integer
-  } catch {
-    return undefined;
-  }
+  const r = readEvent(json);
+  if (!r.ok) return undefined;
+  const seal = { id: "", sig: "", ...r.event };
   return verifyEvent(seal) && seal.kind === KIND_SEAL ? seal : undefined;
 }
 
-/** Checks the decrypted rumor against its seal: well-shaped with its id, and authored by the seal's key. */
+/**
+ * Checks the decrypted rumor against its seal, read under SNP-01 §Reading an event (so a text another SDK reads
+ * differently — keys in another case or twice, a non-integer number, upper-case hex — is never a rumor): its id, when
+ * it carries one, its hash, and authored by the seal's key. A rumor whose created_at is past 2^53 − 1 is returned
+ * with no id (`""`), for a rig to refuse `created-at-range` naming no rumor; every other reader drops it.
+ */
 function readRumor(json: string, seal: NostrEvent): Unwrapped {
-  let rumor: unknown;
-  try {
-    rumor = parseJson(json); // a kind or created_at with a fraction or exponent is no NIP-01 integer
-  } catch {
-    return { ok: false, reason: "rumor" };
-  }
-  if (!isEventShape(rumor)) return { ok: false, reason: "rumor" };
-  const r = rumor as Rumor;
-  if (!isLowerHexOf(r.pubkey, 32) || r.id !== eventId(r)) return { ok: false, reason: "rumor" };
-  if (r.pubkey !== seal.pubkey) return { ok: false, reason: "author" };
-  return { ok: true, rumor: { kind: r.kind, created_at: r.created_at, tags: r.tags, content: r.content, pubkey: r.pubkey, id: r.id } };
+  const r = readEvent(json);
+  if (!r.ok && r.error !== CREATED_AT_RANGE) return { ok: false, reason: "rumor" };
+  const e = r.ok ? r.event : (r as { event: Rumor }).event;
+  const rumor = { kind: e.kind, created_at: e.created_at, tags: e.tags, content: e.content, pubkey: e.pubkey };
+  const id = r.ok ? eventId(rumor) : "";
+  if (r.ok && e.id !== undefined && e.id !== id) return { ok: false, reason: "rumor" };
+  if (e.pubkey !== seal.pubkey) return { ok: false, reason: "author" };
+  return { ok: true, rumor: { ...rumor, id } };
 }
 
 /** The synchronous {@link unwrap} over a decryption with the recipient's key. */

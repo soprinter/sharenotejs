@@ -182,7 +182,8 @@ export class Rig {
     if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
     const exp = parseExpiration(tagsNamed(r.tags, "expiration")[0]?.[0]);
     if (exp === undefined) return out; // no valid expiration: nothing would bound keeping it, dropped
-    const vid = eventId(r);
+    // SNP-01 computes no id over a created_at past 2^53 − 1: such a version is named by its d only (no e)
+    const vid = createdAtOutOfRange(r) ? "" : eventId(r);
     const key = `${r.pubkey}:${d}`;
     const a = this.asks.get(key);
     if (exp <= now && !a) return out; // received expired: dropped
@@ -191,7 +192,7 @@ export class Rig {
 
     const refuse = (reason: AskReason): Status[] => {
       if (a) return [...out, this.status(a, vid, "refused", reason)]; // a refused later version leaves the ask as it was
-      const s: Status = { d, e: vid, state: "refused", reason }; // names the refused rumor
+      const s: Status = { d, e: vid, state: "refused", reason }; // names the refused rumor (none when created-at-range)
       if (reason !== "queue-full") {
         // a refused first version is final until its expiration, except queue-full: not kept, so the owner may send it again
         const h: Held = { owner: r.pubkey, d, arrival: 0, state: "refused", version: [r.created_at, vid], reason, expiration: exp, progress: 0n, notes: 0 };
@@ -201,7 +202,7 @@ export class Rig {
       return [...out, s];
     };
 
-    if (createdAtOutOfRange(r)) return refuse("created-at-range"); // before any tag is read; the status names the rumor
+    if (createdAtOutOfRange(r)) return refuse("created-at-range"); // before any tag is read; the status names no rumor
     const p = parseAsk(r);
     if (!p.ok) return refuse("invalid-tag");
     let g = p.ask.g;
@@ -386,8 +387,13 @@ function progressOf(a: Held): { notes: number; zbit: ZBit } | undefined {
   return a.notes > 0 ? { notes: a.notes, zbit: zbitOfWeight(a.progress) } : undefined;
 }
 
+/** The largest created_at a version is ordered by: Go's int64 bound, so every created_at past it ties. */
+const ORDER_CAP = 2 ** 63;
+
 function newer(v: readonly [number, string], than: readonly [number, string]): boolean {
-  return v[0] > than[0] || (v[0] === than[0] && v[1] > than[1]);
+  const a = Math.min(v[0], ORDER_CAP);
+  const b = Math.min(than[0], ORDER_CAP);
+  return a > b || (a === b && v[1] > than[1]);
 }
 
 function view(a: Held): HeldAsk {

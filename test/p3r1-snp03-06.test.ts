@@ -62,7 +62,7 @@ describe("snp03 P3 R1: capabilities, price bound, unknown top-level keys, reason
     const ppm = (v: unknown) => snp03.usableGroups(edited((o) => (o.groups[1].service.fees[0].ppm_fee.ppm = v)));
     for (const s of ["12 34", "5000,1", "5000]", "5000}", " 5000", "5000 ", "5000\t", "5000\u0000", "0x10", "+5000", "5_000", "Infinity", "NaN", ""]) expect(ppm(s), JSON.stringify(s)).toEqual(["scrypt-main"]);
     expect(ppm("5000")).toEqual(["scrypt-main", "other"]);
-    expect(ppm("5e3")).toEqual(["scrypt-main", "other"]); // one token, integral: protojson reads it
+    expect(ppm("5e3")).toEqual(["scrypt-main"]); // P3R2-ATT-05: the string holds exactly a canonical literal, or the group is malformed
     const minHours = (v: unknown) => snp03.usableGroups(edited((o) => (o.groups[0].service.hourly.min_hours = v)));
     expect(minHours("24 1")).toEqual(["other"]);
     expect(minHours("24")).toEqual(["scrypt-main", "other"]);

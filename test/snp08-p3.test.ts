@@ -72,7 +72,7 @@ const viewOf = (r: Case): RigView => ({
     ...(w.diff ? { diff: parseZBit(w.diff)! } : {}),
   })),
   balances: new Map(Object.entries(r.balances ?? {}).map(([k, bs]) => [k, (bs as string[][]).map((t) => ({ offer: t[0]!, unit: t[1] as Balance["unit"], chain: t[2]!, earned: BigInt(t[3]!), paid: BigInt(t[4]!), unpaid: BigInt(t[5]!), flags: t.slice(6) as Balance["flags"] }))])),
-  found: (r.found ?? []).map((f: Case) => ({ chain: f.chain, hash: f.hash, state: f.state, identities: f.identities ?? [] })),
+  found: (r.found ?? []).map((f: Case) => ({ chain: f.chain, hash: f.hash, state: f.state, ...(f.reason ? { reason: f.reason } : {}), identities: f.identities ?? [] })),
 });
 const zev = (e: Case) => ({ id: "", pubkey: "", created_at: 0, kind: 0, tags: [], content: "", sig: "", ...e });
 
@@ -88,8 +88,8 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/integration writes (177: auxpow cap, report_split and P3 R1 balances included)", () => {
-    expect(P3.cases.length).toBe(177);
+  it("has the cases go-sharenote p3/integration writes (185: auxpow cap, report_split, P3 R1 balances and P3 R2 found reasons included)", () => {
+    expect(P3.cases.length).toBe(185);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });
@@ -107,7 +107,7 @@ describe("snp08.json: every case's exact outcome", () => {
       work: r.work ?? null,
       workers: r.workers.map((w) => w.name),
       balances: (r.balances ?? []).map((b) => [b.offer, b.unit, b.chain, String(b.earned), String(b.paid), String(b.unpaid), [...b.flags]]),
-      found: (r.found ?? []).map((f) => [f.chain, f.hash, f.state]),
+      found: (r.found ?? []).map((f) => (f.reason !== undefined ? [f.chain, f.hash, f.state, f.reason] : [f.chain, f.hash, f.state])),
       skipped: (r.skipped ?? []).map((t) => t[0]),
     }).toEqual(c.expect);
   });
@@ -256,6 +256,21 @@ describe("snp08 reports: scope rules", () => {
     expect(ok([["reject", "w1", "Low-Diff", "1"]])).toMatchObject({ ok: true, report: { skipped: [["reject", "w1", "Low-Diff", "1"]] } });
     // a reject with a malformed count is not valid, whatever its reason
     expect(ok([["reject", "w1", "Low-Diff", "x"]]).ok).toBe(false);
+  });
+
+  it("found: a reason code is kept (known or not); a value that is not a code is dropped, never the block (P3R2-UX-03)", () => {
+    const H = "44".repeat(32);
+    const one = (t: string[]) => {
+      const r = parseReport(guest([t]), "guest");
+      return r.ok ? r.report.found : r;
+    };
+    expect(one(["found", "dogecoin", H, "stale", "not-delivered"])).toEqual([{ chain: "dogecoin", hash: H, state: "stale", reason: "not-delivered" }]);
+    expect(one(["found", "dogecoin", H, "rejected", "brand-new-code"])).toEqual([{ chain: "dogecoin", hash: H, state: "rejected", reason: "brand-new-code" }]);
+    for (const bad of ["", "Not-Delivered", "not delivered", "x\u0000", "not_delivered", "ünknown"])
+      expect(one(["found", "dogecoin", H, "stale", bad]), JSON.stringify(bad)).toEqual([{ chain: "dogecoin", hash: H, state: "stale" }]);
+    expect(one(["found", "dogecoin", H, "stale", "untracked", "extra"])).toEqual([{ chain: "dogecoin", hash: H, state: "stale", reason: "untracked" }]);
+    // a rig never writes a reason that is not a code
+    expect(checkReport({ scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [], found: [{ chain: "dogecoin", hash: H, state: "stale", reason: "Bad Reason" }] } as Report)).toBe("found");
   });
 
   it("found: a ChainId, 64 hex, distinct; an unknown state skipped, but still distinct", () => {

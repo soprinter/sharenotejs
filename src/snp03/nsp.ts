@@ -156,35 +156,91 @@ export function isGroupId(s: string): boolean {
 }
 
 /**
- * Whether `s` is an endpoint url: `https://`, a host (and optional port), no user info, path or query — the bytes as
- * written, read the way the reference SDK's URL parser reads them.
+ * Whether `s` is an endpoint url (SNP-03 §NSP): exactly `https://` ‖ host ‖ an optional `:` port. The host is a
+ * lowercase LDH DNS name — labels of 1 to 63 of `a-z 0-9 -`, not starting or ending with `-`, joined by single dots,
+ * at most 253 in all (A-labels only, no trailing dot) — or a bracketed IPv6 address in its RFC 5952 canonical text
+ * (lowercase hex, the longest zero run compressed, no zone, no embedded or mapped IPv4). The port is 1 to 65535 in
+ * decimal, without sign or leading zero. Nothing else: no user info, path, query, fragment, escape or whitespace. The
+ * grammar is checked byte for byte, never through a general URL parser (which accepts spellings it does not).
  */
 export function isEndpointUrl(s: string): boolean {
   if (!s.startsWith("https://")) return false;
-  const rest = s.slice(8);
-  const end = rest.search(/[/?#]/);
-  const authority = end < 0 ? rest : rest.slice(0, end);
-  const tail = end < 0 ? "" : rest.slice(end);
-  if (authority === "" || authority.includes("@") || (tail !== "" && tail !== "#")) return false;
-  let host = authority;
-  let port = "";
-  if (host.startsWith("[")) {
-    const close = host.indexOf("]");
+  let rest = s.slice(8);
+  let host: string;
+  let port: string | undefined;
+  if (rest.startsWith("[")) {
+    const close = rest.indexOf("]");
     if (close < 0) return false;
-    port = host.slice(close + 1);
-    host = host.slice(1, close);
-    if (!/^[0-9a-fA-F:.]+$/.test(host)) return false;
-    if (port !== "" && !port.startsWith(":")) return false;
-    port = port.slice(1);
-  } else {
-    const c = host.lastIndexOf(":");
-    if (c >= 0) {
-      port = host.slice(c + 1);
-      host = host.slice(0, c);
+    host = rest.slice(1, close);
+    rest = rest.slice(close + 1);
+    if (rest !== "") {
+      if (rest[0] !== ":") return false;
+      port = rest.slice(1);
     }
-    if (!/^[A-Za-z0-9.\-_~!$&'()*+,;=]+$/.test(host)) return false;
+    if (!isCanonicalIPv6(host)) return false;
+  } else {
+    const c = rest.indexOf(":");
+    host = c < 0 ? rest : rest.slice(0, c);
+    if (c >= 0) port = rest.slice(c + 1);
+    if (!isLdhName(host)) return false;
   }
-  return /^[0-9]*$/.test(port);
+  return port === undefined || /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
+}
+
+/** A lowercase LDH DNS name of A-labels, at most 253 bytes. */
+function isLdhName(h: string): boolean {
+  return h.length > 0 && h.length <= 253 && h.split(".").every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+}
+
+/** An IPv6 address written exactly as RFC 5952 writes it: no zone, no embedded IPv4, not IPv4-mapped. */
+export function isCanonicalIPv6(h: string): boolean {
+  if (!/^[0-9a-f:]+$/.test(h)) return false;
+  const halves = h.split("::");
+  if (halves.length > 2) return false;
+  const groups = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const out: number[] = [];
+    for (const g of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const head = groups(halves[0]!);
+  const tail = halves.length === 2 ? groups(halves[1]!) : [];
+  if (!head || !tail) return false;
+  let all: number[];
+  if (halves.length === 2) {
+    if (head.length + tail.length > 7) return false;
+    all = [...head, ...new Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+  } else {
+    if (head.length !== 8) return false;
+    all = head;
+  }
+  if (all.slice(0, 5).every((x) => x === 0) && all[5] === 0xffff) return false; // IPv4-mapped
+  return canonicalIPv6(all) === h;
+}
+
+/** RFC 5952 text of eight groups: lowercase, no leading zeros, the first longest run of two or more zero groups as `::`. */
+function canonicalIPv6(g: number[]): string {
+  let best = -1;
+  let bestLen = 1;
+  for (let i = 0; i < 8; ) {
+    if (g[i] !== 0) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && g[j] === 0) j++;
+    if (j - i > bestLen) {
+      best = i;
+      bestLen = j - i;
+    }
+    i = j;
+  }
+  const hex = (a: number[]) => a.map((x) => x.toString(16)).join(":");
+  if (best < 0) return hex(g);
+  return `${hex(g.slice(0, best))}::${hex(g.slice(best + bestLen))}`;
 }
 
 /** The NSP rules a version breaks outside every group, which make it invalid. */

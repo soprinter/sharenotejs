@@ -2,8 +2,10 @@
  * The strict protojson reader of SNP-03 §Encoding, for NspTerms content: JSON read with its key order and every
  * number's token, duplicate keys refused; each value walked against the message's descriptor, what the descriptor
  * lacks collected as unknowns (by path, with its canonical JSON) and removed; what is left decoded with protojson's
- * rules (proto field names only — a lowerCamel name is an unknown —, uint32 as a JSON number or a string holding one,
- * bytes in standard or URL base64, enums by name or number, one case per oneof).
+ * rules and SNP-03 §Encoding's one form per value (proto field names only — a lowerCamel name is an unknown —, every
+ * number an integer literal, uint32 a canonical literal as a JSON number or a string holding exactly it, bytes
+ * canonical padded standard base64, enums by name only — a number is malformed, an unknown name an unknown —, one
+ * case per oneof).
  *
  * Content nested deeper than {@link MAX_DEPTH} is refused (every SDK at the same depth); parsing and canonical
  * encoding are iterative all the same, and objects are `Map`s, so no key — `__proto__` included — reaches a prototype.
@@ -11,24 +13,9 @@
  * @internal
  * @module
  */
-import { JsonNumber } from "../json.js";
+import { type JsonValue, JsonNumber, JsonObject, MAX_DEPTH, StrictJsonError, allIntegers, isUintLiteral, parseStrictJson as parseStrict } from "../json.js";
 
-/** A JSON value as read: objects keep their key order, numbers their token. */
-export type JsonValue = null | boolean | string | JsonNumber | JsonValue[] | JsonObject;
-
-/** A JSON object as read: each key once, in order. */
-export class JsonObject {
-  readonly vals = new Map<string, JsonValue>();
-  get keys(): string[] {
-    return [...this.vals.keys()];
-  }
-  get(k: string): JsonValue | undefined {
-    return this.vals.get(k);
-  }
-  has(k: string): boolean {
-    return this.vals.has(k);
-  }
-}
+export { type JsonValue, JsonObject, MAX_DEPTH };
 
 /** Content that is not JSON a protojson reader takes: a syntax error, a duplicate key, a value of the wrong type for its field. */
 export class ProtoJsonError extends Error {
@@ -38,122 +25,21 @@ export class ProtoJsonError extends Error {
   }
 }
 
-/** The deepest nesting of objects and arrays NspTerms content may have, the outermost at depth 1. */
-export const MAX_DEPTH = 64;
-
-const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
-const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
-
 /**
- * Reads exactly one JSON value (RFC 8259), objects as {@link JsonObject}, numbers as {@link JsonNumber}; a duplicate
- * key, trailing data or nesting past {@link MAX_DEPTH} throws {@link ProtoJsonError}. A lone surrogate escape
- * decodes to U+FFFD, as the reference decoder reads it.
+ * Reads protojson content under SNP-01 §Reading JSON (strict JSON, each key once, nesting at most {@link MAX_DEPTH})
+ * with every number an integer literal (SNP-03 §Encoding): `5000.0`, `5e3` or `5000e0` anywhere, an unknown key's
+ * value included, makes the content unreadable. Throws {@link ProtoJsonError}.
  */
 export function parseStrictJson(text: string): JsonValue {
-  let i = 0;
-  const fail = (m = "syntax error"): never => {
-    throw new ProtoJsonError(`${m} at ${i}`);
-  };
-  const ws = () => {
-    for (let c = text.charCodeAt(i); c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d; c = text.charCodeAt(++i));
-  };
-  const str = (): string => {
-    const start = i++;
-    for (;;) {
-      const c = text[i++];
-      if (c === undefined) fail("unterminated string");
-      if (c === "\\") i++;
-      else if (c === '"') break;
-    }
-    let s: string;
-    try {
-      s = JSON.parse(text.slice(start, i)) as string;
-    } catch {
-      return fail("bad string");
-    }
-    return s.replace(LONE_SURROGATE, "�");
-  };
-  const scalar = (): JsonValue => {
-    const c = text[i];
-    if (c === '"') return str();
-    for (const [w, v] of [["true", true], ["false", false], ["null", null]] as const)
-      if (text.startsWith(w, i)) {
-        i += w.length;
-        return v;
-      }
-    NUMBER.lastIndex = i;
-    const m = NUMBER.exec(text);
-    if (!m) return fail();
-    i += m[0].length;
-    return new JsonNumber(m[0]);
-  };
-  // containers under construction; for an object, the key awaiting its value
-  type Frame = { c: JsonValue[] | JsonObject; key?: string };
-  const stack: Frame[] = [];
-  let root: JsonValue | undefined;
-  const put = (v: JsonValue) => {
-    const top = stack[stack.length - 1];
-    if (!top) root = v;
-    else if (Array.isArray(top.c)) top.c.push(v);
-    else top.c.vals.set(top.key!, v);
-  };
-  const open = (): boolean => {
-    ws();
-    const c = text[i];
-    if (c === "{" || c === "[") {
-      if (stack.length >= MAX_DEPTH) fail("nested too deeply");
-      i++;
-      const f: Frame = { c: c === "{" ? new JsonObject() : [] };
-      put(f.c);
-      stack.push(f);
-      return true;
-    }
-    put(scalar());
-    return false;
-  };
-  const key = (f: Frame) => {
-    ws();
-    if (text[i] !== '"') fail();
-    const k = str();
-    if ((f.c as JsonObject).has(k)) fail(`duplicate key ${JSON.stringify(k)}`);
-    ws();
-    if (text[i++] !== ":") fail();
-    f.key = k;
-    (f.c as JsonObject).vals.set(k, null); // reserves the key in order
-  };
-  // the first value
-  let opened = open();
-  for (;;) {
-    const f = stack[stack.length - 1];
-    if (!f) break;
-    ws();
-    const isObj = !Array.isArray(f.c);
-    const empty = isObj ? (f.c as JsonObject).vals.size === 0 : (f.c as JsonValue[]).length === 0;
-    if (opened && empty) {
-      // just opened: either closes at once or holds a first element
-      if (text[i] === (isObj ? "}" : "]")) {
-        i++;
-        stack.pop();
-        opened = false;
-        continue;
-      }
-      if (isObj) key(f);
-      opened = open();
-      continue;
-    }
-    const c = text[i++];
-    if (c === (isObj ? "}" : "]")) {
-      stack.pop();
-      opened = false;
-      continue;
-    }
-    if (c !== ",") fail();
-    if (isObj) key(f);
-    opened = open();
+  let v: JsonValue;
+  try {
+    v = parseStrict(text);
+  } catch (e) {
+    if (e instanceof StrictJsonError) throw new ProtoJsonError(e.message);
+    throw e;
   }
-  ws();
-  if (i !== text.length) fail("data after the value");
-  return root!;
+  if (!allIntegers(v)) throw new ProtoJsonError("a number that is not an integer literal");
+  return v;
 }
 
 /** Go's encoding/json string escaping: `"` `\` and controls escaped, `<` `>` `&` U+2028 U+2029 as `\u` escapes. */
@@ -366,92 +252,56 @@ function pruneField(v: JsonValue, fd: Field, path: string, unk: Unknown[]): Json
 function pruneOne(v: JsonValue, fd: Field, path: string, unk: Unknown[]): JsonValue | undefined {
   if (fd.kind === "message") return prune(v, fd.msg!, path, unk);
   if (fd.kind === "enum") {
-    if (typeof v === "string") {
-      if (Object.hasOwn(fd.enumValues!, v)) return v;
-    } else if (v instanceof JsonNumber) {
-      if (/^-?[0-9]+$/.test(v.source)) {
-        const n = Number(v.source);
-        if (n >= -(2 ** 31) && n < 2 ** 31 && Object.values(fd.enumValues!).includes(n === 0 ? 0 : n)) return v;
-      }
-    } else throw new ProtoJsonError(`${path} is not an enum value`);
+    // SNP-03 §Encoding: an enum by its value name only; a number is the wrong JSON type, an unknown name an unknown
+    if (typeof v !== "string") throw new ProtoJsonError(`${path} is not an enum value name`);
+    if (Object.hasOwn(fd.enumValues!, v)) return v;
     unk.push({ path, value: canonicalJson(v) });
     return undefined;
   }
+  checkScalar(v, fd, path);
   return v;
 }
 
-/** The integer string of a JSON number token, as protojson normalizes it; `undefined` when it is not an integer. */
-function intString(tok: string): string | undefined {
-  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(tok);
-  if (!m) return undefined;
-  const neg = m[1] === "-";
-  const intp = m[2] === "0" ? "" : m[2]!;
-  const frac = (m[3] ?? "").replace(/0+$/, "");
-  if (intp === "" && frac === "") return "0";
-  let exp = 0;
-  if (m[4] !== undefined) {
-    const e = Number(m[4]);
-    if (!Number.isInteger(e) || e > 2147483647 || e < -2147483648) return undefined;
-    exp = e;
-  }
-  let num: string;
-  if (exp >= 0) {
-    if (frac.length > exp) return undefined;
-    if (intp.length + exp > 20) return undefined;
-    num = intp + frac + "0".repeat(exp - frac.length);
-  } else {
-    if (frac.length > 0) return undefined;
-    const index = intp.length + exp;
-    if (index < 0) return undefined;
-    if (/[^0]/.test(intp.slice(index))) return undefined;
-    num = intp.slice(0, index);
-  }
-  return neg ? `-${num}` : num;
+/**
+ * A known scalar in its one form (SNP-03 §Encoding): a uint32 a canonical unsigned integer literal — a number, or a
+ * string holding exactly it — at most 2^32 − 1; bytes canonical standard base64 with padding (no URL alphabet, no
+ * newline, no missing or extra `=`). Strings are checked when decoded.
+ */
+function checkScalar(v: JsonValue, fd: Field, path: string): void {
+  if (fd.kind === "uint32") readUint32(v, path);
+  else if (fd.kind === "bytes") readBytes(v, path);
 }
 
-/** A uint32 as protojson reads it: a JSON number, or a string holding exactly one. */
+/** A uint32: a JSON number or a string holding exactly an unsigned integer literal, at most 2^32 − 1. */
 function readUint32(v: JsonValue, path: string): number {
-  let tok: string | undefined;
-  if (v instanceof JsonNumber) tok = v.source;
-  else if (typeof v === "string" && v.trim() === v && /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(v)) tok = v;
-  const n = tok === undefined ? undefined : intString(tok);
-  if (n === undefined || !/^[0-9]+$/.test(n) || n.length > 10 || Number(n) > 0xffffffff) throw new ProtoJsonError(`invalid value for uint32 field ${path}`);
-  return Number(n);
+  const tok = v instanceof JsonNumber ? v.source : typeof v === "string" ? v : undefined;
+  if (tok === undefined || !isUintLiteral(tok) || tok.length > 10 || Number(tok) > 0xffffffff) throw new ProtoJsonError(`invalid value for uint32 field ${path}`);
+  return Number(tok);
 }
 
 const STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/** bytes as protojson reads them: standard base64, or URL base64 when it holds `-` or `_`; padded when its length is a multiple of 4. */
+/** bytes: canonical standard base64 with padding, the only form (`b64` of what it decodes to is the text itself). */
 function readBytes(v: JsonValue, path: string): Uint8Array {
   const bad = () => new ProtoJsonError(`invalid value for bytes field ${path}`);
-  if (typeof v !== "string") throw bad();
-  const alphabet = /[-_]/.test(v) ? URL : STD;
-  const padded = v.length % 4 === 0;
-  const t = v.replace(/[\r\n]/g, "");
-  let body = t;
-  if (padded) {
-    if (t.length % 4 !== 0) throw bad();
-    const pad = /=*$/.exec(t)![0].length;
-    if (pad > 2 || (pad > 0 && t.length === 0)) throw bad();
-    body = t.slice(0, t.length - pad);
-    if ((body.length + pad) % 4 !== 0 || (pad > 0 && body.length % 4 === 0)) throw bad();
-  } else if (t.includes("=")) throw bad();
-  if (body.length % 4 === 1) throw bad();
+  if (typeof v !== "string" || v.length % 4 !== 0) throw bad();
+  const pad = v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0;
+  const body = v.slice(0, v.length - pad);
   const out: number[] = [];
   let acc = 0;
   let bits = 0;
   for (const ch of body) {
-    const d = alphabet.indexOf(ch);
+    const d = STD.indexOf(ch);
     if (d < 0) throw bad();
-    acc = (acc << 6) | d;
+    acc = ((acc << 6) | d) & 0xffffff;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
       out.push((acc >> bits) & 0xff);
     }
   }
-  return Uint8Array.from(out);
+  const b = Uint8Array.from(out);
+  if (b64(b) !== v) throw bad(); // non-zero trailing bits, or padding that does not match the length
+  return b;
 }
 
 /** Decodes pruned `v` as message `msg` with protojson's rules. */
@@ -496,11 +346,7 @@ function one(v: JsonValue, fd: Field, path: string): unknown {
     case "bytes":
       return readBytes(v, path);
     case "enum":
-      if (typeof v === "string") return fd.enumValues![v];
-      if (v instanceof JsonNumber) {
-        const n = intString(v.source);
-        if (n !== undefined && /^-?[0-9]+$/.test(n) && Math.abs(Number(n)) < 2 ** 31) return Number(n) === 0 ? 0 : Number(n);
-      }
+      if (typeof v === "string" && Object.hasOwn(fd.enumValues!, v)) return fd.enumValues![v];
       throw new ProtoJsonError(`invalid value for enum field ${path}`);
   }
 }

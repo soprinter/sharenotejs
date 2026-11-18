@@ -6,6 +6,7 @@
  */
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToBigInt, fromHex, isLowerHexOf, sha256Hex, toHex, utf8Length } from "./bytes.js";
+import { JsonNumber, JsonObject, isUintLiteral, parseStrictJson } from "./json.js";
 
 /** A tag: a name followed by its values. */
 export type Tag = string[];
@@ -75,7 +76,7 @@ export function makeRumor(template: EventTemplate, pubkey: string): Rumor {
 /** The largest `created_at` a Sharenote event may carry: 2^53 − 1, the SNP number bound every SDK holds exactly. */
 export const MAX_CREATED_AT = Number.MAX_SAFE_INTEGER;
 /** The stable name of the `created_at` bound, as every SDK's refusals and the vectors write it. */
-export const CREATED_AT_RANGE = "created-at-range";
+export const CREATED_AT_RANGE = "created-at-range" as const;
 
 /**
  * Whether `e` carries a `created_at` past 2^53 − 1 (a number past the safe range, or any integer form above the
@@ -116,7 +117,82 @@ export function verifyEvent(e: unknown): e is NostrEvent {
   }
 }
 
-/** Whether `e` has the NIP-01 field types (kind, created_at, tags, content, pubkey, id). */
+/** The largest event kind: NIP-01 kinds are 0…65535. */
+export const MAX_KIND = 65535;
+/** The stable name of an event text {@link readEvent} refuses for any reason but the `created_at` bound. */
+export const MALFORMED = "malformed" as const;
+
+/** An event (or rumor) as {@link readEvent} reads it: `id` and `sig` absent when not sent (`""` reads as absent). */
+export interface ReadEvent extends UnsignedEvent {
+  id?: string;
+  sig?: string;
+}
+
+/**
+ * What {@link readEvent} makes of a text: the event; `malformed`; or `created-at-range` — well formed but with a
+ * `created_at` above 2^53 − 1 — with the event read (its `created_at` the nearest double, never exact) and no id: no
+ * id may be computed over such a `created_at`, so a refusal names no event.
+ */
+export type ReadOutcome = { ok: true; event: ReadEvent } | { ok: false; error: typeof MALFORMED } | { ok: false; error: typeof CREATED_AT_RANGE; event: ReadEvent };
+
+const EVENT_KEYS = new Set(["id", "pubkey", "created_at", "kind", "tags", "content", "sig"]);
+
+/**
+ * Reads one event (or rumor) from its JSON text the way every SNP reader does (SNP-01 §Reading an event), so one
+ * text is never two events across SDKs: exactly one JSON object (strict: each key once, compared exactly, nesting
+ * at most 64); its keys only `pubkey`, `created_at`, `kind`, `tags`, `content` (each required) and `id`, `sig`
+ * (optional, `""` read as absent) — a case variant is an unknown key; `created_at` and `kind` integer literals (no
+ * sign, fraction, exponent or leading zero), `kind` at most 65535; `tags` an array of arrays of strings (an empty tag
+ * `[]` included); `content` a string; `pubkey` 64, `id` 64 and `sig` 128 lowercase hex. Anything else is
+ * `malformed`; a text that passes every rule with `created_at` above 2^53 − 1 (up to and past 2^64) is
+ * `created-at-range`, decided from the literal. `JSON.parse` would see neither a duplicate key nor `1.0`.
+ */
+export function readEvent(text: string): ReadOutcome {
+  const malformed = { ok: false as const, error: MALFORMED };
+  let o: unknown;
+  try {
+    o = parseStrictJson(text);
+  } catch {
+    return malformed;
+  }
+  if (!(o instanceof JsonObject)) return malformed;
+  for (const k of o.keys) if (!EVENT_KEYS.has(k)) return malformed;
+  for (const k of ["pubkey", "created_at", "kind", "tags", "content"]) if (!o.has(k)) return malformed;
+  const pubkey = o.get("pubkey");
+  if (typeof pubkey !== "string" || !isLowerHexOf(pubkey, 32)) return malformed;
+  const opt = (k: string, bytes: number): string | null => {
+    const v = o.get(k);
+    if (v === undefined) return "";
+    if (typeof v !== "string") return null;
+    return v === "" || isLowerHexOf(v, bytes) ? v : null;
+  };
+  const id = opt("id", 32);
+  const sig = opt("sig", 64);
+  if (id === null || sig === null) return malformed;
+  const content = o.get("content");
+  if (typeof content !== "string") return malformed;
+  const kind = o.get("kind");
+  if (!(kind instanceof JsonNumber) || !isUintLiteral(kind.source) || kind.source.length > 5 || Number(kind.source) > MAX_KIND) return malformed;
+  const tags = o.get("tags");
+  if (!Array.isArray(tags)) return malformed;
+  const read: Tag[] = [];
+  for (const t of tags) {
+    if (!Array.isArray(t) || !t.every((x) => typeof x === "string")) return malformed;
+    read.push(t as string[]);
+  }
+  const at = o.get("created_at");
+  if (!(at instanceof JsonNumber) || !isUintLiteral(at.source)) return malformed;
+  const event: ReadEvent = { pubkey, created_at: Number(at.source), kind: Number(kind.source), tags: read, content };
+  if (id !== "") event.id = id;
+  if (sig !== "") event.sig = sig;
+  if (BigInt(at.source) > BigInt(MAX_CREATED_AT)) return { ok: false, error: CREATED_AT_RANGE, event };
+  return { ok: true, event };
+}
+
+/**
+ * Whether `e` has the NIP-01 field types (kind, created_at, tags, content, pubkey, id): `tags` an array of arrays of
+ * strings, an empty tag `[]` included (SNP-01 §Reading an event: it is hashed and matches no name).
+ */
 export function isEventShape(e: unknown): boolean {
   if (typeof e !== "object" || e === null) return false;
   const ev = e as Record<string, unknown>;
@@ -127,7 +203,7 @@ export function isEventShape(e: unknown): boolean {
     typeof ev.pubkey === "string" &&
     typeof ev.id === "string" &&
     Array.isArray(ev.tags) &&
-    ev.tags.every((t) => Array.isArray(t) && t.length >= 1 && t.every((x) => typeof x === "string"))
+    ev.tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === "string"))
   );
 }
 
