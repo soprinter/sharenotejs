@@ -5,7 +5,7 @@
  * @module
  */
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { bytesToBigInt, fromHex, isLowerHexOf, sha256Hex, toHex } from "./bytes.js";
+import { bytesToBigInt, fromHex, isLowerHexOf, sha256Hex, toHex, utf8Length } from "./bytes.js";
 
 /** A tag: a name followed by its values. */
 export type Tag = string[];
@@ -70,6 +70,22 @@ export const CREATED_AT_RANGE = "created-at-range";
 export function createdAtOutOfRange(e: unknown): boolean {
   const c = (e as { created_at?: unknown } | null)?.created_at;
   return (typeof c === "number" && Number.isInteger(c) && c > MAX_CREATED_AT) || (typeof c === "bigint" && c > BigInt(MAX_CREATED_AT));
+}
+
+/**
+ * The length in bytes of `r`'s JSON as an unsigned rumor (no `sig`), the plaintext a NIP-59 seal encrypts: what SNP
+ * rumor size limits measure. Written as go-sharenote's evt.RumorSize does (Go's encoding/json: `<`, `>`, `&`, U+2028
+ * and U+2029 escaped as `\u00XX` / `\u20XX`), so every SDK measures the same bytes.
+ */
+export function rumorSize(r: Rumor): number {
+  const s = JSON.stringify({ id: r.id, pubkey: r.pubkey, created_at: r.created_at, kind: r.kind, tags: r.tags ?? [], content: r.content });
+  let n = utf8Length(s);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x3c || c === 0x3e || c === 0x26) n += 5;
+    else if (c === 0x2028 || c === 0x2029) n += 3;
+  }
+  return n;
 }
 
 /** Whether `e` is a well-shaped signed event whose id is its NIP-01 hash and whose signature verifies. */

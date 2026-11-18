@@ -26,6 +26,7 @@ import {
   readCommitment,
   readCompactSize,
   slot,
+  splitCoinbase,
   unpackProof,
   zchainHash,
   zchainHeader,
@@ -223,6 +224,18 @@ describe("snp02 coinbase and proof", () => {
     expect(parseCoinbase(cb.subarray(0, cb.length - 1))).toBeUndefined(); // cut short
     expect(parseCoinbase(concatBytes(cb.subarray(0, 4), Uint8Array.of(0), cb.subarray(5)))).toBeUndefined(); // 0 inputs
     expect(parseCoinbase(new Uint8Array(3))).toBeUndefined();
+  });
+
+  it("splitCoinbase: a coinbase at the start of longer data, and the bytes after it", () => {
+    const cb = proof.coinbase;
+    const tail = Uint8Array.of(1, 2, 3);
+    const s = splitCoinbase(concatBytes(cb, tail))!;
+    expect(toHex(s.coinbase)).toBe(toHex(cb));
+    expect(toHex(s.rest)).toBe(toHex(tail));
+    expect(splitCoinbase(cb)!.rest.length).toBe(0);
+    expect(splitCoinbase(cb.subarray(0, cb.length - 1))).toBeUndefined(); // lock time cut short
+    expect(splitCoinbase(concatBytes(cb.subarray(0, 4), Uint8Array.of(0), cb.subarray(5)))).toBeUndefined(); // 0 inputs
+    expect(splitCoinbase(new Uint8Array(3))).toBeUndefined();
   });
 
   it("compact sizes: minimal only", () => {

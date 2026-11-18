@@ -10,6 +10,7 @@ import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bytes, nostr, types, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
 import { isP3, p3File } from "./vectors-cli-p3.mjs";
+import { requestAnswer } from "./vectors-cli-snp08.mjs";
 
 const { fromHex, toHex } = bytes;
 const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
@@ -1003,18 +1004,12 @@ function runRig(cfg, steps) {
   );
 }
 
-/** A report request as a rig receives it at now: valid (answered), invalid or expired (both dropped). */
-function requestAnswer(r, now) {
-  const q = snp08.parseReportRequest(r);
-  return q === undefined ? "invalid" : q.expiration <= now ? "expired" : "valid";
-}
-
 function snp08File(v) {
   return {
     steps: runRig(v.rig, v.steps),
     ask_edges: list((v.ask_edges ?? []).map((c) => ({ case: c.case, valid: snp08.parseAsk(c.rumor).ok }))),
     report_requests: list((v.report_requests ?? []).map((c) => ({ case: c.case, answer: requestAnswer(c.rumor, c.now) }))),
-    reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor) !== undefined }))),
+    reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor, "owner").ok }))),
     queue_bounds: list((v.queue_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) }))),
     ahead_bounds: (v.ahead_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) })),
   };
@@ -1251,7 +1246,7 @@ async function extraCase(c) {
     case "ask":
       return { valid: snp08.parseAsk(c.rumor).ok };
     case "report":
-      return { valid: snp08.parseReport(c.rumor) !== undefined };
+      return { valid: snp08.parseReport(c.rumor, "owner").ok };
     case "receipt": {
       const o = snp04.validateOffer(c.offer, REG);
       return { malformed: !o.ok || !snp05.parseReceipt(c.receipt, o.offer).ok };

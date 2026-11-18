@@ -7,7 +7,7 @@
 import { isLowerHexOf } from "../bytes.js";
 import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
-import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseExpiration, parseReportRequest } from "./rumors.js";
+import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseExpiration } from "./rumors.js";
 
 /** A rig's configuration, set by its operator. */
 export interface RigConfig {
@@ -401,56 +401,4 @@ function view(a: Held): HeldAsk {
     progress: a.progress,
     notes: a.notes,
   };
-}
-
-
-/** A report request the rig is answering. */
-export interface ReportSubscription {
-  readonly owner: string;
-  /** Rumor id of the request: the reports' `e`. */
-  readonly request: string;
-  readonly createdAt: number;
-  readonly expiration: number;
-  readonly every?: number;
-  /** When the next report is due. */
-  readonly next: number;
-}
-
-/**
- * The rig's report requests (SNP-08 §The report): one per owner, a newer request replacing an older one; a request
- * received expired, or not from an owner, is dropped without answer. Without `every` the rig answers once; with
- * it, every `every` seconds until `expiration`.
- */
-export class ReportSchedule {
-  private readonly subs = new Map<string, ReportSubscription>();
-
-  constructor(private readonly owners: ReadonlySet<string>) {}
-
-  /** A `kind:1730` request rumor received at `now`; returns whether the rig takes it (and answers now). */
-  receive(r: UnsignedEvent, now: number): boolean {
-    if (!this.owners.has(r.pubkey)) return false;
-    const req = parseReportRequest(r);
-    if (!req || req.expiration <= now) return false;
-    const id = eventId(r);
-    const cur = this.subs.get(r.pubkey);
-    if (cur && !newer([r.created_at, id], [cur.createdAt, cur.request])) return false;
-    this.subs.set(r.pubkey, { owner: r.pubkey, request: id, createdAt: r.created_at, expiration: req.expiration, ...(req.every !== undefined ? { every: req.every } : {}), next: now });
-    return true;
-  }
-
-  /** The reports due at `now`, each marked sent; finished requests are dropped. */
-  due(now: number): ReportSubscription[] {
-    const out: ReportSubscription[] = [];
-    for (const [owner, s] of this.subs) {
-      if (now >= s.expiration) {
-        this.subs.delete(owner);
-        continue;
-      }
-      if (now < s.next) continue;
-      out.push(s);
-      if (s.every === undefined) this.subs.delete(owner);
-      else this.subs.set(owner, { ...s, next: now + s.every });
-    }
-    return out;
-  }
 }

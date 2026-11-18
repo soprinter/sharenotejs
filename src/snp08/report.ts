@@ -1,0 +1,526 @@
+/**
+ * SNP-08 reports (`kind:1730` with `e`), read and written in a scope: an owner's (the whole rig, its work, queue and
+ * its own running ask's `d`) or a guest's (its own workers, balances in sharenote.types.v1 units, its blocks).
+ *
+ * @module
+ */
+import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
+import { type Rumor, type Tag, createdAtOutOfRange, makeRumor, rumorSize } from "../nostr.js";
+import { type ZBit, formatZBit, isLowercaseAscii, isZBit, parseZBit } from "../snp01/index.js";
+import { isChainId } from "../types/index.js";
+import { KIND_REPORT } from "./rumors.js";
+
+/** The longest interval of its own a rig may answer a guest's live request at, in seconds. */
+export const MAX_GUEST_EVERY = 300;
+/** How long, in seconds, a guest may have no connection before the rig ends its live request. */
+export const GUEST_IDLE = 600;
+/** The most workers a guest's report lists. */
+export const MAX_GUEST_WORKERS = 256;
+
+const MAX = Number.MAX_SAFE_INTEGER;
+
+/** An algorithm id as a report names one: lowercase visible ASCII (empty allowed where a rule does not refuse it). */
+const algorithmId = (s: unknown): s is string => typeof s === "string" && isLowercaseAscii(s);
+
+/** Whom a report is for: an owner sees the whole rig, a guest only its own workers. */
+export type Scope = "owner" | "guest";
+/** A report's `state`: whether the rig's work has a parent chain. */
+export type RigState = "mining" | "standby";
+/** A report's `work` (owners only). */
+export type Work = "ask" | "usual";
+/** Why some of a balance is not paid yet. */
+export type Flag = "held" | "cap-reached";
+/** A balance's unit, as the `balance` tag spells a sharenote.types.v1 Amount unit. */
+export type UnitName = "lightning-msat" | "chain-sat" | "chain-msat";
+/** A found block's state. */
+export type BlockState = "pending" | "accepted" | "stale" | "rejected" | "matured" | "orphaned";
+
+export const UNIT_NAMES: readonly UnitName[] = Object.freeze(["lightning-msat", "chain-sat", "chain-msat"]);
+export const FLAGS: readonly Flag[] = Object.freeze(["held", "cap-reached"]);
+export const BLOCK_STATES: readonly BlockState[] = Object.freeze(["pending", "accepted", "stale", "rejected", "matured", "orphaned"]);
+
+const isUnitName = (s: unknown): s is UnitName => typeof s === "string" && (UNIT_NAMES as readonly string[]).includes(s);
+const isFlag = (s: unknown): s is Flag => typeof s === "string" && (FLAGS as readonly string[]).includes(s);
+const isBlockState = (s: unknown): s is BlockState => typeof s === "string" && (BLOCK_STATES as readonly string[]).includes(s);
+
+/** The total rate in one algorithm of the workers a report covers, hashes per second. */
+export interface AlgorithmRate {
+  readonly algorithm: string;
+  readonly rate: bigint;
+}
+
+/** A worker's shares since it connected. */
+export interface Shares {
+  readonly accepted: number;
+  readonly rejected: number;
+  readonly stale: number;
+}
+
+/** A worker's shares or connections refused for `reason` since it connected. */
+export interface Reject {
+  readonly reason: string;
+  readonly count: number;
+}
+
+/** One miner of a report. */
+export interface Worker {
+  readonly name: string;
+  readonly algorithm: string;
+  readonly rate: bigint;
+  /** Unix seconds of its last share. */
+  readonly lastShare: number;
+  /** When it connected; absent or 0: not stated. */
+  readonly since?: number;
+  readonly shares?: Shares;
+  readonly rejects?: readonly Reject[];
+  /** Its current share target. */
+  readonly diff?: ZBit;
+}
+
+/**
+ * A guest's pay in one (unit, chain): earned, paid and unpaid (= earned − paid), and why some is not paid yet.
+ * Amounts of different (unit, chain) are never added. `chain` is `""` for lightning-msat.
+ */
+export interface Balance {
+  readonly unit: UnitName;
+  readonly chain: string;
+  readonly earned: bigint;
+  readonly paid: bigint;
+  readonly unpaid: bigint;
+  readonly flags: readonly Flag[];
+}
+
+/** A report's `found` tag: a block found by the workers the report covers. */
+export interface FoundBlock {
+  readonly chain: string;
+  /** 64 lowercase hex, the chain's display order. */
+  readonly hash: string;
+  readonly state: BlockState;
+}
+
+/**
+ * A rig's answer to a report request. An owner's report carries `work`, `queue` and, when the running ask is the
+ * requester's own, `d`; a guest's carries none of them, may carry `balances`, and lists at most 256 workers. When read,
+ * `state` and `work` are absent for a value this reader does not know (the tag is then in `skipped`).
+ */
+export interface Report {
+  readonly scope: Scope;
+  /** Rumor id of the request answered. */
+  readonly e: string;
+  readonly state?: RigState;
+  /** When the rig entered `state`. */
+  readonly since: number;
+  readonly work?: Work;
+  readonly d?: string;
+  readonly queue?: number;
+  readonly rates: readonly AlgorithmRate[];
+  /** The `workers` tag: across all parts (written as `workers.length`). */
+  readonly count?: number;
+  readonly workers: readonly Worker[];
+  readonly balances?: readonly Balance[];
+  readonly found?: readonly FoundBlock[];
+  /** The tags this reader skipped (SNP-08 §Extension): unknown, or holding a value it does not know. */
+  readonly skipped?: readonly Tag[];
+  /** Part `i` of `n` (1-based), on one of several reports split for size. */
+  readonly part?: { readonly i: number; readonly n: number };
+}
+
+/** A report parsed, or why not. */
+export type ReportResult = { ok: true; report: Report } | { ok: false; reason: string };
+
+const num = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= MAX;
+const nat = (v: unknown): v is bigint => typeof v === "bigint" && v >= 0n;
+const hex64 = (s: unknown): s is string => typeof s === "string" && isLowerHexOf(s, 32);
+
+/** Whether `s` is a refusal code of the rig: lowercase a-z0-9-, not empty. */
+export function isRejectReason(s: unknown): s is string {
+  return typeof s === "string" && /^[a-z0-9-]+$/.test(s);
+}
+
+function checkBalance(b: Balance): string | undefined {
+  if (typeof b !== "object" || b === null) return "balance";
+  if (b.unit === "lightning-msat") {
+    if (b.chain !== "") return "balance: lightning-msat names no chain";
+  } else if (b.unit === "chain-sat" || b.unit === "chain-msat") {
+    if (!isChainId(b.chain)) return "balance: a chain unit names a ChainId";
+  } else return "balance: unit";
+  if (!nat(b.earned) || !nat(b.paid) || !nat(b.unpaid)) return "balance: amounts are numbers";
+  if (b.paid + b.unpaid !== b.earned) return "balance: unpaid is earned less paid";
+  if (!Array.isArray(b.flags)) return "balance: flag";
+  const seen = new Set<string>();
+  for (const f of b.flags) {
+    if (!isFlag(f) || seen.has(f)) return "balance: flag";
+    seen.add(f);
+  }
+  return undefined;
+}
+
+/**
+ * Why `rp` cannot be written as SNP-08 defines it for its scope, or `undefined` when it can: known state and work,
+ * `d` only for a running ask, no work/d/queue for a guest, balances only for a guest (at most 256 workers), names
+ * and rates well formed, one rate per algorithm, worker names unique, a balance's unpaid its earned less its paid.
+ */
+export function checkReport(rp: Report): string | undefined {
+  if (typeof rp !== "object" || rp === null) return "report";
+  const workers = Array.isArray(rp.workers) ? rp.workers : undefined;
+  const rates = Array.isArray(rp.rates) ? rp.rates : undefined;
+  const balances = rp.balances ?? [];
+  const found = rp.found ?? [];
+  if (!workers || !rates || !Array.isArray(balances) || !Array.isArray(found)) return "report";
+  const count = rp.count ?? workers.length;
+  if (!hex64(rp.e)) return "e";
+  if ((rp.state !== "mining" && rp.state !== "standby") || !num(rp.since)) return "state";
+  if (!num(count) || count < workers.length) return "workers count";
+  if (rp.scope === "owner") {
+    if ((rp.work !== "ask" && rp.work !== "usual") || !num(rp.queue ?? 0) || balances.length > 0) return "an owner's report: work, queue, no balance";
+    if (rp.d !== undefined && rp.d !== "" && (rp.work !== "ask" || !hex64(rp.d))) return "d names a running ask";
+  } else if (rp.scope === "guest") {
+    if (rp.work !== undefined || (rp.d !== undefined && rp.d !== "") || (rp.queue ?? 0) !== 0 || count > MAX_GUEST_WORKERS)
+      return "a guest's report: no work, d or queue; at most 256 workers";
+  } else return "scope";
+  const algs = new Set<string>();
+  for (const r of rates) {
+    if (!algorithmId(r?.algorithm) || r.algorithm === "" || algs.has(r.algorithm) || !nat(r.rate)) return "rate";
+    algs.add(r.algorithm);
+  }
+  const names = new Set<string>();
+  for (const w of workers) {
+    if (typeof w?.name !== "string" || w.name === "" || names.has(w.name) || !algorithmId(w.algorithm) || !nat(w.rate) || !num(w.lastShare) || !num(w.since ?? 0))
+      return `worker ${JSON.stringify(w?.name)}`;
+    names.add(w.name);
+    const reasons = new Set<string>();
+    const rejects = w.rejects ?? [];
+    if (!Array.isArray(rejects)) return "reject";
+    for (const r of rejects) {
+      if (!isRejectReason(r?.reason) || reasons.has(r.reason) || !num(r.count)) return "reject";
+      reasons.add(r.reason);
+    }
+    const s = w.shares;
+    if (s !== undefined && (typeof s !== "object" || s === null || !num(s.accepted) || !num(s.rejected) || !num(s.stale))) return "shares";
+    if (w.diff !== undefined && (typeof w.diff !== "object" || w.diff === null || !isZBit(w.diff))) return "diff";
+  }
+  const tags = new Set<string>();
+  for (const b of balances) {
+    const why = checkBalance(b);
+    if (why) return why;
+    const k = `${b.unit}\u0000${b.chain}`;
+    if (tags.has(k)) return "two balances of one unit and chain";
+    tags.add(k);
+  }
+  const blocks = new Set<string>();
+  for (const f of found) {
+    if (!isChainId(f?.chain) || !hex64(f.hash) || !isBlockState(f.state)) return "found";
+    const k = `${f.chain}\u0000${f.hash}`;
+    if (blocks.has(k)) return "found";
+    blocks.add(k);
+  }
+  return undefined;
+}
+
+function globalTags(rp: Report, count: number): Tag[] {
+  const tags: Tag[] = [["e", rp.e], ["state", rp.state!, String(rp.since)]];
+  if (rp.scope === "owner") {
+    tags.push(["work", rp.work!]);
+    if (rp.d) tags.push(["d", rp.d]);
+    tags.push(["queue", String(rp.queue ?? 0)]);
+  }
+  for (const r of rp.rates) tags.push(["rate", r.algorithm, r.rate.toString()]);
+  tags.push(["workers", String(count)]);
+  if (rp.scope === "guest") for (const b of rp.balances ?? []) tags.push(["balance", b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), ...b.flags]);
+  return tags;
+}
+
+function workerTags(w: Worker): Tag[] {
+  const tags: Tag[] = [["worker", w.name, w.algorithm, w.rate.toString(), String(w.lastShare)]];
+  if (w.since) tags.push(["since", w.name, String(w.since)]);
+  if (w.shares) tags.push(["shares", w.name, String(w.shares.accepted), String(w.shares.rejected), String(w.shares.stale)]);
+  for (const r of w.rejects ?? []) tags.push(["reject", w.name, r.reason, String(r.count)]);
+  if (w.diff) tags.push(["diff", w.name, formatZBit(w.diff)]);
+  return tags;
+}
+
+/**
+ * The report as `kind:1730` rumors from `rig`, in the tag order e, state, work, d, queue, rate…, workers, balance…,
+ * then each worker's tags (worker, since, shares, reject…, diff), then found…. The `workers` count is the number of
+ * workers. When one rumor's JSON would exceed `maxBytes` (absent or 0: no limit), the workers and found blocks are
+ * spread over several reports with the same `e`, each carrying `["part", i, n]` and the other tags repeated, every tag
+ * of a worker in the part of its worker tag; no part exceeds `maxBytes`. Throws a TypeError for a report
+ * {@link checkReport} refuses, and a {@link ReportItemSizeError} (`report-item-size`) when one worker or block fits
+ * in no part alone, in any position.
+ */
+export function reportRumors(rp: Report, rig: string, createdAt: number, maxBytes = 0): Rumor[] {
+  const why = checkReport({ ...rp, count: undefined });
+  if (why) throw new TypeError(`snp08: malformed report: ${why}`);
+  const items: Tag[][] = [...rp.workers.map(workerTags), ...(rp.found ?? []).map((f) => [["found", f.chain, f.hash, f.state]])];
+  const global = globalTags(rp, rp.workers.length);
+  const build = (group: Tag[][], part: number, parts: number): Rumor => {
+    const tags: Tag[] = global.map((t) => [...t]);
+    for (const it of group) for (const t of it) tags.push([...t]);
+    if (parts > 1) tags.push(["part", String(part), String(parts)]);
+    return makeRumor({ kind: KIND_REPORT, created_at: createdAt, tags, content: "" }, rig);
+  };
+  const whole = build(items, 1, 1);
+  if (maxBytes <= 0 || rumorSize(whole) <= maxBytes) return [whole];
+  // greedy packing; part numbers are written once the count is known (the trial's 99999 is never shorter)
+  const fits = (group: Tag[][]) => rumorSize(build(group, 99999, 99999)) <= maxBytes;
+  const groups: Tag[][][] = [];
+  let cur: Tag[][] = [];
+  for (const it of items) {
+    const next = [...cur, it];
+    if (fits(next)) {
+      cur = next;
+      continue;
+    }
+    // it does not fit after cur: it starts a part of its own, which it must fit alone — in every position
+    if (!fits([it])) throw new ReportItemSizeError(maxBytes);
+    if (cur.length > 0) groups.push(cur);
+    cur = [it];
+  }
+  groups.push(cur);
+  const out = groups.map((g, i) => build(g, i + 1, groups.length));
+  for (const r of out) if (rumorSize(r) > maxBytes) throw new ReportItemSizeError(maxBytes);
+  return out;
+}
+
+/** The stable name of {@link ReportItemSizeError}. */
+export const REPORT_ITEM_SIZE = "report-item-size";
+
+/** Thrown by {@link reportRumors} when one worker (with its tags) or one found block fits in no part of `maxBytes` on its own, wherever it stands. */
+export class ReportItemSizeError extends RangeError {
+  readonly code = REPORT_ITEM_SIZE;
+  constructor(readonly maxBytes: number) {
+    super(`snp08: ${REPORT_ITEM_SIZE}: one worker or block does not fit in ${maxBytes} bytes`);
+    this.name = "ReportItemSizeError";
+  }
+}
+
+const at = (t: Tag, i: number): string => (i < t.length && typeof t[i] === "string" ? t[i]! : "");
+
+/** Reads `["balance", unit, chain, earned, paid, unpaid, flag…]`: `skip` for an unknown unit or flag, else the balance or why not. */
+function parseBalance(t: Tag): { skip: true } | { skip: false; balance?: Balance; reason?: string } {
+  if (t.length < 6) return { skip: false, reason: "balance: unit, chain, earned, paid, unpaid" };
+  const unit = t[1];
+  if (!isUnitName(unit)) return { skip: true };
+  const flags: Flag[] = [];
+  for (const f of t.slice(6)) {
+    if (!isFlag(f)) return { skip: true };
+    flags.push(f);
+  }
+  const amounts: bigint[] = [];
+  for (let i = 3; i < 6; i++) {
+    if (!isDecimal(t[i]!)) return { skip: false, reason: "balance: amounts are numbers" };
+    amounts.push(BigInt(t[i]!));
+  }
+  const b: Balance = { unit, chain: t[2]!, earned: amounts[0]!, paid: amounts[1]!, unpaid: amounts[2]!, flags };
+  const why = checkBalance(b);
+  return why ? { skip: false, reason: why } : { skip: false, balance: b };
+}
+
+/**
+ * Reads a report rumor as a reader of `scope` reads it (an owner of the rig, or a guest on its stratum): one `e`; one
+ * `state` (mining or standby, and a number since); for an owner one `work`, one `queue` and at most one `d` (64
+ * lowercase hex, only with work ask), and no `balance`; for a guest no work, d or queue and at most 256 workers;
+ * `rate` tags (algorithm, decimal), one per algorithm; one `workers` count; `worker` tags (a name unique in the
+ * report, algorithm, decimal rate, number last share); per-worker `since`, `shares`, `reject` and `diff` tags, each
+ * naming a worker of this report (part), one each per worker — reject one per worker and reason; `balance` tags (a
+ * known unit, a ChainId for a chain unit and none for lightning-msat, unpaid = earned − paid, distinct known flags),
+ * one per unit and chain; `found` tags (a ChainId, 64 lowercase hex, distinct); an optional `part` i of n.
+ *
+ * SNP-08 §Extension: an unknown tag is skipped; so is a tag whose state, work, unit, flag, block state or reason is a
+ * value this reader does not know (a reason outside a-z0-9-), keeping the rest — both land in `skipped`. A tag whose
+ * numbers, hashes or chain ids are malformed makes the report not valid. A `created_at` past 2^53 − 1 is refused.
+ */
+export function parseReport(r: { kind: number; tags: Tag[]; created_at?: number }, scope: Scope): ReportResult {
+  const bad = (reason: string): ReportResult => ({ ok: false, reason });
+  if (typeof r !== "object" || r === null || r.kind !== KIND_REPORT) return bad("kind");
+  if (createdAtOutOfRange(r)) return bad("created-at-range");
+  if (scope !== "owner" && scope !== "guest") return bad("scope");
+  if (!Array.isArray(r.tags)) return bad("tags");
+  const skipped: Tag[] = [];
+  const count = new Map<string, number>();
+  const algs = new Set<string>();
+  const workerAt = new Map<string, number>();
+  const perWorker: Tag[] = [];
+  const balanceTags = new Set<string>();
+  const blocks = new Set<string>();
+  let e = "";
+  let state: RigState | undefined;
+  let since = 0;
+  let work: Work | undefined;
+  let d: string | undefined;
+  let queue = 0;
+  let workersCount = 0;
+  let part: { i: number; n: number } | undefined;
+  const rates: AlgorithmRate[] = [];
+  const workers: { name: string; algorithm: string; rate: bigint; lastShare: number; since?: number; shares?: Shares; rejects: Reject[]; diff?: ZBit }[] = [];
+  const balances: Balance[] = [];
+  const found: FoundBlock[] = [];
+  for (const t of r.tags) {
+    if (!Array.isArray(t) || !t.every((x) => typeof x === "string")) return bad("tag");
+    if (t.length === 0) continue;
+    const name = t[0]!;
+    count.set(name, (count.get(name) ?? 0) + 1);
+    switch (name) {
+      case "e":
+        if (t.length < 2 || !hex64(t[1])) return bad("e");
+        e = t[1];
+        break;
+      case "state":
+        if (t.length < 2) return bad("state");
+        if (t[1] === "mining" || t[1] === "standby") {
+          if (t.length < 3) return bad("state since");
+          const s = parseNumber(t[2]);
+          if (s === undefined) return bad("state since");
+          state = t[1];
+          since = s;
+        } else skipped.push([...t]);
+        break;
+      case "work":
+        if (t.length < 2) return bad("work");
+        if (t[1] === "ask" || t[1] === "usual") work = t[1];
+        else skipped.push([...t]);
+        break;
+      case "d":
+        if (t.length < 2 || !hex64(t[1])) return bad("d");
+        d = t[1];
+        break;
+      case "queue": {
+        const q = parseNumber(at(t, 1));
+        if (q === undefined) return bad("queue");
+        queue = q;
+        break;
+      }
+      case "rate":
+        if (t.length < 3 || t[1] === "" || !algorithmId(t[1]) || !isDecimal(t[2]!) || algs.has(t[1]!)) return bad("rate");
+        algs.add(t[1]!);
+        rates.push({ algorithm: t[1]!, rate: BigInt(t[2]!) });
+        break;
+      case "workers": {
+        const n = parseNumber(at(t, 1));
+        if (n === undefined) return bad("workers");
+        workersCount = n;
+        break;
+      }
+      case "worker": {
+        if (t.length < 5 || t[1] === "" || !algorithmId(t[2]) || !isDecimal(t[3]!)) return bad("worker");
+        if (workerAt.has(t[1]!)) return bad("two workers of one name");
+        const last = parseNumber(t[4]);
+        if (last === undefined) return bad("worker last share");
+        workerAt.set(t[1]!, workers.length);
+        workers.push({ name: t[1]!, algorithm: t[2]!, rate: BigInt(t[3]!), lastShare: last, rejects: [] });
+        break;
+      }
+      case "since":
+      case "shares":
+      case "reject":
+      case "diff":
+        perWorker.push(t);
+        break;
+      case "balance": {
+        const b = parseBalance(t);
+        if (b.skip) {
+          skipped.push([...t]);
+          break;
+        }
+        if (!b.balance) return bad(b.reason!);
+        const k = `${b.balance.unit}\u0000${b.balance.chain}`;
+        if (balanceTags.has(k)) return bad("two balances of one unit and chain");
+        balanceTags.add(k);
+        balances.push(b.balance);
+        break;
+      }
+      case "found": {
+        if (t.length < 4 || !isChainId(t[1]) || !hex64(t[2])) return bad("found");
+        const k = `${t[1]}\u0000${t[2]}`;
+        if (blocks.has(k)) return bad("a block found twice");
+        blocks.add(k);
+        if (!isBlockState(t[3])) skipped.push([...t]);
+        else found.push({ chain: t[1]!, hash: t[2]!, state: t[3] });
+        break;
+      }
+      case "part": {
+        const i = parseNumber(at(t, 1));
+        const n = parseNumber(at(t, 2));
+        if (i === undefined || n === undefined || i < 1 || i > n) return bad("part");
+        part = { i, n };
+        break;
+      }
+      default:
+        skipped.push([...t]);
+    }
+  }
+  const c = (n: string) => count.get(n) ?? 0;
+  for (const n of ["e", "state", "workers"]) if (c(n) !== 1) return bad(`exactly one ${n}`);
+  if (c("part") > 1) return bad("part repeated");
+  if (scope === "owner") {
+    if (c("work") !== 1 || c("queue") !== 1 || c("d") > 1 || c("balance") > 0) return bad("an owner's report: one work, one queue, at most one d, no balance");
+    if (d !== undefined && work === "usual") return bad("d with no ask running");
+  } else {
+    if (c("work") + c("d") + c("queue") > 0) return bad("a guest's report has no work, d or queue");
+    if (workersCount > MAX_GUEST_WORKERS) return bad("a guest's report lists at most 256 workers");
+  }
+  const once = new Set<string>();
+  const reasons = new Set<string>();
+  for (const t of perWorker) {
+    const i = workerAt.get(at(t, 1));
+    if (i === undefined) return bad(`${t[0]} names no worker of this report`);
+    const w = workers[i]!;
+    if (t[0] !== "reject") {
+      const k = `${t[0]}\u0000${w.name}`;
+      if (once.has(k)) return bad(`${t[0]} repeated for a worker`);
+      once.add(k);
+    }
+    switch (t[0]) {
+      case "since": {
+        const v = parseNumber(at(t, 2));
+        if (v === undefined) return bad("since");
+        w.since = v;
+        break;
+      }
+      case "shares": {
+        const [a, rj, s] = [parseNumber(at(t, 2)), parseNumber(at(t, 3)), parseNumber(at(t, 4))];
+        if (a === undefined || rj === undefined || s === undefined) return bad("shares");
+        w.shares = { accepted: a, rejected: rj, stale: s };
+        break;
+      }
+      case "reject": {
+        const n = parseNumber(at(t, 3));
+        if (t.length < 4 || n === undefined) return bad("reject");
+        if (!isRejectReason(t[2])) {
+          skipped.push([...t]);
+          continue;
+        }
+        const k = `${t[2]}\u0000${w.name}`;
+        if (reasons.has(k)) return bad("reject repeated for a worker and reason");
+        reasons.add(k);
+        w.rejects.push({ reason: t[2], count: n });
+        break;
+      }
+      case "diff": {
+        const z = parseZBit(at(t, 2));
+        if (!z) return bad("diff");
+        w.diff = z;
+        break;
+      }
+    }
+  }
+  const parts = part?.n ?? 0;
+  if ((parts <= 1 && workersCount !== workers.length) || (parts > 1 && workersCount < workers.length)) return bad("workers count does not match the worker tags");
+  const report: Report = {
+    scope,
+    e,
+    ...(state !== undefined ? { state } : {}),
+    since,
+    ...(work !== undefined ? { work } : {}),
+    ...(d !== undefined ? { d } : {}),
+    ...(scope === "owner" ? { queue } : {}),
+    rates,
+    count: workersCount,
+    workers: workers.map(({ rejects, ...w }) => ({ ...w, ...(rejects.length > 0 ? { rejects } : {}) })),
+    balances,
+    found,
+    skipped,
+    ...(part ? { part } : {}),
+  };
+  return { ok: true, report };
+}

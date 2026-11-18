@@ -1,8 +1,10 @@
-// The P3 vector files (go-sharenote testdata/vectors-p3: snp03-nsp, snp04-pricing, snp05-zaps, snp06-zap; snps may
+// The P3 vector files (go-sharenote testdata/vectors-p3: snp03-nsp, snp04-pricing, snp05-zaps, snp06-zap,
+// snp08-reports — its kinds in vectors-cli-snp08.mjs; snps may
 // ship them as snpNN.json): {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is
 // {"cases": [{"case", "kind", …outcome}]} in input order, each outcome holding exactly the keys of its expect; no
 // expected value is read. See go-sharenote scripts/parity/README.md, "The P3 files".
 import { bytes, nostr, snp01, snp03, snp04, snp05, snp06 } from "../dist/index.js";
+import { snp08P3Outcome } from "./vectors-cli-snp08.mjs";
 import { answer, customerStep, decisionOut, deliveryCheck, mergedOut, message, mustOrder, mustStatus, partsOut, providerStep, quoteOut, termsOf } from "./vectors-cli.mjs";
 
 const { fromHex } = bytes;
@@ -315,6 +317,8 @@ async function outcome(c) {
       return { checks: c.deliveries.map((d) => deliveryCheck(ledger.receive(String(d.order), orders[d.order], [d.record])[0])) };
     }
   }
+  const o = snp08P3Outcome(c);
+  if (o !== undefined) return o;
   throw new Error(`unknown kind ${c.kind}`);
 }
 

@@ -6,7 +6,6 @@ import {
   type Status,
   KIND_ASK,
   MemoryRigStore,
-  ReportSchedule,
   Rig,
   askTemplate,
   inboxRelays,
@@ -16,7 +15,6 @@ import {
   parseReportRequest,
   parseStatus,
   reportRequestTemplate,
-  reportTemplates,
   statusTemplate,
   type Sealer,
   secretKeySealer,
@@ -96,8 +94,11 @@ describe("snp08 vectors: numbers and reports", () => {
     expect(q === undefined ? "invalid" : q.expiration <= c.now ? "expired" : "valid").toBe(c.expect);
   });
 
+  // R-0: the snps file's reports predate the state and work tags; one with the old mining tag is not valid now
+  // (test/fixtures/vectors-p3/snp08-reports.json ports them); any other case keeps its outcome.
   it.each<{ case: string; rumor: UnsignedEvent; valid: boolean }>(V.reports)("report: $case → $valid", (c) => {
-    expect(parseReport(c.rumor) !== undefined).toBe(c.valid);
+    const legacy = c.rumor.tags.some((t) => t[0] === "mining");
+    expect(parseReport(c.rumor, "owner").ok).toBe(legacy ? false : c.valid);
   });
 });
 
@@ -473,11 +474,11 @@ describe("snp08 status and report rumors", () => {
   });
 
   it("report parts are 1-based: 1 ≤ i ≤ n", () => {
-    const rep = (part: string[]) => ({ kind: 1730, tags: [["e", E], ["workers", "0"], ["mining", "usual"], ["queue", "0"], ["part", ...part]] });
-    expect(parseReport(rep(["1", "2"]))).toMatchObject({ part: { i: 1, n: 2 } });
-    expect(parseReport(rep(["2", "2"]))).toMatchObject({ part: { i: 2, n: 2 } });
-    for (const p of [["0", "2"], ["3", "2"], ["1", "0"], ["x", "2"], ["1"], ["01", "2"]]) expect(parseReport(rep(p)), p.join()).toBeUndefined();
-    expect(parseReport({ ...rep(["1", "2"]), tags: [...rep(["1", "2"]).tags, ["part", "2", "2"]] })).toBeUndefined();
+    const rep = (part: string[]) => ({ kind: 1730, tags: [["e", E], ["state", "standby", "1"], ["work", "usual"], ["workers", "0"], ["queue", "0"], ["part", ...part]] });
+    expect(parseReport(rep(["1", "2"]), "owner")).toMatchObject({ ok: true, report: { part: { i: 1, n: 2 } } });
+    expect(parseReport(rep(["2", "2"]), "owner")).toMatchObject({ ok: true, report: { part: { i: 2, n: 2 } } });
+    for (const p of [["0", "2"], ["3", "2"], ["1", "0"], ["x", "2"], ["1"], ["01", "2"]]) expect(parseReport(rep(p), "owner").ok, p.join()).toBe(false);
+    expect(parseReport({ ...rep(["1", "2"]), tags: [...rep(["1", "2"]).tags, ["part", "2", "2"]] }, "owner").ok).toBe(false);
   });
 
   it("report requests: expiration, every at least 60", () => {
@@ -490,48 +491,6 @@ describe("snp08 status and report rumors", () => {
     expect(parseReportRequest({ kind: 1730, tags: [["expiration", "9007199254740992"]] })).toBeUndefined();
     expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["e", "x"]] })).toBeUndefined();
     expect(parseReportRequest({ kind: 1730, tags: [["expiration", "1"], ["every", "60"], ["every", "61"]] })).toBeUndefined();
-  });
-
-  it("reports, and parts with the global tags repeated", () => {
-    const rep = {
-      e: "ab".repeat(32),
-      rates: [{ algorithm: "scrypt-aux", rate: 1000n }],
-      workers: [1, 2, 3].map((i) => ({ name: `w${i}`, algorithm: "scrypt-aux", rate: BigInt(i), lastShare: NOW - i })),
-      mining: "ask" as const,
-      d: D("a"),
-      queue: 2,
-    };
-    const one = reportTemplates(rep, NOW);
-    expect(one.length).toBe(1);
-    expect(parseReport(one[0]!)).toEqual({ ...rep, workerCount: 3 });
-    const parts = reportTemplates(rep, NOW, 2);
-    expect(parts.length).toBe(2);
-    const ps = parts.map((p) => parseReport(p)!);
-    expect(ps.map((p) => p.part)).toEqual([{ i: 1, n: 2 }, { i: 2, n: 2 }]);
-    expect(ps.flatMap((p) => p.workers)).toEqual(rep.workers);
-    for (const p of ps) expect([p.e, p.mining, p.queue, p.d, p.rates]).toEqual([rep.e, rep.mining, rep.queue, rep.d, rep.rates]);
-    expect(() => reportTemplates(rep, NOW, 0)).toThrow(RangeError);
-    const none = { ...rep, workers: [], d: undefined, mining: "standby" as const };
-    expect(parseReport(reportTemplates(none, NOW)[0]!)).toMatchObject({ workers: [], mining: "standby" });
-    expect(parseReport({ kind: 1730, tags: [["e", "ab".repeat(32)], ["mining", "idle"], ["queue", "0"]] })).toBeUndefined();
-    expect(parseReport({ kind: 1730, tags: [["e", "ab".repeat(32)], ["mining", "usual"], ["queue", "0"], ["worker", "x", "g", "1"]] })).toBeUndefined();
-  });
-
-  it("the report schedule: owners only, newest per owner, expired dropped, once or every", () => {
-    const sched = new ReportSchedule(new Set([A]));
-    const req = (who: string, created: number, tags: string[][]) => ({ pubkey: who, created_at: created, kind: 1730, tags, content: "" });
-    expect(sched.receive(req(M, NOW, [["expiration", String(NOW + 600)]]), NOW)).toBe(false);
-    expect(sched.receive(req(A, NOW, [["expiration", String(NOW)]]), NOW)).toBe(false);
-    expect(sched.receive(req(A, NOW, [["expiration", String(NOW + 600)]]), NOW)).toBe(true);
-    expect(sched.due(NOW).length).toBe(1);
-    expect(sched.due(NOW + 1).length).toBe(0); // once
-    expect(sched.receive(req(A, NOW + 2, [["expiration", String(NOW + 200)], ["every", "60"]]), NOW + 2)).toBe(true);
-    expect(sched.receive(req(A, NOW + 1, [["expiration", String(NOW + 900)]]), NOW + 3)).toBe(false); // older
-    expect(sched.due(NOW + 2).length).toBe(1);
-    expect(sched.due(NOW + 61).length).toBe(0);
-    expect(sched.due(NOW + 62).length).toBe(1);
-    expect(sched.due(NOW + 200).length).toBe(0); // expired
-    expect(sched.due(NOW + 300).length).toBe(0);
   });
 });
 

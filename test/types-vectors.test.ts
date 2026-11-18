@@ -2,7 +2,7 @@
 // into test/fixtures/vectors-p3 with its SHA-256 in MANIFEST): every case must give the outcome the Go reference
 // gives, with the same error class.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { fromHex, toHex } from "../src/bytes.js";
@@ -24,7 +24,7 @@ const cls = (f: () => unknown): string | undefined => {
 describe("P3 fixtures", () => {
   it("match their MANIFEST", () => {
     const lines = readFileSync(join(P3_FIXTURES, "MANIFEST"), "utf8").trim().split("\n");
-    expect(lines.length).toBe(5);
+    expect(lines.map((l) => l.split(/\s+/)[1]).sort()).toEqual(readdirSync(P3_FIXTURES).filter((n) => n.endsWith(".json")).sort());
     for (const l of lines) {
       const [sum, name] = l.split(/\s+/);
       expect(createHash("sha256").update(readFileSync(join(P3_FIXTURES, name!))).digest("hex"), name).toBe(sum);

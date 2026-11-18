@@ -2,7 +2,7 @@
 // deterministic, and the outcomes it computes agree with what each vector file states (as go-sharenote's
 // cmd/sharenote-vectors main_test.go checks its own).
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FIXTURES, p3Vector, vector } from "./helpers.js";
@@ -130,7 +130,21 @@ describe("parity CLI over the vectors", () => {
     want.steps.forEach((s: { case: string; expect: unknown[] }, i: number) => expect(got.steps[i].statuses, s.case).toEqual(s.expect));
     expect(got.ask_edges).toEqual(want.ask_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
     expect(got.report_requests).toEqual(want.report_requests.map((c: { case: string; expect: string }) => ({ case: c.case, answer: c.expect })));
-    expect(got.reports).toEqual(want.reports.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
+    // R-0: a report with the old mining tag is not valid now (vectors-p3/snp08-reports.json ports them)
+    const legacy = (c: { rumor: { tags: string[][] } }) => c.rumor.tags.some((t) => t[0] === "mining");
+    expect(got.reports).toEqual(want.reports.map((c: { case: string; valid: boolean; rumor: { tags: string[][] } }) => ({ case: c.case, valid: legacy(c) ? false : c.valid })));
+  });
+
+  it("snp08-reports (P3): every case's outcome is exactly its expect", () => {
+    const path = join(FIXTURES, "..", "vectors-p3", "snp08-reports.json");
+    const r = cli(path);
+    expect(r.stderr).toBe("");
+    expect(r.status).toBe(0);
+    const got = JSON.parse(r.stdout);
+    expect(r.stdout).toBe(`${canonical(got)}\n`);
+    const want = JSON.parse(readFileSync(path, "utf8")).cases;
+    expect(got.cases.length).toBe(want.length);
+    want.forEach((c: { case: string; kind: string; expect: Record<string, unknown> }, i: number) => expect(got.cases[i], c.case).toEqual({ case: c.case, kind: c.kind, ...c.expect }));
   });
 
   it("snp09: payments and the header", () => {
@@ -191,7 +205,8 @@ describe("parity CLI over the vectors", () => {
           { case: "offer closes 2^53", kind: "offer", event: vector("snp04.json").offer_edges.find((c: { case: string }) => c.case === "closes 2^53").offer },
           { case: "ask -0", kind: "ask", rumor: vector("snp08.json").ask_edges.find((c: { case: string }) => c.case === "priority -0").rumor },
           { case: "ask", kind: "ask", rumor: vector("snp08.json").ask_edges[0].rumor },
-          { case: "report", kind: "report", rumor: vector("snp08.json").reports[0].rumor },
+          { case: "report", kind: "report", rumor: { kind: 1730, pubkey: "a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102", created_at: 1000, tags: [["e", "e".repeat(64)], ["state", "mining", "999"], ["work", "usual"], ["workers", "0"], ["queue", "0"]], content: "" } },
+          { case: "report mining (R-0)", kind: "report", rumor: vector("snp08.json").reports[0].rumor },
           { case: "receipt", kind: "receipt", offer: pot.offer, receipt: pot.receipt },
           { case: "receipt two e", kind: "receipt", offer: pot.offer, receipt: twoE.receipt },
           { case: "pot offer", kind: "offer", event: pot.offer },
@@ -244,6 +259,7 @@ describe("parity CLI over the vectors", () => {
       { case: "ask -0", kind: "ask", valid: false },
       { case: "ask", kind: "ask", valid: true },
       { case: "report", kind: "report", valid: true },
+      { case: "report mining (R-0)", kind: "report", valid: false },
       { case: "receipt", kind: "receipt", malformed: false },
       { case: "receipt two e", kind: "receipt", malformed: true },
       { case: "pot offer", kind: "offer", valid: true },

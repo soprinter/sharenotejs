@@ -252,6 +252,22 @@ export interface Coinbase {
  * `0`), minimal compact sizes, nothing missing or left over. `undefined` when it does not parse.
  */
 export function parseCoinbase(cb: Uint8Array): Coinbase | undefined {
+  const w = walkCoinbase(cb);
+  return w !== undefined && w.end === cb.length ? w.coinbase : undefined;
+}
+
+/**
+ * Reads a coinbase (as {@link parseCoinbase}, without witness data) from the start of `b`, where more data may follow
+ * it — as in an AuxPoW proof — and returns it and the bytes after it, both views of `b`; `undefined` when it does not
+ * parse (go-sharenote snp02.SplitCoinbase).
+ */
+export function splitCoinbase(b: Uint8Array): { coinbase: Uint8Array; rest: Uint8Array } | undefined {
+  const w = walkCoinbase(b);
+  return w === undefined ? undefined : { coinbase: b.subarray(0, w.end), rest: b.subarray(w.end) };
+}
+
+/** A coinbase read from the start of `cb`, and where it ends. */
+function walkCoinbase(cb: Uint8Array): { coinbase: Coinbase; end: number } | undefined {
   let i = 0;
   const need = (n: number) => i + n <= cb.length;
   if (!need(4)) return undefined;
@@ -286,8 +302,8 @@ export function parseCoinbase(cb: Uint8Array): Coinbase | undefined {
     outputs.push({ value, script: cb.slice(i, i + Number(sl.value)) });
     i += Number(sl.value);
   }
-  if (i + 4 !== cb.length) return undefined;
-  return { version, inputs, outputs, lockTime: readU32le(cb, i) };
+  if (i + 4 > cb.length) return undefined;
+  return { coinbase: { version, inputs, outputs, lockTime: readU32le(cb, i) }, end: i + 4 };
 }
 
 /** The commitment read from a first-input script. */

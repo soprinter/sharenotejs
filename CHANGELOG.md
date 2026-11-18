@@ -6,9 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 46165e9) with parity on every case of
-`types.json` and `testdata/vectors-p3/*.json` (copied into `test/fixtures/vectors-p3` with a MANIFEST). **Breaking**
-(R-0: nothing is kept for old clients).
+Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharenote `p3/types` a35ab07,
+`p3/snp03-05` 46165e9, `p3/snp07` 88d1375, `p3/snp08` c8acd30): `types.json` and `testdata/vectors-p3/*.json`
+(copied into `test/fixtures/vectors-p3` with a MANIFEST), `snp07.json`, `snp08-reports.json` and `extra.json`, byte
+for byte through the parity CLI. **Breaking** (R-0: nothing is kept for old clients).
 
 ### Added
 
@@ -27,6 +28,24 @@ Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 46165e9) with
   `descriptionHash`, `parseZapRequest`, `checkInvoice`, `received`, `zapRelays`, `payoutDestination`), settles
   (`parseSettles`, `planSettles`, `checkPayout`).
 - `snp06`: quotes in msat, `whereToPay`, `orderZap`, `OrderBook.payment` (taken, or held for refund) and `refunded`.
+- `snp08.parseReport(rumor, scope)`: a report read as an owner (`work`, `queue`, its own running ask's `d`) or a
+  guest (no work, d or queue; `balance` tags in sharenote.types.v1 units `lightning-msat` / `chain-sat` /
+  `chain-msat` with `held` / `cap-reached`; at most 256 workers) reads it; `state` (mining / standby and since),
+  per-worker `since`, `shares`, `reject`, `diff`, `found` by ChainId with its state, parts; the extension rule
+  (unknown tags and values skipped, listed in `skipped`). `checkReport`, `reportRumors` (split for size).
+- Rig side: `authorize` (owners ask and request, guests only request), `interval` (a guest's at most 300 s),
+  `Subscriptions` (newest per key, replays ignored, a guest's ended 600 s after its last connection),
+  `readReportRequest`, `rigReport` (a guest sees only its own workers, balances and blocks).
+- The `kind:1732` found event: `foundTemplate`, `signFound`, `parseFound`, `checkFound`, `verifyFound`,
+  `foundFilter`; `parseAuxPoW` (at most 65 535 bytes, `auxpow-size`), `auxPowBytes`, `linkAuxPoW`, checked against
+  the chain registry (`types.defaultChainRegistry()`, or any `types.ChainRegistry`).
+- Parity CLI: `snp08-reports.json` (and a P3-layout `snp08.json`) through the one P3 dispatcher; `extra.json` `report`
+  cases read as an owner.
+- Shared helpers the SNPs read instead of their own copies: `snp02.splitCoinbase` (a coinbase at the start of longer
+  data, as go-sharenote's `snp02.SplitCoinbase`), `nostr.rumorSize` (a rumor's JSON length as go-sharenote's
+  `evt.RumorSize` measures it), `bytes.utf8Length`. `snp07` and `snp08` read chains from `types`
+  (`ChainRegistry`, `checkGroup`, `blockHash`, `isChainId`); `types.checkGroup` lays the aux tree out with
+  `snp02.heightFor` (`types.MAX_AUX_HEIGHT` is snp02's).
 
 ### Changed
 
@@ -55,11 +74,16 @@ Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 46165e9) with
   tags of any method are kept (a secret under any method refused); `isChainId` of snp03 is `isGenesisId`.
 - `snp06` quotes carry `amount` (msat), not an invoice; `OrderBook.receive` takes a pricer (`PriceError`);
   `checkQuote` and `Customer` take no network.
+- `reportRumors` refuses a report where any single worker or block fits in no part alone, in any position, with
+  `ReportItemSizeError` (a RangeError, `code` `report-item-size`), and never returns a part above `maxBytes`
+  (finding P3.7c-JS-1, fixed alike in go-sharenote c8acd30). Parity CLI: the `report_split` kind.
 
 ### Removed
 
 - The SNP-05 destination request DM and every BOLT11 parser (`hrpAmountMsat`, `invoiceHrp`, `invoiceMsat`,
   `invoiceExpiry`, `checkInvoiceAnswer`, …).
+- `snp08.reportTemplates`, the one-argument `parseReport`, `WorkerLine` and `ReportSchedule` (replaced by
+  `reportRumors`, the scoped `parseReport`, `Worker` and `Subscriptions`).
 
 ## [5.6.0] - 2026-11-16
 
