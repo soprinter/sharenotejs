@@ -25,7 +25,7 @@ One namespace per SNP:
 | `snp05` | Payout Receipts | `kind:1727` receipts, audit findings, equivocation, destination requests |
 | `snp06` | Mining Providers | over relays: order `1724` / quote `1725` / status `1731` rumors, cost cap, quote checks, the provider's `decide` and `OrderBook`, the `Customer`, delivery checks and ledger |
 | `snp07` | Node Service Providers | `snp07.v1` types, jobs from templates, client checks, blocks, tips |
-| `snp08` | Ask | ask/status/report rumors, the rig state machine, NIP-59 gift wraps |
+| `snp08` | Ask | ask/status/report rumors, reports scoped to owners and guests, the rig state machine and its report side (authorize, intervals, subscriptions, rig view), the `kind:1732` found event with its AuxPoW check, NIP-59 gift wraps |
 | `snp09` | Access Paid in Work | price header, binding, caller proof, service checks 1–10, epochs, sessions, MCP |
 
 Shared: `bytes` (strict hex, integers), `nostr` (NIP-01 ids, BIP-340 signing/verification, x-only keys), `nip98`

@@ -6,6 +6,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+SNP-08 at plan-nspd P3.7 part C, parity with go-sharenote p3/snp08 (16b828b): every case of
+`testdata/vectors-p3/snp08-reports.json` (165) through the parity CLI byte for byte. **Breaking** (R-0, no
+compatibility before the first release): the report's `mining` tag is gone.
+
+### Added
+
+- `snp08.parseReport(rumor, scope)`: a report read as an owner (`work`, `queue`, its own running ask's `d`) or a
+  guest (no work, d or queue; `balance` tags in sharenote.types.v1 units `lightning-msat` / `chain-sat` /
+  `chain-msat` with `held` / `cap-reached`; at most 256 workers) reads it; `state` (mining / standby and since),
+  per-worker `since`, `shares`, `reject`, `diff`, `found` by ChainId with its state, parts; the extension rule
+  (unknown tags and values skipped, listed in `skipped`). `checkReport`, `reportRumors` (split for size).
+- Rig side: `authorize` (owners ask and request, guests only request), `interval` (a guest's at most 300 s),
+  `Subscriptions` (newest per key, replays ignored, a guest's ended 600 s after its last connection),
+  `readReportRequest`, `rigReport` (a guest sees only its own workers, balances and blocks).
+- The `kind:1732` found event: `foundTemplate`, `signFound`, `parseFound`, `checkFound`, `verifyFound`,
+  `foundFilter`; `parseAuxPoW` (at most 65 535 bytes, `auxpow-size`), `auxPowBytes`, `linkAuxPoW`, checked against
+  the built-in chain registry (`DEFAULT_FOUND_REGISTRY`, or any registry with `lookup`).
+- Every SNP-08 parser refuses `created_at` above 2^53 − 1 (JS-1).
+- Parity CLI: `snp08-reports.json` (and a P3-layout `snp08.json`); `extra.json` `report` cases read as an owner.
+
+### Changed
+
+- `reportRumors` refuses (RangeError) a report where any single worker or block alone exceeds `maxBytes`, not only
+  the first (go-sharenote sends that part oversized: finding P3.7c-JS-1).
+
+### Removed
+
+- `snp08.reportTemplates`, the one-argument `parseReport`, `WorkerLine` and `ReportSchedule` (replaced by
+  `reportRumors`, the scoped `parseReport`, `Worker` and `Subscriptions`).
+
 ## [5.6.0] - 2026-11-16
 
 Follows snps R5, the spec track (`snps` vectors at `r5-spec`: SNP-07 client check 3 bounds the outputs' sum to 64

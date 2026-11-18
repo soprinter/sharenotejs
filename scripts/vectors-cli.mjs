@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bytes, nostr, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
+import { isP3 as isSnp08P3, snp08P3File } from "./vectors-cli-snp08.mjs";
 
 const { fromHex, toHex } = bytes;
 const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
@@ -634,11 +635,12 @@ function requestAnswer(r, now) {
 }
 
 function snp08File(v) {
+  if (isSnp08P3(v)) return snp08P3File(v); // snps ships snp08-reports.json as its snp08.json
   return {
     steps: runRig(v.rig, v.steps),
     ask_edges: list((v.ask_edges ?? []).map((c) => ({ case: c.case, valid: snp08.parseAsk(c.rumor).ok }))),
     report_requests: list((v.report_requests ?? []).map((c) => ({ case: c.case, answer: requestAnswer(c.rumor, c.now) }))),
-    reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor) !== undefined }))),
+    reports: list((v.reports ?? []).map((c) => ({ case: c.case, valid: snp08.parseReport(c.rumor, "owner").ok }))),
     queue_bounds: list((v.queue_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) }))),
     ahead_bounds: (v.ahead_bounds ?? []).map((c) => ({ case: c.case, steps: runRig(c.rig, c.steps) })),
   };
@@ -876,7 +878,7 @@ async function extraCase(c) {
     case "ask":
       return { valid: snp08.parseAsk(c.rumor).ok };
     case "report":
-      return { valid: snp08.parseReport(c.rumor) !== undefined };
+      return { valid: snp08.parseReport(c.rumor, "owner").ok };
     case "receipt": {
       const o = snp04.validateOffer(c.offer, REG);
       return { malformed: !o.ok || !snp05.parseReceipt(c.receipt, o.offer).ok };
@@ -958,6 +960,7 @@ const FILES = {
   snp06: snp06File,
   snp07: snp07File,
   snp08: snp08File,
+  "snp08-reports": snp08P3File,
   snp09: snp09File,
   extra: extraFile,
 };
