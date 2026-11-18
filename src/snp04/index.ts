@@ -5,7 +5,7 @@
  * @module
  */
 import { bytesToBigInt, fromHex, isLowerHexOf, isPositiveDecimal, isDecimal, parseNumber, toHex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import {
   type Filter,
   type Registry,
@@ -86,6 +86,7 @@ export interface OfferEvent extends Offer {
 /** The validity condition an offer breaks (SNP-04 §The offer). */
 export type OfferRule =
   | "signed"
+  | "created-at-range"
   | "g"
   | "z"
   | "relay"
@@ -107,6 +108,7 @@ export type OfferRule =
 /** Each validity condition in the spec's words, as the vectors name it. */
 export const OFFER_RULE_TEXT: Readonly<Record<OfferRule, string>> = Object.freeze({
   signed: "a signed kind:1726 event",
+  "created-at-range": "created-at-range",
   g: "exactly one g",
   z: "exactly one z",
   relay: "at least one relay",
@@ -171,6 +173,7 @@ export function offerTemplate(o: Offer, createdAt: number): EventTemplate {
  * method. The first broken rule is returned.
  */
 export function validateOffer(e: unknown, reg: Registry = REGISTRY): { ok: true; offer: OfferEvent } | { ok: false; rule: OfferRule } {
+  if ((e as { kind?: unknown } | null)?.kind === KIND_OFFER && createdAtOutOfRange(e)) return { ok: false, rule: "created-at-range" };
   if (!verifyEvent(e) || e.kind !== KIND_OFFER) return { ok: false, rule: "signed" };
   const r = readOffer(e, reg);
   return r.ok ? { ok: true, offer: { ...r.offer, event: e } } : r;

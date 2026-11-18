@@ -4,7 +4,7 @@
  * @module
  */
 import { isDecimal, isLowerHex, isLowerHexOf, parseNumber } from "../bytes.js";
-import { type EventTemplate, type Tag, isWssUrl, isXOnlyHex, tagsNamed } from "../nostr.js";
+import { type EventTemplate, type Tag, isWssUrl, isXOnlyHex, tagsNamed, createdAtOutOfRange } from "../nostr.js";
 import { type ZBit, formatZBit, isAlgorithmId, parseZBit } from "../snp01/index.js";
 
 /** The ask kind. */
@@ -72,7 +72,7 @@ export function askTemplate(a: Ask, createdAt: number): EventTemplate {
  */
 export function parseAsk(r: { kind: number; tags: Tag[] }): { ok: true; ask: Ask } | { ok: false } {
   const bad = { ok: false as const };
-  if (r.kind !== KIND_ASK) return bad;
+  if (r.kind !== KIND_ASK || createdAtOutOfRange(r)) return bad;
   const one = (n: string): string | undefined | null => {
     const t = tagsNamed(r.tags, n);
     if (t.length > 1) return null;
@@ -187,7 +187,7 @@ export function isReasonOf(reason: string, state: AskState): reason is AskReason
  * state. No tag of these appears twice.
  */
 export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusExtras) | undefined {
-  if (r.kind !== KIND_STATUS) return undefined;
+  if (r.kind !== KIND_STATUS || createdAtOutOfRange(r)) return undefined;
   const all = (n: string) => tagsNamed(r.tags, n);
   for (const n of ["d", "e", "state", "g", "z", "queue", "progress", "rate", "reason"]) if (all(n).length > 1) return undefined;
   const one = (n: string): string | undefined => all(n)[0]?.[0];
@@ -251,7 +251,7 @@ export function reportRequestTemplate(r: ReportRequest, createdAt: number): Even
 
 /** Reads a report request: one valid `expiration` ({@link parseExpiration}), an optional `every` of at least 60, and no `e` (which marks a report). */
 export function parseReportRequest(r: { kind: number; tags: Tag[] }): ReportRequest | undefined {
-  if (r.kind !== KIND_REPORT || tagsNamed(r.tags, "e").length > 0) return undefined;
+  if (r.kind !== KIND_REPORT || createdAtOutOfRange(r) || tagsNamed(r.tags, "e").length > 0) return undefined;
   const exp = tagsNamed(r.tags, "expiration");
   const every = tagsNamed(r.tags, "every");
   const expiration = exp.length === 1 ? parseExpiration(exp[0]![0]) : undefined;
@@ -311,7 +311,7 @@ export function reportTemplates(r: Report, createdAt: number, maxWorkersPerPart?
  * several parts, counts the workers of all parts (at least this part's).
  */
 export function parseReport(r: { kind: number; tags: Tag[] }): (Report & { workerCount: number; part?: { i: number; n: number } }) | undefined {
-  if (r.kind !== KIND_REPORT) return undefined;
+  if (r.kind !== KIND_REPORT || createdAtOutOfRange(r)) return undefined;
   const all = (n: string) => tagsNamed(r.tags, n);
   for (const n of ["e", "workers", "mining", "queue"]) if (all(n).length !== 1) return undefined;
   if (all("d").length > 1 || all("part").length > 1) return undefined;

@@ -7,7 +7,7 @@
  * @module
  */
 import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
 import { type Nsp, parseNsp } from "./nsp.js";
@@ -42,7 +42,8 @@ export type AnnouncementFailure =
   | "pay"
   | "min"
   | "relay"
-  | "expiration";
+  | "expiration"
+  | "created-at-range";
 
 /** A parse result. */
 export type Parsed<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: AnnouncementFailure };
@@ -226,6 +227,7 @@ export function providerTemplate(p: Provider, createdAt: number): EventTemplate 
  * an HTTP transport SNP-06 no longer has.
  */
 export function parseProvider(e: unknown, reg: Registry = REGISTRY): Parsed<ProviderAnnouncement> {
+  if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
   const r = readProvider(e, reg);
   return r.ok ? { ok: true, value: { ...r.value, event: e } } : r;
@@ -329,6 +331,7 @@ export function payTemplate(p: Pay, createdAt: number): EventTemplate {
 
 /** Validates a signed pay announcement (SNP-03 §Pay). */
 export function parsePay(e: unknown): Parsed<PayAnnouncement> {
+  if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
   const r = readPay(e);
   return r.ok ? { ok: true, value: { ...r.value, event: e } } : r;
@@ -532,6 +535,7 @@ export function withdrawalTemplate(w: Withdrawal, createdAt: number): EventTempl
  * `addresses` may be empty).
  */
 export function parseWithdrawal(e: unknown): Parsed<WithdrawalEvent> {
+  if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
   if (e.kind !== KIND_DELETION) return { ok: false, reason: "kind" };
   const addresses: string[] = [];

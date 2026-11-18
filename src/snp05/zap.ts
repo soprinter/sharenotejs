@@ -8,7 +8,7 @@
  */
 import { sha256 } from "@noble/hashes/sha2.js";
 import { isLowerHexOf, isPositiveDecimal, toHex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, isWssUrl, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, verifyEvent } from "../nostr.js";
 import { LIGHTNING, MAX_RELAYS, type Pay, validRelays } from "../snp03/index.js";
 
 /** The NIP-57 zap request kind. */
@@ -21,6 +21,7 @@ export const MAX_ZAP_RELAYS = MAX_RELAYS + MAX_PAYER_RELAYS;
 /** Why a zap request is not counted, or an invoice not paid. */
 export type ZapRefusal =
   | "not a validly signed kind:9734"
+  | "created-at-range"
   | "not exactly one p, a 64 lowercase hex key"
   | "not exactly one amount, a positive number of msat"
   | "relays tag missing or out of bounds"
@@ -139,6 +140,7 @@ export function zapRequestTemplate(z: ZapRequest): EventTemplate {
  */
 export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { ok: false; reason: ZapRefusal } {
   const no = (reason: ZapRefusal) => ({ ok: false as const, reason });
+  if ((e as { kind?: unknown } | null)?.kind === KIND_ZAP_REQUEST && createdAtOutOfRange(e)) return no("created-at-range");
   if (!verifyEvent(e) || e.kind !== KIND_ZAP_REQUEST) return no("not a validly signed kind:9734");
   const named = (n: string) => e.tags.filter((t) => t[0] === n);
   const ps = named("p");

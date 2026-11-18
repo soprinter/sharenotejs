@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 715dee5) with parity on every case of
+Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 46165e9) with parity on every case of
 `types.json` and `testdata/vectors-p3/*.json` (copied into `test/fixtures/vectors-p3` with a MANIFEST). **Breaking**
 (R-0: nothing is kept for old clients).
 
@@ -30,6 +30,7 @@ Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 715dee5) with
 
 ### Changed
 
+- JS-1: every event and rumor parser refuses a `created_at` above 2^53 − 1 as `created-at-range` (`nostr.createdAtOutOfRange`; an offer's rule, a zap request's reason, a receipt's malformed reason, an order dropped; snp03, snp04, snp05, snp06, snp08).
 - NSP announcements carry NspTerms content (old `url` / `fee` tags gone); offers need `pricing` with `method`; pay
   tags of any method are kept (a secret under any method refused); `isChainId` of snp03 is `isGenesisId`.
 - `snp06` quotes carry `amount` (msat), not an invoice; `OrderBook.receive` takes a pricer (`PriceError`);

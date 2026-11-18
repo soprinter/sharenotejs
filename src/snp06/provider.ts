@@ -6,7 +6,7 @@
  * @module
  */
 import { toHex } from "../bytes.js";
-import { type EventTemplate, type UnsignedEvent, eventId } from "../nostr.js";
+import { type EventTemplate, type UnsignedEvent, eventId, createdAtOutOfRange } from "../nostr.js";
 import { KIND_ORDER, type Order, type Reason, type Terms, isOverLimit, orderCap, parseOrder, parseService, rumorExpiration, validateOrder } from "./order.js";
 import { type Quote, quoteTemplate } from "./quote.js";
 import { type Settled, received } from "../snp05/zap.js";
@@ -63,7 +63,7 @@ function servicesMap(s: ProviderConfig["services"]): ReadonlyMap<string, Terms> 
  * holds an order with the rumor's id, `open` how many orders it has quoted or queued and not ended. It is pure.
  */
 export function decide(cfg: ProviderConfig, held: boolean, r: { kind: number; tags: string[][] }, now: number, open: number): Decision {
-  if (r.kind !== KIND_ORDER) return { action: "drop" };
+  if (r.kind !== KIND_ORDER || createdAtOutOfRange(r)) return { action: "drop" }; // created_at past 2^53 − 1: no answer
   if (held) return { action: "repeat" };
   const exp = rumorExpiration(r);
   if (exp === undefined || exp <= now) return { action: "drop" };

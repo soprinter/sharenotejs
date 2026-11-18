@@ -4,7 +4,7 @@
  * @module
  */
 import { isLowerHex, isLowerHexOf, utf8ToBytes } from "../bytes.js";
-import { type EventTemplate, type Rumor, type Tag, makeRumor, tagsNamed } from "../nostr.js";
+import { type EventTemplate, type Rumor, type Tag, makeRumor, tagsNamed, createdAtOutOfRange } from "../nostr.js";
 import { KIND_STATUS, type Reason, isReason, oneValue, parseNumber } from "./order.js";
 
 /** The states of an order (SNP-06 §Statuses); `done` and `failed` are final. */
@@ -124,7 +124,7 @@ export function statusRumors(s: Status, provider: string, createdAt: number, max
  * `["part", i, n]`, decimals with 1 ≤ i ≤ n. Else `undefined`.
  */
 export function parseStatus(r: { kind: number; tags: Tag[] }): Status | undefined {
-  if (r.kind !== KIND_STATUS) return undefined;
+  if (r.kind !== KIND_STATUS || createdAtOutOfRange(r)) return undefined;
   const e = oneValue(r.tags, "e");
   const state = oneValue(r.tags, "state");
   if (e === undefined || !isLowerHexOf(e, 32) || state === undefined || !(STATES as readonly string[]).includes(state)) return undefined;

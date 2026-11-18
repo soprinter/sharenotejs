@@ -7,7 +7,7 @@
  *
  * @module
  */
-import { type EventTemplate, type NostrEvent, type Tag, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, tagsNamed, verifyEvent } from "../nostr.js";
 import { REGISTRY } from "../snp02/index.js";
 import { type Amount, type ChainRegistry, Role, TypesError, checkPayoutScript, defaultChainRegistry, hasRole, parseAmount } from "../types/index.js";
 import { Unit } from "../types/amount.js";
@@ -195,6 +195,7 @@ const TOP_KEYS = ["groups", "payment", "info", "required_capabilities", "capabil
  * broken inside one group does not fail the parse: that group is unusable ({@link usable}).
  */
 export function parseNsp(e: unknown): Parsed<Nsp> {
+  if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
   if (e.kind !== KIND_NSP) return { ok: false, reason: "kind" };
   const ds = tagsNamed(e.tags, "d");

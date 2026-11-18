@@ -328,3 +328,26 @@ describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () 
     expect(b.get(other)).toBeUndefined();
   });
 });
+
+describe("JS-1: created_at above 2^53 − 1 is refused everywhere (created-at-range)", () => {
+  const big = 2 ** 53;
+  it("announcements, offers, receipts, zap requests and rumors", async () => {
+    const { validateOffer } = await import("../src/snp04/index.js");
+    const { parseOrder, parseQuote, parseStatus, decide } = await import("../src/snp06/index.js");
+    const rumors = await import("../src/snp08/rumors.js");
+    const e = (kind: number) => ({ kind, created_at: big, tags: [] as string[][], content: "", pubkey: "00".repeat(32), id: "00".repeat(32), sig: "00".repeat(64) });
+    expect(snp03.parseNsp(e(31725))).toEqual({ ok: false, reason: "created-at-range" });
+    expect(snp03.parseProvider(e(31724))).toEqual({ ok: false, reason: "created-at-range" });
+    expect(snp03.parsePay(e(31726))).toEqual({ ok: false, reason: "created-at-range" });
+    expect(snp03.isVersion(e(31725), `31725:${"00".repeat(32)}:`)).toBe(false);
+    expect(validateOffer(e(1726))).toEqual({ ok: false, rule: "created-at-range" });
+    expect(validateOffer(e(1))).toEqual({ ok: false, rule: "signed" });
+    expect(snp05.parseZapRequest(e(9734))).toEqual({ ok: false, reason: "created-at-range" });
+    expect(parseOrder({ ...e(1724), tags: [["expiration", String(NOW)]] })).toEqual({ ok: false, error: "created-at-range" });
+    expect(decide({ pubkey: "00".repeat(32), services: new Map(), quoteTtl: 1 }, false, e(1724), NOW, 0)).toEqual({ action: "drop" });
+    expect(parseQuote(e(1725))).toBeUndefined();
+    expect(parseStatus(e(1731))).toBeUndefined();
+    expect(rumors.parseStatus(e(1731) as never)).toBeUndefined();
+    expect(signEvent({ kind: 1, created_at: big - 1, tags: [], content: "" }, sk(SK.ALICE)).created_at).toBe(big - 1);
+  });
+});

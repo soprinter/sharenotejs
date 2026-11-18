@@ -5,7 +5,7 @@
  * @module
  */
 import { isLowerHexOf, isPositiveDecimal } from "../bytes.js";
-import { type EventTemplate, type Tag, type UnsignedEvent } from "../nostr.js";
+import { type EventTemplate, type Tag, type UnsignedEvent, createdAtOutOfRange } from "../nostr.js";
 import { KIND_QUOTE, type Order, type Terms, TermsVersionError, oneValue, orderCap, orderProvider, rumorExpiration, termsForOrder } from "./order.js";
 
 /** A quote: the provider's one price for an order, in msat, payable by zap until `expiration`. */
@@ -28,7 +28,7 @@ export function quoteTemplate(q: Quote, createdAt: number): EventTemplate {
 
 /** Reads a `kind:1725` rumor: exactly one `e` (64 lowercase hex), one `amount` (a positive decimal of msat without leading zeros, unbounded) and one valid `expiration`; else `undefined`. */
 export function parseQuote(r: { kind: number; tags: Tag[] }): Quote | undefined {
-  if (r.kind !== KIND_QUOTE) return undefined;
+  if (r.kind !== KIND_QUOTE || createdAtOutOfRange(r)) return undefined;
   const e = oneValue(r.tags, "e");
   const amount = oneValue(r.tags, "amount");
   const expiration = rumorExpiration(r);

@@ -75,7 +75,7 @@ describe("snp04 (snp04-pricing.json) through the API", () => {
     expect(ws.map((w) => [w.identity, shares.get(w.identity)!.toString()])).toEqual(C.expect.split);
   });
 
-  it.each(cases("period_of").filter((c) => c.offer.created_at <= Number.MAX_SAFE_INTEGER))("$case", (c) => {
+  it.each(cases("period_of"))("$case", (c) => {
     const o = valid(c.offer);
     const k = periodOf(o, c.at);
     const p = k === undefined ? undefined : period(o, k);
@@ -116,7 +116,7 @@ describe("snp04 (snp04-pricing.json) through the API", () => {
   });
 
   it("rule and check texts, and the reward mode", () => {
-    expect(Object.keys(OFFER_RULE_TEXT).length).toBe(18);
+    expect(Object.keys(OFFER_RULE_TEXT).length).toBe(19);
     expect(rewardMode(potOffer)).toBe("offer");
     expect(rewardMode(targetOffer)).toBe("target");
     expect(rewardMode(viaOffer)).toBe("via");

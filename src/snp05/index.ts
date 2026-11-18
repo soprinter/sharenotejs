@@ -8,7 +8,7 @@
  * @module
  */
 import { bytesToBigInt, fromHex, isDecimal, isLowerHexOf, isPositiveDecimal, parseNumber, toHex } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, isAlgorithmId, noteKey, split, verifyRecord, weight } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
 import { type Contribution, type OfferEvent, answers, isPeriod, splitReward } from "../snp04/index.js";
@@ -101,6 +101,7 @@ export function receiptTemplate(offer: OfferEvent, counted: ReadonlyMap<string, 
 /** Why a receipt is malformed (ignored by auditors). */
 export type MalformedReason =
   | "signature"
+  | "created-at-range"
   | "kind"
   | "issuer"
   | "content"
@@ -137,6 +138,7 @@ const PART_TAGS = ["period", "part", "final", "cap_applied"];
  */
 export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt: Receipt } | { ok: false; reason: MalformedReason } {
   const bad = (reason: MalformedReason) => ({ ok: false as const, reason });
+  if (createdAtOutOfRange(e)) return bad("created-at-range");
   if (!verifyEvent(e)) return bad("signature");
   if (e.kind !== KIND_RECEIPT) return bad("kind");
   const pc = offer.pricing?.case;
