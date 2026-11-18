@@ -61,13 +61,23 @@ export function heightPush(height: bigint): Uint8Array | undefined {
   return Uint8Array.of(num.length, ...num);
 }
 
+/** The first lock time a node reads as a time, not a height (Bitcoin's LOCKTIME_THRESHOLD; Go `snp07.MaxHeightLock`). */
+export const MAX_HEIGHT_LOCK = 500_000_000;
+
 /**
- * Client check 1's fixed coinbase structure: exactly one input, its previous output null (32 zero bytes, index
- * ffffffff) and lock time 0 — a coinbase as consensus has it, so no second input's script carries bytes past the
- * 16-byte bound and no parent block is invalid by its shape.
+ * Client check 1's fixed coinbase structure (P3F2-2, P3F8-6): exactly one input, its previous output null (32 zero
+ * bytes, index ffffffff) and a lock time below `height` (the template's, or the AuxCommit's for an aux coinbase) and
+ * below {@link MAX_HEIGHT_LOCK} — a coinbase as consensus has it, final in the block at `height` whatever its sequence
+ * (BIP54's height − 1 and the usual 0 both), so no second input's script carries bytes past the 16-byte bound and no
+ * parent block is invalid by its shape.
  */
-function checkCoinbaseShape(p: Coinbase, chain?: string): void {
-  const ok = p.inputs.length === 1 && p.lockTime === 0 && p.inputs[0]!.prevout.subarray(0, 32).every((b) => b === 0) && p.inputs[0]!.prevout.subarray(32, 36).every((b) => b === 0xff);
+function checkCoinbaseShape(p: Coinbase, height: bigint, chain?: string): void {
+  const ok =
+    p.inputs.length === 1 &&
+    p.lockTime < MAX_HEIGHT_LOCK &&
+    BigInt(p.lockTime) < height &&
+    p.inputs[0]!.prevout.subarray(0, 32).every((b) => b === 0) &&
+    p.inputs[0]!.prevout.subarray(32, 36).every((b) => b === 0xff);
   if (!ok) fail(1, "coinbase-shape", chain);
 }
 
@@ -122,7 +132,7 @@ export function check(t: Template, terms: Terms): VersionTerms {
   const cb = assembleCoinbase(t, zeroCommitment(t.tree), new Uint8Array(t.extranonceSize));
   const parsed = parseCoinbase(cb);
   if (!parsed) return fail(1, "coinbase");
-  checkCoinbaseShape(parsed);
+  checkCoinbaseShape(parsed, t.height);
   const start = firstScriptOffset(cb);
   const end = start + parsed.inputs[0]!.script.length;
   const ca = commitAt(t);
@@ -139,7 +149,7 @@ export function check(t: Template, terms: Terms): VersionTerms {
   for (const a of t.aux) {
     const p = parseCoinbase(a.coinbase);
     if (!p) return fail(1, "coinbase", a.chain);
-    checkCoinbaseShape(p, a.chain);
+    checkCoinbaseShape(p, a.height, a.chain);
     checkHeightPush(p.inputs[0]!.script, a.height, a.chain);
     auxOuts.push(p.outputs);
   }

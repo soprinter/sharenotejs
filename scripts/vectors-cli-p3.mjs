@@ -46,13 +46,56 @@ const big = (s) => {
 
 /** A judge_payouts / judge_ln_payouts case's zaps (P3F6-4), in the order the file lists them (the judgement ignores it). */
 function payoutZaps(c) {
-  // P3F7-4: each payment with its zap receipt, which places it in the judging order
+  // P3F7-4, P3F8-2: each payment with its zap receipt — id, signer, created_at, its bolt11's payment hash — which
+  // places it in the judging order. A receipt_created_at past 2^53 − 1 reads as a number JSON.parse rounds, never
+  // below 2^53, so it is still past the bound and never compared.
   return (c.zaps ?? []).map((z) => ({
-    zap: { id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] },
+    zap: payoutZap(z),
+    paymentHash: z.payment_hash ?? "",
     receiptId: z.receipt_id ?? "",
+    receiptPubkey: z.receipt_pubkey ?? "",
     receiptCreatedAt: z.receipt_created_at ?? 0,
   }));
 }
+
+/** A zaps[] or sent[] entry's zap request. */
+const payoutZap = (z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", payee: z.p ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] });
+
+/** A plan case's sent payments (P3F8-1): the issuer's own wallet's. */
+const sentOf = (c) => (c.sent ?? []).map((s) => ({ zap: payoutZap(s), paymentHash: s.payment_hash ?? "", state: s.state ?? "", settledAt: s.settled_at ?? 0 }));
+
+/** A plan case's ledger (the fields of judge_payouts). */
+function payoutLedger(c) {
+  const receipts = c.receipts ?? {};
+  return {
+    issuer: () => c.issuer ?? "",
+    payee: () => c.payee ?? "",
+    allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
+    receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
+    owed: (s) => (s.pot ? big(c.pot_owed) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + big(v) : sum), 0n)),
+  };
+}
+
+/** An ln: case's ledger: ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed. */
+function lnLedger(c) {
+  return {
+    issuer: () => c.issuer ?? "",
+    owed: (offer, start) => {
+      const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
+      return o && { end: Number(o[2]), msat: big(String(o[3])) };
+    },
+  };
+}
+
+/** A harness integer of at most 2^53 − 1 written as a string or a number. */
+function harnessNumber(name, v) {
+  const s = String(v);
+  if (!/^[0-9]+$/.test(s) || BigInt(s) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`${name}: not a number: ${JSON.stringify(v)}`);
+  return Number(s);
+}
+
+/** The verdict's "receipt" outcome (P3F8-2): null when the payment's receipt counts, else why it does not. */
+const receiptOut = (v) => (v.error instanceof snp05.ReceiptError ? v.error.reason : null);
 
 function mustOffer(e) {
   const r = snp04.validateOffer(ev(e), REG);
@@ -261,40 +304,42 @@ async function outcome(c) {
     }
     case "plan_settles": {
       try {
-        const p = snp05.planSettles((c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })));
+        const p = snp05.planSettles(
+          (c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })),
+          sentOf(c),
+          payoutLedger(c),
+        );
         return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period) };
       } catch (e) {
         if (e instanceof snp05.SettlesError) return { tags: null, rest: null };
         throw e;
       }
     }
+    case "plan_ln_periods": {
+      const due = (c.ln_due ?? []).map((d) => {
+        if (!Array.isArray(d) || d.length !== 4) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
+        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]), end: harnessNumber("ln_due end", d[2]), msat: harnessDecimal("ln_due msat", String(d[3])) };
+      });
+      const list = (xs) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
+      try {
+        const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c));
+        return { periods: list(p.periods), rest: list(p.rest) };
+      } catch (e) {
+        if (e instanceof snp05.SettlesError) return { periods: null, rest: null };
+        throw e;
+      }
+    }
     case "judge_payouts": {
-      const receipts = c.receipts ?? {};
-      const ledger = {
-        issuer: () => c.issuer ?? "",
-        payee: () => c.payee ?? "",
-        allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
-        receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
-        owed: (s) => (s.pot ? big(c.pot_owed) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + big(v) : sum), 0n)),
-      };
-      const vs = snp05.judgePayouts(payoutZaps(c), ledger);
+      const vs = snp05.judgePayouts(payoutZaps(c), payoutLedger(c));
       return {
-        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, receipt: receiptOut(v), ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
         paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
       };
     }
     case "judge_ln_payouts": {
-      // ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed
-      const ledger = {
-        issuer: () => c.issuer ?? "",
-        owed: (offer, start) => {
-          const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
-          return o && { end: Number(o[2]), msat: big(String(o[3])) };
-        },
-      };
-      const vs = snp05.judgeLnPayouts(payoutZaps(c), c.guest ?? "", ledger);
+      const vs = snp05.judgeLnPayouts(payoutZaps(c), c.guest ?? "", lnLedger(c));
       return {
-        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, receipt: receiptOut(v), ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
         paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
       };
     }

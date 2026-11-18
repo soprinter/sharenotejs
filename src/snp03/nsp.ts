@@ -13,6 +13,7 @@ import { type Amount, type ChainRegistry, Role, TypesError, checkPayoutScript, d
 import { Unit } from "../types/amount.js";
 import { type JsonValue, JsonObject, type Unknown, ProtoJsonError, canonicalJson, cmpCodePoints, encode, parseStrictJson, strictDecode } from "./protojson.js";
 import { isAuthority, isCanonicalIPv6 } from "../hostrule.js";
+import { toHex } from "../bytes.js";
 import { announcementExpiration, checkRelays, isLightningAddress, KIND_NSP, type Parsed } from "./index.js";
 
 export type { Unknown } from "./protojson.js";
@@ -380,7 +381,8 @@ export type Unusable =
   | "price"
   | "capability"
   | "no-endpoint"
-  | "group-id-taken";
+  | "group-id-taken"
+  | "receipt-key-shared";
 
 /** The English sentence of each {@link Unusable} code: a UI keys its own translations by the code. */
 export const UNUSABLE_TEXT: Readonly<Record<Unusable, string>> = {
@@ -402,6 +404,7 @@ export const UNUSABLE_TEXT: Readonly<Record<Unusable, string>> = {
   payment: "hourly without a known payment method that pays the price's unit",
   "no-endpoint": "no usable endpoint",
   "group-id-taken": "id taken by another address of the announcer",
+  "receipt-key-shared": "the version lists one receipt key at two endpoint urls",
 };
 
 /** A group as a reader uses it: the parent, the aux chains it is offered, the endpoints it may try, the hourly price. */
@@ -526,7 +529,28 @@ export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: Usable
   }
   const endpoints = pg.endpoints.filter((e) => endpointUsable(e, r));
   if (endpoints.length === 0) return bad("no-endpoint");
+  if (!receiptKeysDistinct(n)) return bad("receipt-key-shared");
   return { ok: true, value: { group: pg, parent, aux, endpoints, ...(price ? { price } : {}) } };
+}
+
+/**
+ * Whether no `receipt_pubkey` of version `n` is listed at two endpoint urls (SNP-03 §Usable groups, P3F8-5). A "same
+ * server" receipt is matched by key alone (SNP-07 §Receipts), so a key two servers share would let one server's late
+ * receipt stand as the other's. Only 32-byte keys are compared, at every endpoint of every group (a skipped endpoint
+ * included); one url listed with the same key in several groups is one server.
+ */
+function receiptKeysDistinct(n: Nsp): boolean {
+  const urlOf = new Map<string, string>();
+  for (const g of n.groups) {
+    for (const e of g.terms?.endpoints ?? []) {
+      if (e.receiptPubkey.length !== 32) continue;
+      const k = toHex(e.receiptPubkey);
+      const had = urlOf.get(k);
+      if (had !== undefined && had !== e.url) return false;
+      urlOf.set(k, e.url);
+    }
+  }
+  return true;
 }
 
 /** The ids of the version's groups `r` uses, in order. */

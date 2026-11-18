@@ -281,8 +281,10 @@ function authShape(e: NostrEvent): boolean {
  * Checks one call's auth event over the exact request bytes received and returns the client key, or the refusal:
  * auth-invalid (why: header for no event — no value, or one {@link readAuthHeader} does not read — shape for a
  * readable event of another kind, without exactly one `u` and one `method` tag, or with more than one `payload` tag,
- * each of exactly two elements (P3F6-6, P3R7-COR-05), then clock-skew, payload-mismatch (the payload compared byte for
- * byte with the lowercase hex hash, P3R7-ATT-04), bad-sig, url, method) or auth-replayed — each with server_time
+ * each of exactly two elements (P3F6-6, P3R7-COR-05), then bad-sig for an id or signature that fails, clock-skew, url
+ * and method in their tags' order, and last payload-mismatch — no payload tag, or one not byte for byte the lowercase
+ * hex SHA-256 of the received bytes, a 0-byte body included (P3R7-ATT-04, P3R8-COR-06); the body is hashed once, only
+ * when every other check passed (P3R8-LAT-01)) or auth-replayed — each with server_time
  * in Unix ms — or rate-limited when the key holds its quota of live ids, the replay memory is nearly full for a key
  * the NSP does not serve, or full. The checks run in the reference's order; the id is recorded (for
  * {@link REPLAY_MEMORY} seconds) only once every other check passed, so a forged event never takes a place.

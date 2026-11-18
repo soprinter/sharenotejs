@@ -6,7 +6,10 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp04 from "../src/snp04/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
-import { NOW, SK, paidZaps, sk, vector } from "./helpers.js";
+import { NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
+
+/** planSettles over a due list alone: an issuer whose wallet sent nothing (P3F8-1). */
+const planDue = (due: snp05.Owed[]) => snp05.planSettles(due, [], dueLedger(due));
 
 // ---------------------------------------------------------------------------------------------- SNP-03
 
@@ -255,20 +258,20 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
 
   it("planSettles folds the run with the most periods owed, whole; a gap never sits inside a range (P3R2-COR-01)", () => {
     const owed = (periods: number[]) => periods.map((p) => ({ receipt: id(p + 1), period: p, msat: 1n }));
-    const contiguous = snp05.planSettles(owed(Array.from({ length: 30 }, (_, i) => i)));
+    const contiguous = planDue(owed(Array.from({ length: 30 }, (_, i) => i)));
     expect(contiguous.tags).toEqual([{ first: id(1), msat: 30n, last: id(30) }]); // one range over all of them
     expect(contiguous.rest).toEqual([]);
     // a gap after the first period: the run of 29 behind it folds, the isolated oldest follows as a single tag
-    const gap = snp05.planSettles(owed([0, ...Array.from({ length: 29 }, (_, i) => i + 2)]));
+    const gap = planDue(owed([0, ...Array.from({ length: 29 }, (_, i) => i + 2)]));
     expect(gap.tags).toEqual([{ first: id(3), msat: 29n, last: id(31) }, { first: id(1), msat: 1n }]);
     expect(gap.rest).toEqual([]);
     // two runs: the longer folds, the shorter as single tags; the range never spans the gap
-    const run = snp05.planSettles(owed([0, 1, 2, 4, ...Array.from({ length: 26 }, (_, i) => i + 5)]));
+    const run = planDue(owed([0, 1, 2, 4, ...Array.from({ length: 26 }, (_, i) => i + 5)]));
     expect(run.tags[0]).toEqual({ first: id(5), msat: 27n, last: id(31) });
     expect(run.tags.slice(1)).toEqual([0, 1, 2].map((p) => ({ first: id(p + 1), msat: 1n })));
     // a tie folds the oldest run
     const later = Array.from({ length: 30 }, (_, i) => i + 40);
-    const tie = snp05.planSettles(owed([...Array.from({ length: 30 }, (_, i) => i), ...later]));
+    const tie = planDue(owed([...Array.from({ length: 30 }, (_, i) => i), ...later]));
     expect(tie.tags[0]).toEqual({ first: id(1), msat: 30n, last: id(30) });
     expect(tie.tags.slice(1).map((t) => t.first)).toEqual(later.slice(0, snp05.MAX_SETTLES - 1).map((p) => id(p + 1)));
     expect(tie.rest.map((d) => d.period)).toEqual(later.slice(snp05.MAX_SETTLES - 1));
@@ -277,12 +280,12 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   it("planSettles: a 0-msat period only joins two runs inside a range — never a single tag, a range end, or left over (P3R2-COR-03)", () => {
     const at = (p: number, msat: bigint) => ({ receipt: id(p + 1), period: p, msat });
     const many = Array.from({ length: 30 }, (_, i) => at(i, i === 0 || i === 29 || i === 10 ? 0n : 1n));
-    const r = snp05.planSettles(many);
+    const r = planDue(many);
     expect(r.tags).toEqual([{ first: id(2), msat: 27n, last: id(29) }]); // trimmed to ends owed something; 10 inside
     expect(r.rest).toEqual([]);
-    expect(snp05.planSettles([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [] });
-    expect(() => snp05.planSettles([at(0, 0n), at(1, 0n)])).toThrow(snp05.SettlesError); // nothing owed
-    expect(() => snp05.planSettles([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
+    expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [] });
+    expect(() => planDue([at(0, 0n), at(1, 0n)])).toThrow(snp05.SettlesError); // nothing owed
+    expect(() => planDue([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
   });
 
   it("judgePayouts: a 0-msat single tag, a range end owed nothing, or a range of one period never pays (COR-03, COR-06)", () => {
@@ -313,8 +316,8 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const at = (amountMsat: bigint, t: string[][]): snp05.PayoutZap => ({ id: id(2), createdAt: 2, signer: ISSUER, amountMsat, tags: t });
     // the last zap's verdict, judged after `earlier` (P3F6-4); a zap-level refusal throws, as the old check did
     const checkLn = (zz: snp05.PayoutZap, guest: string, l: snp05.LnLedger, earlier: snp05.PayoutZap[] = []) => {
-      const vs = snp05.judgeLnPayouts(paidZaps([...earlier, zz]), guest, l);
-      const v = vs.find((x) => x.paid.zap === zz)!;
+      const pzs = paidZaps([...earlier, zz]);
+      const v = snp05.judgeLnPayouts(pzs, guest, l).find((x) => x.paid === pzs.at(-1))!;
       if (v.error) throw v.error;
       return { periods: v.periods, refused: v.refused };
     };

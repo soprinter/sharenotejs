@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bigIntToBytes, fromHex, sha256Hex, utf8ToBytes } from "../src/bytes.js";
 import { getPublicKey, signEvent } from "../src/nostr.js";
-import { type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
+import { type Ledger, type Owed, type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
 import type { OrderBook, ProviderMessage } from "../src/snp06/index.js";
 
 /** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
@@ -43,13 +43,22 @@ export const pk = (n: bigint): string => getPublicKey(sk(n));
 export const pkBytes = (n: bigint): Uint8Array => fromHex(pk(n));
 export const NOW = 1731000000;
 
+/** The LNURL server key the payout helpers sign zap receipts with (the zap request's `p` unless it names one). */
+export const LNURL_SERVER = "5e" + "0".repeat(62);
+
 /**
- * A payout zap paid once (P3F7-4): its zap receipt at `receiptCreatedAt` with id `receiptId` — by default the request's
- * own created_at and id, so a test written in request order keeps its order under the payment order.
+ * A payout zap paid once (P3F7-4, P3F8-2): its zap receipt at `receiptCreatedAt` with id `receiptId` — by default the
+ * request's own created_at and id, so a test written in request order keeps its order under the payment order —
+ * signed by the zap request's `p` (default {@link LNURL_SERVER}), its payment hash sha256("<receipt id>/<created_at>"
+ * plus `/<salt>` when given): one per receipt, so one receipt held twice is a `receipt-duplicate`.
  */
-export const paidZap = (zap: PayoutZap, receiptCreatedAt = zap.createdAt ?? 0, receiptId = zap.id ?? ""): PaidZap => ({ zap, receiptId, receiptCreatedAt });
-/** Every zap paid once, each its own receipt ({@link paidZap}). */
-export const paidZaps = (zaps: readonly PayoutZap[]): PaidZap[] => zaps.map((z) => paidZap(z));
+export const paidZap = (zap: PayoutZap, receiptCreatedAt: number | bigint = zap.createdAt ?? 0, receiptId = zap.id ?? "", salt?: number): PaidZap => {
+  const z = zap.payee === undefined ? { ...zap, payee: LNURL_SERVER } : zap;
+  const seed = `${receiptId}/${receiptCreatedAt}${salt === undefined ? "" : `/${salt}`}`;
+  return { zap: z, paymentHash: sha256Hex(utf8ToBytes(seed)), receiptId, receiptPubkey: z.payee!, receiptCreatedAt };
+};
+/** Every zap paid once, each its own payment ({@link paidZap}; the i-th hash salted with i, so two equal requests are two payments). */
+export const paidZaps = (zaps: readonly PayoutZap[]): PaidZap[] => zaps.map((z, i) => paidZap(z, undefined, undefined, i));
 
 /**
  * A provider script's "paid" step (as Go's and the vectors CLI's): a new payment of the order's quoted amount (1 msat
@@ -61,4 +70,22 @@ export function scriptPayment(book: OrderBook, order: string, settledAt: number,
   const zr = signEvent(zapRequestTemplate({ payee: book.pubkey, amountMsat, relays: ["wss://r.example"], tags: [["e", order]], content: "", createdAt: settledAt }), sk(0x5c41n));
   const paymentHash = sha256Hex(utf8ToBytes(`${order}/${settledAt}/${now}`));
   return book.payment(zr, { paymentHash, amountMsat, receivedMsat: amountMsat, descriptionHash: descriptionHash(zr)!, settledAt }, now);
+}
+
+/**
+ * A ledger holding `due` as final parts of one offer (receipt id → its period), owing each period its msat: the books
+ * of an issuer that sent nothing, for {@link planSettles} over a due list alone (P3F8-1).
+ */
+export function dueLedger(due: readonly Owed[], offer = "0f".repeat(32)): Ledger {
+  const byId = new Map(due.map((d) => [d.receipt, d]));
+  return {
+    issuer: () => "",
+    payee: () => "",
+    receipt: (id) => {
+      const d = byId.get(id);
+      return d && { offer, pot: false, period: d.period, final: true };
+    },
+    allFinal: () => true,
+    owed: (s) => due.reduce((sum, d) => (d.period >= s.from && d.period <= s.to ? sum + d.msat : sum), 0n),
+  };
 }

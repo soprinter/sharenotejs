@@ -333,7 +333,7 @@ export interface BlockReportMsg extends Unknown {
   template?: CheckedTemplate;
   /** A false-refusal claim: the BlockSubmission bytes as sent, at most 64 KiB. */
   submission: Uint8Array;
-  /** A withheld or late claim: a receipt for the same submission, received at least 5 s later (P3F5-3). */
+  /** A withheld or late claim: the same server's receipt (its receipt_pubkey; instance_id never matched) for the same submission, received at least 5 s later (P3F5-3, P3R8-EXT-03). */
   laterReceipt?: SubmitReceipt;
 }
 /** `CheckedTemplate`: the parts of a template the NSP's block check reads (§Blocks steps 3–4); its digest is signed in receipts. */

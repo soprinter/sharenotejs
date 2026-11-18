@@ -56,7 +56,7 @@ const MESSAGES = {
   "under-claimed": "a coinbase's value is below the chain's block subsidy at its height",
   "zero-output": "a zero-value output other than one witness commitment on a segwit chain",
   "script-sig": "the parent coinbase's first input script carries more than 16 bytes besides the height push, the commitment and the extra-nonce",
-  "coinbase-shape": "a coinbase has not exactly one input with a null prevout (32 zero bytes, index ffffffff) and lock time 0",
+  "coinbase-shape": "a coinbase has not exactly one input with a null prevout (32 zero bytes, index ffffffff) and a lock time below its height",
   "height-push": "a coinbase's first input script does not start with its template height as a minimal BIP34 push",
   // receipts
   "receipt-shape": "receipt body has no canonical encoding (a field of the wrong size, a chain twice, an unknown field, a state or reason not of v1)",
