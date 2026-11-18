@@ -395,9 +395,37 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     20 000-payment test.
   - SNP-03 (P3R9-AUD-04, P3F9-8): a url and a 32-byte `receipt_pubkey` map one to one in both directions: a url with
     two keys makes no group usable (`receipt-key-shared`); only groups that decode are compared.
+- P3 R10 (parity with go-sharenote p3/integration 04c2cb3 and snps 2d2d7f9: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included; `scripts/parity/fuzz-receipts.sh` go = js = py):
+  - SNP-05 (P3F10-2, P3F10R-2), **breaking**: `readBolt11(s)` is SNP-05's grammar alone — lowercase bech32 (never
+    bech32m) of at most 7089 characters, `ln` + a currency of a–z + an optional amount (leading zeros allowed, `p`
+    digits ending in 0, at most `MAX_ZAP_MSAT` = ⌊(2^63 − 1)/10⌋ msat), a 7-word timestamp, fields ending exactly at
+    the 104-word signature, exactly one 52-word `p` with its last 4 bits 0 — and returns `Bolt11` (`amountMsat`
+    absent without an amount, `paymentHash`). The signature, `h`, `d`, `n`, `x`, `c`, `9` and every other field are
+    not read; `readZapReceipt` no longer checks the invoice's `h` against the description. Vector kind `bolt11`.
+  - SNP-05 (P3F10-1): a zap request inside a receipt with any `lnurl` tag is `receipt-invalid`.
+  - SNP-05 (P3F10-3): `readZapReceipt` reads the description with the strict SNP-01 reader (`readEvent`); `sig` 128
+    lowercase hex on the receipt and on the request.
+  - SNP-05 (P3F10-4), **breaking**: a payout zap request's `p` is the payee's key (for an `ln:` guest, its LNURL
+    server's); `receipt-signer` is the ledger's server key alone, the request's `p` never compared.
+  - SNP-05 (P3F10-5, P3F10R-3, P3F10R-5), **breaking**: every payout zap carries exactly one `["e", <offer id>]` (64
+    lowercase hex, elements after it ignored), else `PayoutOfferError` (a `SettlesError`) at zap level in
+    `judgePayouts`, `judgeLnPayouts` and `parseLnPeriods`, and it names nothing in the issuer's books; a held receipt
+    of another offer refuses the zap; an `e` of an offer the reader holds no receipt of makes its tags `unknown`.
+    `payoutZap(payee, offer, settles, relays, createdAt)` builds the payout request; `lnGuestPayout` writes the `e`.
+  - SNP-05 (P3F10-6, P3R10-LAT-02): `judgePayouts`' settled set is a chunked sorted list (blocks of at most 512
+    spans, bisect over the blocks then inside one, a full block split in two): settling the newest period first is
+    no longer quadratic; a newest-first doubling test (40k → 80k at most ×3.2).
+  - SNP-05 (P3F10-7): docs — `Ledger.serverKey` / `LnLedger.serverKey`: a reader keeps every server key it ever
+    learned; `<paid>` is a function of the payments, the receipts and those keys.
 
 ### Removed
 
+- P3 R10: the full BOLT 11 decoder of `readBolt11` (ECDSA verification and recovery, the `s`/`d`/`h`/`n`/`x`/`c`/`9`/
+  `m`/`f`/`r` field rules, `Bolt11Read.descriptionHash`), the `lnurl` URL reading of `readZapReceipt`
+  (`decodeLnurl` there and `ONION_HTTP`; SNP-03's `decodeLnurl` for Pay destinations stays), the invoice `h` check,
+  `checkInvoice`'s "the zap request's p is not the server's nostrPubkey" and the request-`p` clause of
+  `receipt-signer`; the test BOLT 11 writer's signing.
 - P3 R9: the `Owed.msat` input of `planSettles` (the type is `Due`); the "nothing owed" `SettlesError` of
   `planSettles` and `planLnPeriods`; `SentError extends SettlesError`; the settled-without-time default of 0; the
   "two keys at one url" exemption of `receipt-key-shared`.
