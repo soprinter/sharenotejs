@@ -17,12 +17,14 @@ const MESSAGES = {
   "no-tree": "the template has no aux tree",
   "chain-name": "a chain is not a ChainId",
   "aux-duplicate": "a chain is listed twice in the template's aux entries",
+  "too-many": "a template carries more aux entries, omitted chains or features than SNP-07 allows",
   // delivery (discard and reopen)
   "unknown-case": "a Template.body or AuxEntry case this reader does not know",
   "unknown-base": "AuxDelta.base_id is not the template last written on the stream",
   "unknown-ref": "AuxRef names a chain with no AuxCommit written on the stream",
   "first-not-full": "a stream's first template is not a Full with every AuxCommit in full",
   "delta-chain": "AuxDelta removes a chain the base template lacks, or upserts and removes one chain",
+  "stream-chains": "a stream wrote AuxCommits for more than 255 chains",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
@@ -49,11 +51,16 @@ const MESSAGES = {
   "aux-merkle": "an aux coinbase and its branch do not reach the aux header's merkle root",
   mask: "version_mask sets a bit the registry does not allow for every chain of the group",
   stale: "a prev_block is a block the client knows to be older than, or a sibling of, its viewed tip",
+  height: "a height is not the viewed tip's height + 1",
+  "under-claimed": "a coinbase's value is below the chain's block subsidy at its height",
+  "zero-output": "a zero-value output other than one witness commitment on a segwit chain",
+  "script-sig": "the parent coinbase's first input script carries more than 16 bytes besides the height push, the commitment and the extra-nonce",
   // receipts
-  "receipt-shape": "receipt body has no canonical encoding (a field of the wrong size, or a chain twice)",
+  "receipt-shape": "receipt body has no canonical encoding (a field of the wrong size, a chain twice, or an unknown field)",
   "receipt-sig": "receipt signature does not verify under receipt_pubkey",
-  "receipt-key": "no version of the announcer created at or before received_at lists receipt_pubkey",
+  "receipt-key": "the announcer's newest version at received_at (of any service) does not list receipt_pubkey",
   "receipt-other": "the receipt names another submission",
+  "receipt-time": "the receipt's received_at lies outside the client's send-to-answer window",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",
   "adjust-event": "adjustment event not a valid kind:27235 over the body",

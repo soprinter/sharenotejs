@@ -69,13 +69,21 @@ function terms(j: Any): snp07.Terms {
     accepted: versionTerms(j.accepted),
     autoAccept: (id) => auto.get(id) as snp07.VersionTerms | undefined,
     payouts: new Map(Object.entries(j.payouts ?? {}).map(([c, s]) => [c, fromHex(s as string)])),
-    tips: { mineable: (chain, prev) => !tips[chain] || toHex(prev) === tips[chain].tip || !(tips[chain].known ?? []).includes(toHex(prev)) },
+    tips: {
+      mineable: (chain, prev) => !tips[chain] || toHex(prev) === tips[chain].tip || !(tips[chain].known ?? []).includes(toHex(prev)),
+      nextHeight: (chain, prev) => (tips[chain]?.height !== undefined && toHex(prev) === tips[chain].tip ? BigInt(tips[chain].height) + 1n : undefined),
+    },
   };
 }
 
+const withUnknown = <T extends { $unknown?: Uint8Array }>(m: T, hex?: string): T => {
+  if (hex) m.$unknown = fromHex(hex);
+  return m;
+};
+
 function receipt(j: Any): snp07.SubmitReceipt {
   return pb.SubmitReceipt.create({
-    body: pb.ReceiptBody.create({
+    body: withUnknown(pb.ReceiptBody.create({
       instanceId: j.instance_id,
       receiptPubkey: fromHex(j.receipt_pubkey),
       announcer: fromHex(j.announcer),
@@ -84,14 +92,39 @@ function receipt(j: Any): snp07.SubmitReceipt {
       templateId: fromHex(j.template_id),
       tokenDigest: fromHex(j.token_digest),
       receivedAt: BigInt(j.received_at),
-      chains: (j.chains ?? []).map((c: Any) => pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered })),
+      chains: (j.chains ?? []).map((c: Any) =>
+        withUnknown(pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered, tipHeight: BigInt(c.tip_height) }), c.unknown),
+      ),
       journalSeq: BigInt(j.journal_seq),
-    }),
+    }), j.unknown),
     sig: fromHex(j.sig),
   });
 }
-const keys = (js: Any[]): snp07.AnnouncedKey[] =>
-  (js ?? []).map((k) => ({ announcer: fixedHex(k.announcer, 32), createdAt: BigInt(k.created_at), receiptPubkey: fixedHex(k.receipt_pubkey, 32) }));
+const versions = (js: Any[]): snp07.AnnouncedVersion[] =>
+  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), receiptKeys: (v.receipt_keys ?? []).map((k: string) => fixedHex(k, 32)) }));
+const submitted = (s: Any): snp07.Submitted => ({
+  submitter: fixedHex(s.submitter, 32),
+  announcer: fixedHex(s.announcer, 32),
+  group: s.group,
+  templateId: fromHex(s.template_id),
+  token: fromHex(s.token),
+  blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32) })),
+  sentAt: BigInt(s.sent_at),
+  answeredAt: BigInt(s.answered_at),
+});
+/** A report's outcome as the vectors state it. */
+function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp07.VerifiedReport | undefined] {
+  try {
+    const r = snp07.verifyBlockReport(ev, vs);
+    return [
+      { valid: true, claim_backed: true, claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })), receipt_digest: toHex(r.receiptDigest), author_is_submitter: r.authorIsSubmitter },
+      r,
+    ];
+  } catch (e) {
+    expect(snp07.errName(e)).toBe("report");
+    return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null }, undefined];
+  }
+}
 
 const errOf = (f: () => unknown) => {
   try {
@@ -103,6 +136,8 @@ const errOf = (f: () => unknown) => {
 };
 
 // ---------------------------------------------------------------------------------------------- vectors (source)
+
+const REPORT_BOTH = "withheld on both chains, signed by the submitter key: valid, names the miner";
 
 describe("snp07 vectors through the source", () => {
   it("checks: every case's check, error and version", () => {
@@ -120,7 +155,8 @@ describe("snp07 vectors through the source", () => {
   it("outputs and fee_of", () => {
     for (const c of V.outputs) {
       const outs = c.input.outputs.map((o: Any) => ({ value: BigInt(o.value), script: fromHex(o.script) }));
-      expect(errOf(() => snp07.checkOutputs(outs, fromHex(c.input.payout), { ppm: c.input.fee.ppm, script: fromHex(c.input.fee.script) }, c.input.parent)), c.case).toBe(c.expect.error);
+      const rule = { payout: fromHex(c.input.payout), fee: { ppm: c.input.fee.ppm, script: fromHex(c.input.fee.script) }, parent: c.input.parent, segwit: c.input.segwit, floor: BigInt(c.input.floor) };
+      expect(errOf(() => snp07.checkOutputs(outs, rule)), c.case).toBe(c.expect.error);
     }
     for (const c of V.fee_of) expect(snp07.feeOf(BigInt(c.input.value), c.input.ppm).toString(), c.case).toBe(c.expect.fee);
   });
@@ -128,8 +164,7 @@ describe("snp07 vectors through the source", () => {
   it("receipts: canonical encoding, digest, validity, naming", () => {
     for (const c of V.receipts) {
       const r = receipt(c.input.receipt);
-      const s = c.input.submitted;
-      const sub = { submitter: fixedHex(s.submitter, 32), templateId: fromHex(s.template_id), token: fromHex(s.token), blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32) })) };
+      const sub = submitted(c.input.submitted);
       let canonical: string | null = null;
       let digest: string | null = null;
       try {
@@ -138,20 +173,24 @@ describe("snp07 vectors through the source", () => {
       } catch (e) {
         expect(snp07.errName(e)).toBe("receipt-shape");
       }
-      const got = { canonical, digest, valid: errOf(() => snp07.verifyReceipt(r, keys(c.input.keys))), names: errOf(() => snp07.receiptNames(r, sub)) };
+      const got = { canonical, digest, valid: errOf(() => snp07.verifyReceipt(r, versions(c.input.versions))), names: errOf(() => snp07.receiptNames(r, sub)) };
       expect(got, c.case).toEqual(c.expect);
     }
   });
 
   it("reports, adjustments, order fit, zaps, refusals", () => {
     for (const c of V.reports) {
-      let got: Any;
-      try {
-        got = { claim: snp07.verifyBlockReport(c.input.event, keys(c.input.keys)), valid: true };
-      } catch {
-        got = { claim: null, valid: false };
+      const vs = versions(c.input.versions);
+      if (!c.input.events) {
+        expect(reportOutcome(c.input.event, vs)[0], c.case).toEqual(c.expect);
+        continue;
       }
-      expect(got, c.case).toEqual(c.expect);
+      const counter = new snp07.ReportCounter();
+      const counted = c.input.events.map((ev: NostrEvent) => {
+        const r = reportOutcome(ev, vs)[1];
+        return r ? counter.add(r) : 0;
+      });
+      expect({ counted, against: counter.against(fixedHex(c.input.against, 32)) }, c.case).toEqual(c.expect);
     }
     for (const c of V.adjust) {
       let got: Any;
@@ -165,13 +204,18 @@ describe("snp07 vectors through the source", () => {
     }
     for (const c of V.order_fit) {
       const i = c.input;
-      const f = snp07.orderFit({ now: BigInt(i.now), capSeconds: BigInt(i.cap_seconds), paidUntil: BigInt(i.paid_until), expected: BigInt(i.expected), priceMsat: BigInt(i.price_msat), minHours: BigInt(i.min_hours), msat: BigInt(i.msat) });
+      const f = snp07.orderFit({ now: BigInt(i.now), capSeconds: BigInt(i.cap_seconds), paidUntil: BigInt(i.paid_until), expected: BigInt(i.expected), priceMsat: BigInt(i.price_msat), minHours: BigInt(i.min_hours), msat: BigInt(i.msat), version: i.version, next: i.next, nextFrom: BigInt(i.next_from) });
       expect({ kind: f.kind, paid: String(f.paid), hours: String(f.hours), renew_from: String(f.renewFrom) }, c.case).toEqual(c.expect);
     }
     for (const c of V.refusals) {
       const r = new snp07.Refusal(c.input.code, "x", { ...(c.input.metadata ?? {}) });
       const back = snp07.parseRefusal(r.statusBytes())!;
-      expect({ class: snp07.classOf(c.input.code, c.input.metadata ?? {}), grpc: r.grpcCode(), downgrade: snp07.downgrade(c.input.code, c.input.features ?? []), round_trip: back.code === c.input.code }, c.case).toEqual(c.expect);
+      const got: Any = { class: snp07.classOf(c.input.code, c.input.metadata ?? {}), grpc: r.grpcCode(), downgrade: snp07.downgrade(c.input.code, c.input.features ?? []), round_trip: back.code === c.input.code };
+      if (c.input.method) {
+        const re = snp07.reactionOf(c.input.method, c.input.code, c.input.metadata ?? {});
+        got.reaction = { class: re.class, resubmit: re.resubmit, retry_after: Number(re.retryAfter) };
+      }
+      expect(got, c.case).toEqual(c.expect);
     }
   });
 
@@ -201,9 +245,10 @@ describe("snp07 vectors through the source", () => {
   });
 
   it("the block report Go wrote is the protojson this SDK writes, byte for byte", () => {
-    const ev = caseOf("reports", "withheld: valid").input.event as NostrEvent;
+    const ev = caseOf("reports", REPORT_BOTH).input.event as NostrEvent;
     const rep = snp07.fromProtoJson(pb.BlockReport.def, ev.content) as unknown as snp07.BlockReportMsg;
-    const t = snp07.newBlockReport(rep.receipt!, rep.parent!, rep.aux, "withheld", ev.created_at);
+    const claims = Object.fromEntries(rep.receipt!.body!.chains.map((c) => [c.chain, "withheld" as const]));
+    const t = snp07.newBlockReport(rep.receipt!, rep.parent!, rep.aux, claims, ev.created_at);
     expect(t.content).toBe(ev.content);
     expect(t.tags).toEqual(ev.tags);
   });
@@ -224,7 +269,7 @@ function freshBody(over: Partial<snp07.ReceiptBody> = {}): snp07.ReceiptBody {
   const b = receipt(validReceiptCase.receipt).body!;
   return { ...b, receiptPubkey: schnorr.getPublicKey(RSK), ...over };
 }
-const myKeys = (b: snp07.ReceiptBody): snp07.AnnouncedKey[] => [{ announcer: b.announcer, createdAt: b.receivedAt / 1000n, receiptPubkey: b.receiptPubkey }];
+const myKeys = (b: snp07.ReceiptBody): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt: b.receivedAt / 1000n, receiptKeys: [b.receiptPubkey] }];
 
 // ---------------------------------------------------------------------------------------------- wire, canonical (D7-1)
 
@@ -431,8 +476,8 @@ describe("snp07 bigint precision (no float anywhere)", () => {
     const script = Uint8Array.of(1);
     const fee = { ppm: 10_000, script: Uint8Array.of(2) };
     const f = snp07.feeOf(U64, 10_000);
-    expect(() => snp07.checkOutputs([{ value: U64 - f, script }, { value: f, script: fee.script }], script, fee, false)).not.toThrow();
-    expect(errOf(() => snp07.checkOutputs([{ value: U64, script }, { value: 1n, script: fee.script }], script, fee, false))).toBe("value");
+    expect(() => snp07.checkOutputs([{ value: U64 - f, script }, { value: f, script: fee.script }], { payout: script, fee, parent: false, floor: U64 })).not.toThrow();
+    expect(errOf(() => snp07.checkOutputs([{ value: U64, script }, { value: 1n, script: fee.script }], { payout: script, fee, parent: false }))).toBe("value");
     expect(() => snp07.feeOf(U64 + 1n, 1)).toThrow(RangeError);
   });
 
@@ -566,7 +611,9 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
   it("a receipt_pubkey off the curve, or a valid signature by another key, is receipt-sig", () => {
     const r = signed(freshBody());
     const off = new Uint8Array(32).fill(0xff); // x ≥ p
-    expect(errOf(() => snp07.verifyReceipt({ ...r, body: { ...r.body!, receiptPubkey: off } }, myKeys(r.body!)))).toBe("receipt-sig");
+    const offBody = { ...r.body!, receiptPubkey: off };
+    expect(errOf(() => snp07.verifyReceipt({ ...r, body: offBody }, myKeys(offBody)))).toBe("receipt-sig");
+    expect(errOf(() => snp07.verifyReceipt({ ...r, body: offBody }, myKeys(r.body!)))).toBe("receipt-key"); // the key rule first
     const other = signed(freshBody({ receiptPubkey: schnorr.getPublicKey(sk(SK.MALLORY)) }), sk(SK.MALLORY));
     expect(errOf(() => snp07.verifyReceipt({ ...r, sig: other.sig }, myKeys(r.body!)))).toBe("receipt-sig");
   });
@@ -575,7 +622,7 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
     expect(errOf(() => snp07.signReceipt(freshBody({ receiptPubkey: new Uint8Array(32) }), RSK))).toBe("receipt-shape");
     const b = freshBody({ receivedAt: 1_800_000_000_000n });
     const r = signed(b);
-    const at = (createdAt: bigint) => [{ announcer: b.announcer, createdAt, receiptPubkey: b.receiptPubkey }];
+    const at = (createdAt: bigint): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt, receiptKeys: [b.receiptPubkey] }];
     expect(errOf(() => snp07.verifyReceipt(r, at(1_800_000_000n)))).toBeNull();
     expect(errOf(() => snp07.verifyReceipt(signed({ ...b, receivedAt: 1_799_999_999_999n }), at(1_800_000_000n)))).toBe("receipt-key");
     expect(errOf(() => snp07.verifyReceipt(r, [{ ...at(0n)[0]!, announcer: new Uint8Array(32) }]))).toBe("receipt-key");
@@ -595,7 +642,7 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
   it("answerCounts: a missing receipt, a valid one for another submission, a valid one for this one", () => {
     const b = freshBody();
     const r = signed(b);
-    const s = { submitter: b.submitter, templateId: b.templateId, token: fromHex(validReceiptCase.submitted.token), blocks: b.chains.map((c) => ({ chain: c.chain, block: c.block })) };
+    const s = submitted(validReceiptCase.submitted);
     expect(errOf(() => snp07.answerCounts(undefined, myKeys(b), s))).toBe("receipt-other");
     expect(errOf(() => snp07.answerCounts(r, myKeys(b), s))).toBeNull();
     expect(errOf(() => snp07.answerCounts(r, myKeys(b), { ...s, token: Uint8Array.of(1) }))).toBe("receipt-other");
@@ -605,20 +652,22 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
 // ---------------------------------------------------------------------------------------------- JSON duplicate keys
 
 describe("snp07 block report content: JSON duplicate keys and spellings", () => {
-  const ev = caseOf("reports", "withheld: valid").input.event as NostrEvent;
-  const ks = keys(caseOf("reports", "withheld: valid").input.keys);
+  const ev = caseOf("reports", REPORT_BOTH).input.event as NostrEvent;
+  const ks = versions(caseOf("reports", REPORT_BOTH).input.versions);
   const MINER = sk(0x3141n);
   const resign = (content: string) => signEvent({ kind: ev.kind, created_at: ev.created_at, tags: ev.tags, content }, MINER, new Uint8Array(32));
   const claimOf = (content: string) => {
     try {
-      return snp07.verifyBlockReport(resign(content), ks);
+      return snp07.verifyBlockReport(resign(content), ks).claims[0]!.claim;
     } catch (e) {
       return snp07.errName(e);
     }
   };
 
-  it("re-signed by another key the report still verifies (the miner's key is not the receipt's)", () => {
+  it("re-signed by another key the report still verifies, but no longer names the miner", () => {
     expect(claimOf(ev.content)).toBe("withheld");
+    expect(snp07.verifyBlockReport(ev, ks).authorIsSubmitter).toBe(true);
+    expect(snp07.verifyBlockReport(resign(ev.content), ks).authorIsSubmitter).toBe(false);
   });
 
   it("a field named twice — the same spelling, or proto and JSON names — is refused at any depth", () => {
@@ -683,7 +732,7 @@ describe("snp07 client checks: attack variants beyond the vectors", () => {
         if (fp < 0n || fp > v) return;
         const outs = fp > 0n ? [{ value: v - fp, script: pay }, { value: fp, script: feeScript }] : [{ value: v, script: pay }];
         const ok = d === 0n || (parent && d === -1n && f > 0n);
-        expect(errOf(() => snp07.checkOutputs(outs, pay, { ppm, script: feeScript }, parent)) === null).toBe(ok);
+        expect(errOf(() => snp07.checkOutputs(outs, { payout: pay, fee: { ppm, script: feeScript }, parent })) === null).toBe(ok);
       }),
     );
   });
@@ -876,7 +925,7 @@ describe("snp07 auth and refusals", () => {
     expect(toHex(pb.SubmitReceipt.encode(back.receipt!))).toBe(toHex(pb.SubmitReceipt.encode(cm.receipt)));
     expect(snp07.parseRefusal(Uint8Array.of(0xff))).toBeUndefined();
     expect(snp07.parseRefusal(pb.Status.create({ code: 3, message: "no detail" }))).toBeUndefined();
-    expect(snp07.parseFeatures(" snp07.a, bad, snp07.a ,x.y,  .z")).toEqual(["snp07.a", "x.y"]);
+    expect(snp07.parseFeatures(" snp07.a, bad, snp07.a ,x.y,  .z,snp03.b")).toEqual(["snp07.a", "snp03.b"]);
   });
 
   it("the reopen budget: the fourth reopen within 10 minutes is a fault, the window slides", () => {

@@ -78,6 +78,27 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   with error `overflow` (account unchanged); `orderFit` reads a cap of 0 or outside 31…400 days as `cap-unknown`.
   Errors carry the stable names shared with the Go and Python SDKs (`errName`). The v0 API (`checkTemplate`,
   `buildJob`, `parseBlock`, `checkSubmission`, …) is gone.
+- `snp07` P3 R1 (parity with go-sharenote 7b6e673; all 386 cases of `snp07.json` byte-identical through the parity
+  CLI). **Breaking**: receipts — `AnnouncedVersion` (announcer, service, id, created_at, receipt_keys) replaces
+  `AnnouncedKey` and the key counts only when the newest version of some service at received_at lists it
+  (`receiptKeyListed`, checked before the signature); `ChainResult.tipHeight` is signed; a body or chain carrying an
+  unknown field is `receipt-shape`; `Submitted` gains announcer, group, `sentAt`/`answeredAt` and `receiptNames`
+  refuses a received_at outside [sent − 2 s, answered + 2 s] as `receipt-time`; `ReceiptSigner`. Block reports —
+  one claim per chain (`["claim", chain, withheld|late]`, `newBlockReport` takes a map), `ChainHeader.auxpow` required
+  over the report's parent (`snp08.linkAuxPoW`), the receipt must back each claim (`ReportClaimError`), content
+  capped at 1 MiB, checked cheapest first; `verifyBlockReport` returns a `VerifiedReport` (claims, receipt digest,
+  `authorIsSubmitter`); `ReportCounter` counts by (receipt digest, chain, block). Outputs — `checkOutputs` takes an
+  `OutputRule` with the subsidy floor (`under-claimed`) and segwit (one zero-value witness commitment only,
+  `zero-output`). Checks — `script-sig` (at most 16 bytes of the NSP's own beside the height push, commitment and
+  extra-nonce, `heightPushLen`), check 7 `height` via `TipView.nextHeight` (`TipTracker` implements it, bounded to
+  `KNOWN_BLOCKS` per chain, headers checked lazily). Decode — `too-many` past 255 aux entries / omitted, 32 features,
+  255 upsert + removed; `stream-chains` (reopen) past 255 chains per stream. Refusals — class `request`
+  (block-malformed, coinbase-mismatch, target-not-met, block-unknown, block-expired, new `refused-request`),
+  `reactionOf(method, code, md)` with `resubmit` and `retryAfter`; feature names by grammar (`featureName`,
+  `parseFeatures` trims ASCII space/tab only, first 32). Negotiation — entitlement, credit source, held reason, credit
+  and block reasons (`REASON_CODES`, `node-rejected`). Access — `orderFit` `next-pending`; a payment that fits 0 s is
+  held whole at its own msat with the carry unchanged; `AdjustmentBody.previousPaidUntil`/`seconds` must match
+  (`deltaFits`).
 - `snp02.buildAuxTree` caps the tree at `MAX_AUX_HEIGHT` = 8 (N-14) and refuses inseparable ids with a
   `CollisionError` naming both; `heightFor`, `compactTarget`, `isBlock` added (plan-nspd §17).
 - Parity CLI: `snp07.json` is computed per section as go-sharenote's `snp07test.Run` (`order_fit` and `credits`

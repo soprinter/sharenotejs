@@ -3,7 +3,8 @@
  *
  * @module
  */
-import { bytesEqual, toHex } from "../bytes.js";
+import { bytesEqual, fromHex, toHex } from "../bytes.js";
+
 import { PARENT_POW, isBlock, parentHash } from "../snp02/index.js";
 import { type Chain, type ChainId, type ChainRegistry, blockHash, defaultChainRegistry } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
@@ -11,20 +12,42 @@ import type { TipView } from "./check.js";
 import { type ChainEvent, EventKind } from "./messages.js";
 import { headerBits } from "./check.js";
 
+const fromHexBlock = (h: string) => (h === "" ? new Uint8Array(32) : fromHex(h));
+
 /** How long a tip may stay unconfirmed before a client reopens ChainEvents, in ms. */
 export const UNCONFIRMED_REOPEN_MS = 10_000;
 
+/**
+ * How many blocks a client remembers per chain for the tip rule (SNP-07 §Chain events): the last ones it learned from
+ * events, oldest forgotten first. A forgotten block counts as one it does not know.
+ */
+export const KNOWN_BLOCKS = 1024;
+
 interface Tip {
   block: string;
+  height: bigint;
+  hasHeight: boolean;
+  prev: Uint8Array;
+  /** The tip's header, checked when first asked (`checked` set). */
+  header: Uint8Array | undefined;
+  checked: boolean;
   confirmed: boolean;
   since: number;
-  known: Set<string>;
+  /** block (hex) → height, in the order learned: the first key is the oldest. */
+  known: Map<string, bigint>;
+}
+
+function learn(t: Tip, block: string, height: bigint): void {
+  if (!t.known.has(block) && t.known.size >= KNOWN_BLOCKS) t.known.delete(t.known.keys().next().value!);
+  t.known.set(block, height);
 }
 
 /**
  * Keeps a client's viewed tip per chain and answers the tip rule: a template is mined at once when its prev_block
  * for a chain is the viewed tip or a block the tracker does not know, and never on a known block that is not the
- * viewed tip. Times are Unix milliseconds.
+ * viewed tip. Its memory is bounded ({@link KNOWN_BLOCKS} per chain, chains the registry holds), and a tip's header is
+ * checked lazily — once, when needsReopen first asks — so a flood of events costs no proof-of-work hash each. Times
+ * are Unix milliseconds.
  */
 export class TipTracker implements TipView {
   private readonly chains = new Map<ChainId, Tip>();
@@ -46,26 +69,40 @@ export class TipTracker implements TipView {
     const prev = toHex(ev.prevBlock);
     let t = this.chains.get(c.id);
     if (!t) {
-      t = { block: "", confirmed: false, since: nowMs, known: new Set() };
+      t = { block: "", height: 0n, hasHeight: false, prev: new Uint8Array(32), header: undefined, checked: false, confirmed: false, since: nowMs, known: new Map() };
       this.chains.set(c.id, t);
     }
-    t.known.add(block);
-    t.known.add(prev);
+    const h = ev.height;
+    if (h > 0n) learn(t, prev, h - 1n);
+    learn(t, block, h);
     if (ev.kind === EventKind.DISCONNECTED) {
-      Object.assign(t, { block: prev, confirmed: true, since: nowMs });
+      Object.assign(t, { block: prev, prev: new Uint8Array(32), header: undefined, checked: true, confirmed: true, since: nowMs, height: h > 0n ? h - 1n : 0n, hasHeight: h > 0n });
       return;
     }
-    Object.assign(t, { block, since: nowMs, confirmed: this.confirms(c, ev.header, ev.block, ev.prevBlock) });
+    Object.assign(t, { block, prev: ev.prevBlock.slice(), since: nowMs, height: h, hasHeight: true, header: ev.header.slice(), checked: false, confirmed: false });
   }
 
-  private confirms(c: Chain, header: Uint8Array, block: Uint8Array, prev: Uint8Array): boolean {
-    if (header.length !== 80) return false;
+  /** Whether `header` hashes to `block` and links to `prev` — and, for the parent, meets its own bits. */
+  private confirms(id: ChainId, header: Uint8Array | undefined, block: Uint8Array, prev: Uint8Array): boolean {
+    if (!header || header.length !== 80) return false;
+    const c: Chain | undefined = this.registry.lookup(id);
+    if (!c) return false;
     if (!bytesEqual(blockHash(c, header), block) || !bytesEqual(header.subarray(4, 36), prev)) return false;
     if (c.id === this.parent) {
       const pow = PARENT_POW.get(this.algorithm);
       return pow !== undefined && isBlock(parentHash(pow, header), headerBits(header));
     }
     return true;
+  }
+
+  /**
+   * The height a template on `prev` must carry for `chain`: the viewed tip's height + 1 when `prev` is the viewed
+   * tip; `undefined` when the tracker cannot tell.
+   */
+  nextHeight(chain: ChainId, prev: Uint8Array): bigint | undefined {
+    const t = this.chains.get(chain);
+    if (!t || toHex(prev) !== t.block || !t.hasHeight) return undefined;
+    return t.height + 1n;
   }
 
   /** The tip rule. */
@@ -76,9 +113,20 @@ export class TipTracker implements TipView {
     return p === t.block || !t.known.has(p);
   }
 
-  /** Whether some tip has stayed unconfirmed for 10 s: the client reopens ChainEvents once (0–2 s jitter). */
+  /**
+   * Whether some tip has stayed unconfirmed for 10 s: the client reopens ChainEvents once (0–2 s jitter). A tip's
+   * header is checked here, once per tip, and only when the tip is old enough to matter.
+   */
   needsReopen(nowMs: number): boolean {
-    for (const t of this.chains.values()) if (!t.confirmed && nowMs - t.since >= UNCONFIRMED_REOPEN_MS) return true;
+    for (const [id, t] of this.chains) {
+      if (nowMs - t.since < UNCONFIRMED_REOPEN_MS) continue;
+      if (!t.checked) {
+        t.confirmed = this.confirms(id, t.header, fromHexBlock(t.block), t.prev);
+        t.checked = true;
+        t.header = undefined;
+      }
+      if (!t.confirmed) return true;
+    }
     return false;
   }
 

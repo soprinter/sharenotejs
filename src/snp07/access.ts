@@ -41,10 +41,18 @@ export interface Order {
   readonly minHours: bigint;
   /** What the client would pay. */
   readonly msat: bigint;
+  /**
+   * The version the client would pay at (its accepted version, the zap's e); `next` and `nextFrom` the entitlement's
+   * pending next (absent or "" = none). While a next is pending (nextFrom > now) a payment at any other version would
+   * be held next-pending (SNP-07 §Crediting step 4), so it does not fit.
+   */
+  readonly version?: string;
+  readonly next?: string;
+  readonly nextFrom?: bigint;
 }
 
 /** The verdict of {@link orderFit}. */
-export type FitKind = "pay" | "offer" | "renew-from" | "cannot-be-bought" | "cap-unknown";
+export type FitKind = "pay" | "offer" | "renew-from" | "cannot-be-bought" | "cap-unknown" | "next-pending";
 
 /** The order-fit answer. */
 export interface Fit {
@@ -62,12 +70,16 @@ export interface Fit {
  * client pays only when paid + asked ≤ cap − 60 s (exactly, on integers); else it offers ⌊(cap − paid − 60) / 3600⌋
  * hours when that is at least min_hours, else renewal from max(paid_until, expected) − cap + min_hours × 3600 + 60.
  * When ⌊(cap − 60) / 3600⌋ < min_hours nothing ever fits; a cap of 0 or outside 31…400 days is unknown (do not pay).
+ * A pending next at another version than `version` comes next: next-pending, renewal from next.from.
  */
 export function orderFit(o: Order): Fit {
   for (const k of ["now", "capSeconds", "paidUntil", "expected", "priceMsat", "minHours", "msat"] as const) u64(k, o[k]);
   if (o.minHours > 0xffffffffn) throw new RangeError("snp07: min_hours is a uint32");
   const none = { paid: 0n, hours: 0n, renewFrom: 0n };
+  const nextFrom = o.nextFrom ?? 0n;
+  u64("nextFrom", nextFrom);
   if (o.capSeconds < MIN_CAP_SECONDS || o.capSeconds > MAX_CAP_SECONDS) return { kind: "cap-unknown", ...none }; // 0, or outside 31…400 days
+  if (o.next && nextFrom > o.now && (o.version ?? "") !== o.next) return { kind: "next-pending", ...none, renewFrom: nextFrom };
   const base = max(o.paidUntil, o.expected);
   const paid = base > o.now ? base - o.now : 0n;
   const room = o.capSeconds >= CLOCK_MARGIN + paid ? o.capSeconds - CLOCK_MARGIN - paid : 0n;
@@ -200,7 +212,8 @@ export interface CreditOutcome {
  *    max(seconds of the key's last zap credit settled before its effective time, min_hours × 3600), shared.
  * 2. Seconds: s = ⌊(msat × 3600 + carry) / price⌋, carry ← the remainder.
  * 3. Cap: paid_until never passes now + cap; a binding limit credits the smaller one, the rest held (over-cap, or
- *    version-superseded when the grace budget is the smaller), carry ← rest mod 3600; 0 s held whole.
+ *    version-superseded when the grace budget is the smaller), carry ← rest mod 3600. A limit of 0 s holds the payment whole at its own msat, carry unchanged; a payment
+ *    worth 0 s by its price alone (below price / 3600) is credited 0 s into carry.
  * 4. Entitlement: e = last ⇒ extend from max(paid_until, now); e older ⇒ version-superseded; e newer and lapsed ⇒
  *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
  * 5. A held part is listed when worth at least one hour at e's price.
@@ -289,6 +302,17 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       reason = HeldReason.VERSION_SUPERSEDED;
     }
   }
+  if (limit === 0n && s > 0n) {
+    // Nothing fits: held whole at the payment's own msat, the carry untouched (as the other whole holds).
+    const over = reason === HeldReason.OVER_CAP;
+    return {
+      credited: false,
+      seconds: 0n,
+      uncreditedMsat: 0n,
+      held: { reason, msat: p.msat, listed: p.msat >= e.priceMsat, whole: true, capSeconds: over ? capSeconds : 0n, supersededBy: over ? undefined : grace },
+      account: acc,
+    };
+  }
   let seconds: bigint;
   let held: Held | undefined;
   let uncredited = 0n;
@@ -305,11 +329,10 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       reason,
       msat: heldMsat,
       listed: heldMsat >= e.priceMsat,
-      whole: limit === 0n,
+      whole: false,
       capSeconds: reason === HeldReason.OVER_CAP ? capSeconds : 0n,
       supersededBy: reason === HeldReason.OVER_CAP ? undefined : grace,
     };
-    if (limit === 0n) return { credited: false, seconds: 0n, uncreditedMsat: 0n, held, account: acc };
     uncredited = heldMsat;
   }
   if (grace) {

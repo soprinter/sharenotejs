@@ -20,6 +20,17 @@ export const MAX_TOKEN = 64;
 export const MAX_TIME_ROLL = 600;
 /** The highest aux tree a template may carry: tree_size ≤ 2^8. */
 export const MAX_AUX_TREE_HEIGHT = MAX_AUX_HEIGHT;
+/**
+ * Bounds a Full's aux entries, a delta's upsert + removed and a stream's chains: the 2^8 slots of the largest tree
+ * less the z-chain's. Counted before any entry is decoded.
+ */
+export const MAX_AUX_ENTRIES = 2 ** MAX_AUX_TREE_HEIGHT - 1;
+/** Bounds a template's omitted list. */
+export const MAX_OMITTED = MAX_AUX_ENTRIES;
+/** Bounds a template's features (and the distinct names a snp-features header is read for). */
+export const MAX_FEATURES = 32;
+/** The largest Template message a client takes, in bytes: its receive limit, so no message past it is decoded. */
+export const MAX_TEMPLATE_MESSAGE = 1 << 20;
 
 /** A template's aux tree: its size, merkle nonce, the z-chain's slot and the z-chain leaf's siblings. */
 export interface AuxTree {
@@ -218,7 +229,7 @@ function checkIdToken(m: TemplateMsg): void {
 
 /** Whether a delivery error asks the client to discard the template and reopen the stream. */
 export function reopens(err: unknown): boolean {
-  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain"].includes(err.code);
+  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain", "stream-chains"].includes(err.code);
 }
 
 /**
@@ -250,31 +261,50 @@ export class Stream {
   private resolve(m: TemplateMsg): Template {
     checkIdToken(m);
     const b = m.body;
-    if (b?.case === "full") return this.full(m, b.value);
-    if (b?.case === "auxDelta") return this.delta(m, b.value);
+    if (b?.case === "full") {
+      const f = b.value;
+      if (f.aux.length > MAX_AUX_ENTRIES || f.omitted.length > MAX_OMITTED || f.features.length > MAX_FEATURES) throw new Snp07Error("too-many");
+      return this.full(m, f);
+    }
+    if (b?.case === "auxDelta") {
+      const d = b.value;
+      if (d.upsert.length + d.removed.length > MAX_AUX_ENTRIES || d.omitted.length > MAX_OMITTED) throw new Snp07Error("too-many");
+      return this.delta(m, d);
+    }
     throw new Snp07Error("unknown-case");
+  }
+
+  /** Records the AuxCommits a message wrote, the stream holding at most {@link MAX_AUX_ENTRIES} chains. */
+  private remember(written: readonly AuxCommit[]): void {
+    const w = (this.written ??= new Map());
+    let n = w.size;
+    const fresh = new Set<ChainId>();
+    for (const a of written) if (!w.has(a.chain) && !fresh.has(a.chain)) fresh.add(a.chain), n++;
+    if (n > MAX_AUX_ENTRIES) throw new Snp07Error("stream-chains");
+    for (const a of written) w.set(a.chain, cloneAux(a));
   }
 
   private full(m: TemplateMsg, f: Full): Template {
     const first = this.written === undefined;
     const t = decodeParent(m, f);
-    const written = new Map<ChainId, AuxCommit>();
+    const written: AuxCommit[] = [];
+    const seen = new Set<ChainId>();
     for (const e of f.aux) {
       let a: AuxCommit;
       if (e.entry?.case === "commit") {
         a = decodeAuxCommit(e.entry.value);
-        written.set(a.chain, a);
+        written.push(a);
       } else if (e.entry?.case === "ref") {
         if (first) throw new Snp07Error("first-not-full");
         const w = this.written!.get(e.entry.value.chain);
         if (!w) throw new Snp07Error("unknown-ref", JSON.stringify(e.entry.value.chain));
         a = cloneAux(w);
       } else throw new Snp07Error("unknown-case");
-      if (auxOf(t, a.chain)) throw new Snp07Error("aux-duplicate", a.chain);
+      if (seen.has(a.chain)) throw new Snp07Error("aux-duplicate", a.chain);
+      seen.add(a.chain);
       t.aux.push(a);
     }
-    this.written ??= new Map();
-    for (const [c, a] of written) this.written.set(c, cloneAux(a));
+    this.remember(written);
     return t;
   }
 
@@ -284,25 +314,30 @@ export class Stream {
     const base = this.last;
     const tree = decodeTree(d.tree);
     const omitted = decodeOmitted(d.omitted);
-    const aux = base.aux.map(cloneAux);
+    const inBase = new Set<ChainId>(base.aux.map((a) => a.chain));
     const removed = new Set<ChainId>();
     for (const r of d.removed) {
-      const i = aux.findIndex((a) => a.chain === r);
-      if (i < 0 || removed.has(r)) throw new Snp07Error("delta-chain", JSON.stringify(r));
+      if (!inBase.has(r) || removed.has(r)) throw new Snp07Error("delta-chain", JSON.stringify(r));
       removed.add(r);
-      aux.splice(i, 1);
     }
     const upserted: AuxCommit[] = [];
+    const byChain = new Map<ChainId, AuxCommit>();
     for (const u of d.upsert) {
       const a = decodeAuxCommit(u);
       if (removed.has(a.chain)) throw new Snp07Error("delta-chain", a.chain);
-      if (upserted.some((x) => x.chain === a.chain)) throw new Snp07Error("aux-duplicate", a.chain);
+      if (byChain.has(a.chain)) throw new Snp07Error("aux-duplicate", a.chain);
+      byChain.set(a.chain, a);
       upserted.push(a);
-      const i = aux.findIndex((x) => x.chain === a.chain);
-      if (i >= 0) aux[i] = a;
-      else aux.push(a);
     }
-    for (const a of upserted) this.written.set(a.chain, cloneAux(a));
+    // The base's chains in order, each replaced by its upsert or dropped when removed, then the new chains in the
+    // delta's order: linear over maps, whatever the counts.
+    const aux: AuxCommit[] = [];
+    for (const a of base.aux) {
+      if (removed.has(a.chain)) continue;
+      aux.push(byChain.get(a.chain) ?? cloneAux(a));
+    }
+    for (const a of upserted) if (!inBase.has(a.chain)) aux.push(a);
+    this.remember(upserted);
     return { ...cloneTemplate(base), id: copy(m.id), token: copy(m.token), clean: false, tree, omitted, aux };
   }
 }

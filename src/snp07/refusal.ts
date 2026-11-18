@@ -5,15 +5,18 @@
  *
  * @module
  */
-import { type ErrorInfo, type Status, type SubmitReceipt, State, EventKind, pb } from "./messages.js";
-import { OMITTED_CODES, OMITTED_REASONS, type Omitted } from "./template.js";
+import { type AccountInfo, type CreditEntry, type ErrorInfo, type Status, type SubmitReceipt, State, EventKind, HeldReason, pb } from "./messages.js";
+import { MAX_FEATURES, OMITTED_CODES, OMITTED_REASONS, type Omitted } from "./template.js";
 import { WireError } from "./wire.js";
 
 /** The google.rpc.ErrorInfo domain of every SNP-07 refusal. */
 export const DOMAIN = "snp07";
 
-/** A client's reaction class. */
-export type Class = "fault" | "ineligible" | "config";
+/**
+ * A client's reaction class. `request`: final for this request alone — no source change, no hold; the client shows
+ * it (a submission refused for itself, a BlockStatus lookup of a block not the caller's or past retention).
+ */
+export type Class = "fault" | "ineligible" | "config" | "request";
 
 /** gRPC status codes used by the table. */
 export const GrpcCode = {
@@ -49,14 +52,15 @@ const V1: ReadonlyMap<string, readonly [number, Class]> = new Map([
   ["auth-invalid", [G.UNAUTHENTICATED, "config"]],
   ["auth-replayed", [G.UNAUTHENTICATED, "fault"]],
   ["template-unknown", [G.NOT_FOUND, "fault"]],
-  ["block-malformed", [G.INVALID_ARGUMENT, "config"]],
-  ["coinbase-mismatch", [G.INVALID_ARGUMENT, "config"]],
-  ["target-not-met", [G.INVALID_ARGUMENT, "config"]],
-  ["block-unknown", [G.NOT_FOUND, "config"]],
-  ["block-expired", [G.NOT_FOUND, "config"]],
+  ["block-malformed", [G.INVALID_ARGUMENT, "request"]],
+  ["coinbase-mismatch", [G.INVALID_ARGUMENT, "request"]],
+  ["target-not-met", [G.INVALID_ARGUMENT, "request"]],
+  ["block-unknown", [G.NOT_FOUND, "request"]],
+  ["block-expired", [G.NOT_FOUND, "request"]],
   ["refused-fault", [G.UNAVAILABLE, "fault"]],
   ["refused-ineligible", [G.FAILED_PRECONDITION, "ineligible"]],
   ["refused-config", [G.FAILED_PRECONDITION, "config"]],
+  ["refused-request", [G.FAILED_PRECONDITION, "request"]],
 ]);
 
 /** The v1 refusal codes, sorted. */
@@ -81,6 +85,45 @@ export function classOf(code: string, metadata: Readonly<Record<string, string>>
   if (!info) return "fault";
   if (code === "group-unknown" && Object.hasOwn(metadata, "why") && metadata.why === "served-elsewhere") return "fault";
   return info[1];
+}
+
+/**
+ * A client's whole reaction to one refusal of one method (SNP-07 §Refusals): the class, and for rate-limited and the
+ * SubmitBlock codes the method's own rule. `resubmit`: the SubmitBlock resubmit rule applies (template-unknown, a
+ * fault on SubmitBlock), retry_after ignored. `retryAfter`: seconds to wait before retrying this endpoint
+ * (rate-limited, draining), capped at 60 s on WorkStream (and for draining); 0 when the class decides alone.
+ */
+export interface RefusalReaction {
+  readonly class: Class;
+  readonly resubmit: boolean;
+  readonly retryAfter: bigint;
+}
+
+/** Caps rate-limited's retry_after on WorkStream, in seconds. */
+export const MAX_STREAM_RETRY_AFTER = 60n;
+
+/** A decimal uint64 as Go's strconv.ParseUint reads it (no sign, no space), or undefined. */
+function parseU64(s: string | undefined): bigint | undefined {
+  if (s === undefined || !/^[0-9]+$/.test(s)) return undefined;
+  const n = BigInt(s);
+  return n <= 0xffffffffffffffffn ? n : undefined;
+}
+
+/**
+ * The reaction to `code` with metadata `md` on `method` — the full gRPC method name or the bare method
+ * ("SubmitBlock") — by the class table and its per-method rules. An unknown code is a fault.
+ */
+export function reactionOf(method: string, code: string, md: Readonly<Record<string, string>> = {}): RefusalReaction {
+  const m = method.slice(method.lastIndexOf("/") + 1);
+  const cls = classOf(code, md);
+  if (m === "SubmitBlock" && (cls === "fault" || code === "template-unknown")) return { class: cls, resubmit: true, retryAfter: 0n };
+  let retryAfter = 0n;
+  if (code === "rate-limited" || code === "draining") {
+    let n = parseU64(Object.hasOwn(md, "retry_after") ? md.retry_after : undefined) ?? 1n;
+    if ((m === "WorkStream" || code === "draining") && n > MAX_STREAM_RETRY_AFTER) n = MAX_STREAM_RETRY_AFTER;
+    retryAfter = n;
+  }
+  return { class: cls, resubmit: false, retryAfter };
 }
 
 /** The code an NSP sends to a client with `features`: the code itself when v1 or its feature named, else refused-<class>. */
@@ -168,17 +211,28 @@ export function parseRefusal(st: Status | Uint8Array): Refusal | undefined {
   return r;
 }
 
-/** A feature name "<snp>.<feature>". */
-function featureName(s: string): boolean {
-  const i = s.indexOf(".");
-  return i > 0 && i < s.length - 1 && !/[, ]/.test(s);
+/** Bounds a feature's part after "snpNN.". */
+export const MAX_FEATURE_NAME = 32;
+
+/**
+ * Whether `s` is a feature name (SNP-07 §Negotiation): "snp", two digits, ".", then a lowercase ASCII letter and at
+ * most 31 more of [a-z0-9-] — case-sensitive, ASCII only.
+ */
+export function featureName(s: string): boolean {
+  return s.length <= 6 + MAX_FEATURE_NAME && /^snp[0-9]{2}\.[a-z][a-z0-9-]*$/.test(s);
 }
 
-/** Reads the snp-features metadata: comma-separated names, malformed ones and repeats skipped; absent ⇒ none. */
+/**
+ * Reads the snp-features metadata header (SNP-07 §Negotiation): names separated by ",", each with ASCII spaces and
+ * tabs around it dropped (no other character is trimmed); absent ⇒ the v1 set (empty). A name outside the grammar
+ * ({@link featureName}) is skipped, a repeat counts once, and names past the first {@link MAX_FEATURES} distinct
+ * ones are ignored.
+ */
 export function parseFeatures(header: string): string[] {
   const out: string[] = [];
   for (const raw of header.split(",")) {
-    const f = raw.trim();
+    if (out.length === MAX_FEATURES) break;
+    const f = raw.replace(/^[ \t]+|[ \t]+$/g, "");
     if (featureName(f) && !out.includes(f)) out.push(f);
   }
   return out;
@@ -225,3 +279,57 @@ export function eventKindReaction(k: number): Reaction {
 export function codeReaction(code: string): Reaction {
   return isV1Code(code) ? "accept" : "fault";
 }
+
+// ---------------------------------------------------------------------------------------------- reasons, account unknowns
+
+/**
+ * The reason codes of ChainResult.reason and BlockState.reason (SNP-07 §Verdicts): a closed, append-only list —
+ * never node text, which BlockState.node_text carries. A reason outside it is shown as unknown.
+ */
+export const REASON_NOT_DELIVERED = "not-delivered";
+export const REASON_UNTRACKED = "untracked";
+export const REASON_NODE_REJECTED = "node-rejected";
+/** The v1 reason list: the four reasons and the two signed refusal codes. */
+export const REASON_CODES: readonly string[] = Object.freeze(["aux-root-mismatch", REASON_NOT_DELIVERED, REASON_UNTRACKED, REASON_NODE_REJECTED, "block-malformed", "coinbase-mismatch"]);
+
+/** Whether `r` is "" or a v1 reason code. */
+export function reasonKnown(r: string): boolean {
+  return r === "" || REASON_CODES.includes(r);
+}
+
+/** The reaction to a ChainResult or BlockState reason: a code outside {@link REASON_CODES} is shown as unknown, never as node text. */
+export function blockReasonReaction(reason: string): Reaction {
+  return reasonKnown(reason) ? "accept" : "show-unknown";
+}
+
+/**
+ * The reaction to AccountInfo.entitlement: prepaid and feeOnly are known; unset or another case is
+ * `needs-newer-client` — no order, no auto-renew, no Renew for that group; mine only while WorkStream admits the key.
+ */
+export function entitlementReaction(info: Pick<AccountInfo, "entitlement">): AccountReaction {
+  const c = info.entitlement?.case;
+  return c === "prepaid" || c === "feeOnly" ? "accept" : "needs-newer-client";
+}
+
+/** The reaction to a CreditEntry's source: zap, manual and adjustment are known; another is shown unknown, never paid time. */
+export function creditSourceReaction(c: Pick<CreditEntry, "source">): AccountReaction {
+  const k = c.source?.case;
+  return k === "zap" || k === "manual" || k === "adjustment" ? "accept" : "show-unknown-not-paid";
+}
+
+/** The reaction to a HeldPayment's reason: the v1 values but UNSPECIFIED and the reserved UNMAPPABLE (never sent) are known. */
+export function heldReasonReaction(r: number): AccountReaction {
+  return r === HeldReason.VERSION_SUPERSEDED || r === HeldReason.OVER_CAP || r === HeldReason.NEXT_PENDING ? "accept" : "show-unknown-not-paid";
+}
+
+/** The credit reasons of ManualCredit and AdjustmentCredit a v1 reader knows. */
+export const MANUAL_REASONS: readonly string[] = Object.freeze(["outage", "unassigned", "own", "correction"]);
+export const ADJUSTMENT_REASONS: readonly string[] = Object.freeze(["decrease", "transfer"]);
+
+/** The reaction to a manual or adjustment credit's reason: an unknown one is display only. */
+export function creditReasonReaction(reason: string, adjustment: boolean): AccountReaction {
+  return (adjustment ? ADJUSTMENT_REASONS : MANUAL_REASONS).includes(reason) ? "accept" : "display-only";
+}
+
+/** The reactions to the money-bearing unknowns of Account. */
+export type AccountReaction = "accept" | "needs-newer-client" | "show-unknown-not-paid" | "display-only";

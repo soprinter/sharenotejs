@@ -617,13 +617,24 @@ function terms07(j) {
         const p = toHex(prev);
         return p === t.tip || !(t.known ?? []).includes(p);
       },
+      nextHeight(chain, prev) {
+        const t = tips[chain];
+        if (!t || t.height === undefined || t.height === null || toHex(prev) !== t.tip) return undefined;
+        return BigInt(t.height) + 1n;
+      },
     },
   };
 }
 
+/** Unknown fields' wire bytes, appended to a message ("" or absent: none). */
+const withUnknown = (m, hex) => {
+  if (hex) m.$unknown = fromHex(hex);
+  return m;
+};
+
 function receipt07(j) {
   return snp07.pb.SubmitReceipt.create({
-    body: snp07.pb.ReceiptBody.create({
+    body: withUnknown(snp07.pb.ReceiptBody.create({
       instanceId: j.instance_id,
       receiptPubkey: fromHex(j.receipt_pubkey),
       announcer: fromHex(j.announcer),
@@ -633,15 +644,19 @@ function receipt07(j) {
       tokenDigest: fromHex(j.token_digest),
       receivedAt: BigInt(j.received_at),
       chains: (j.chains ?? []).map((c) =>
-        snp07.pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered }),
+        withUnknown(
+          snp07.pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered, tipHeight: BigInt(c.tip_height ?? 0) }),
+          c.unknown,
+        ),
       ),
       journalSeq: BigInt(j.journal_seq),
-    }),
+    }), j.unknown),
     sig: fromHex(j.sig),
   });
 }
 
-const keys07 = (js) => (js ?? []).map((k) => ({ announcer: fixedHex(k.announcer, 32), createdAt: BigInt(k.created_at), receiptPubkey: fixedHex(k.receipt_pubkey, 32) }));
+const versions07 = (js) =>
+  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), receiptKeys: (v.receipt_keys ?? []).map((k) => fixedHex(k, 32)) }));
 
 function prepaid07(j) {
   return snp07.pb.Prepaid.create({
@@ -685,6 +700,8 @@ function body07(j) {
     creditSeq: BigInt(j.credit_seq),
     reason: j.reason,
     createdAt: BigInt(j.created_at),
+    previousPaidUntil: BigInt(j.previous_paid_until ?? 0),
+    seconds: BigInt(j.seconds ?? 0),
   });
 }
 
@@ -713,6 +730,18 @@ function account07Json(a) {
     zaps: a.zaps.map((z) => ({ settled_at: dec(z.settledAt), seconds: dec(z.seconds) })),
     grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, dec(v)])),
   };
+}
+
+/** A message holding only field n (an empty length-delimited value), 0: none — a case this reader may not know. */
+const fieldBytes = (n) => (n === 0 ? new Uint8Array() : Uint8Array.of(...varint((n << 3) | 2), 0));
+function varint(v) {
+  const out = [];
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  out.push(v);
+  return out;
 }
 
 const HELD_NAMES = { 0: "unspecified", 1: "version-superseded", 2: "over-cap", 3: "next-pending", 4: "unmappable" };
@@ -779,7 +808,7 @@ const SNP07_SECTIONS = {
   outputs(i) {
     const outs = i.outputs.map((o) => ({ value: BigInt(o.value), script: fromHex(o.script) }));
     try {
-      snp07.checkOutputs(outs, fromHex(i.payout), { ppm: i.fee.ppm, script: fromHex(i.fee.script) }, i.parent);
+      snp07.checkOutputs(outs, { payout: fromHex(i.payout), fee: { ppm: i.fee.ppm, script: fromHex(i.fee.script) }, parent: i.parent, segwit: !!i.segwit, floor: BigInt(i.floor) });
       return { error: null };
     } catch (e) {
       return { error: snp07.errName(e) };
@@ -807,6 +836,20 @@ const SNP07_SECTIONS = {
         return { reaction: snp07.codeReaction(i.code) };
       case "chain":
         return { reaction: types.defaultChainRegistry().lookup(i.chain) ? "accept" : "ignore" };
+      case "entitlement": // value: the AccountInfo field number set (0 none; 4 prepaid; 5 fee_only; another unknown)
+        return { reaction: snp07.entitlementReaction(snp07.pb.AccountInfo.decode(fieldBytes(i.value))) };
+      case "credit-source": // value: the CreditEntry field number set (2 zap, 3 manual, 4 adjustment; 0 none; another unknown)
+        return { reaction: snp07.creditSourceReaction(snp07.pb.CreditEntry.decode(fieldBytes(i.value))) };
+      case "held-reason":
+        return { reaction: snp07.heldReasonReaction(i.value) };
+      case "manual-reason":
+        return { reaction: snp07.creditReasonReaction(i.reason, false) };
+      case "adjustment-reason":
+        return { reaction: snp07.creditReasonReaction(i.reason, true) };
+      case "block-reason":
+        return { reaction: snp07.blockReasonReaction(i.reason) };
+      case "features":
+        return { reaction: snp07.parseFeatures(i.code) };
     }
     throw new Error(`row ${i.row}`);
   },
@@ -843,9 +886,13 @@ const SNP07_SECTIONS = {
     const s = i.submitted;
     const sub = {
       submitter: fixedHex(s.submitter, 32),
+      announcer: fixedHex(s.announcer ?? "", 32),
+      group: s.group ?? "",
       templateId: fromHex(s.template_id),
       token: fromHex(s.token),
       blocks: (s.blocks ?? []).map((b) => ({ chain: b.chain, block: fixedHex(b.block, 32) })),
+      sentAt: BigInt(s.sent_at ?? 0),
+      answeredAt: BigInt(s.answered_at ?? 0),
     };
     const err = (f) => {
       try {
@@ -855,7 +902,7 @@ const SNP07_SECTIONS = {
         return snp07.errName(e);
       }
     };
-    const o = { canonical: null, digest: null, valid: err(() => snp07.verifyReceipt(r, keys07(i.keys))), names: err(() => snp07.receiptNames(r, sub)) };
+    const o = { canonical: null, digest: null, valid: err(() => snp07.verifyReceipt(r, versions07(i.versions))), names: err(() => snp07.receiptNames(r, sub)) };
     try {
       const enc = snp07.receiptBytes(r.body);
       [o.canonical, o.digest] = [toHex(enc), bytes.sha256Hex(enc)];
@@ -865,12 +912,30 @@ const SNP07_SECTIONS = {
     return o;
   },
   reports(i) {
-    try {
-      return { claim: snp07.verifyBlockReport(i.event, keys07(i.keys)), valid: true };
-    } catch (e) {
-      if (snp07.errName(e) !== "report") throw e;
-      return { claim: null, valid: false };
-    }
+    const versions = versions07(i.versions);
+    const one = (ev) => {
+      try {
+        const r = snp07.verifyBlockReport(ev, versions);
+        const o = {
+          valid: true,
+          claim_backed: true,
+          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+          receipt_digest: toHex(r.receiptDigest),
+          author_is_submitter: r.authorIsSubmitter,
+        };
+        return [o, r];
+      } catch (e) {
+        if (snp07.errName(e) !== "report") throw e;
+        return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null }, undefined];
+      }
+    };
+    if (i.events === undefined || i.events === null) return one(i.event)[0];
+    const c = new snp07.ReportCounter();
+    const counted = i.events.map((ev) => {
+      const r = one(ev)[1];
+      return r ? c.add(r) : 0;
+    });
+    return { counted, against: c.against(fixedHex(i.against, 32)) };
   },
   order_fit(i) {
     const f = snp07.orderFit({
@@ -881,6 +946,9 @@ const SNP07_SECTIONS = {
       priceMsat: BigInt(i.price_msat),
       minHours: BigInt(i.min_hours),
       msat: BigInt(i.msat),
+      version: i.version ?? "",
+      next: i.next ?? "",
+      nextFrom: BigInt(i.next_from ?? 0),
     });
     return { kind: f.kind, paid: dec(f.paid), hours: dec(f.hours), renew_from: dec(f.renewFrom) };
   },
@@ -958,7 +1026,12 @@ const SNP07_SECTIONS = {
     const r = new snp07.Refusal(i.code, "x", { ...md });
     const back = snp07.parseRefusal(r.statusBytes());
     if (!back) throw new Error("refusal did not round-trip");
-    return { class: snp07.classOf(i.code, md), grpc: r.grpcCode(), downgrade: snp07.downgrade(i.code, i.features ?? []), round_trip: back.code === i.code };
+    const o = { class: snp07.classOf(i.code, md), grpc: r.grpcCode(), downgrade: snp07.downgrade(i.code, i.features ?? []), round_trip: back.code === i.code };
+    if (i.method) {
+      const re = snp07.reactionOf(i.method, i.code, md);
+      o.reaction = { class: re.class, resubmit: re.resubmit, retry_after: num(re.retryAfter) };
+    }
+    return o;
   },
 };
 
