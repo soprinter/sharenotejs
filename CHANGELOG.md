@@ -365,9 +365,42 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     and below `MAX_HEIGHT_LOCK` (500 000 000) instead of 0 (BIP54); the `coinbase-shape` text follows. Auth docs:
     `payload` always required, compared last, the body hashed once (P3R8-COR-06, LAT-01); `later_receipt` matched by
     `receipt_pubkey` only (P3R8-EXT-03).
+- P3 R9 (parity with go-sharenote p3/integration 5e0cbc9 and snps 49f2d38: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-05 (P3F9-1, P3F9P-2…5, P3F9P-11): `readZapReceipt(ev)` reads a `kind:9735` in full, as NIP-57 reads it — id and
+    signature, one `p` / `bolt11` / `description`, no `nonce` on it or its request, the description the request's
+    canonical serialization byte for byte, the request's `lnurl` / `e` / `P` / amount (at most 2^63 − 1), the invoice's
+    `h` the SHA-256 of the description and its amount the request's, the receipt's `p` the request's — else
+    `receipt-invalid`, the only code; `created_at` not bounded there. `readBolt11(inv)`: a strict BOLT 11 reader (the
+    node signature verified against `n` with a low S, or recovered; one `p` and `s`, `d` xor `h`, minimal x/c/9) that
+    accepts every feature bit. Vector kind `zap_receipt`. (Go builds it on nmilat; JS has no BOLT 11 reader in its
+    dependencies, so it reads the invoice with `@noble/curves` and the SDK's bech32.)
+  - SNP-05 (P3F9-1, P3F9P-1, P3F9P-6), **breaking**: `Ledger.serverKey(key)` / `LnLedger.serverKey(key)`, a set of
+    the payee's LNURL server keys; `receipt-signer` unless the receipt's signer is one of them and the request's `p`;
+    a request the issuer did not sign is refused (`PayoutSignerError`) before `receipt-duplicate`, so it never takes a
+    payout's payment hash. Vector input `server_keys`.
+  - SNP-05 (P3F9-2, P3F9P-7), **breaking**: `checkInvoice(zr, server, inv, network, tried?)` and
+    `InvoiceFacts.paymentHash`: the request's `p` must be the server's `nostrPubkey`, and a payment hash not 64
+    lowercase hex or already paid or tried is never paid. Vector inputs `invoice.payment_hash`, `tried`.
+  - SNP-05 (P3F9-4, P3F9-5, P3F9P-8…10, P3R9-COR-03, MON-02, AUD-03, UX-L03), **breaking**: `planSettles` takes `Due`
+    (`receipt`, `period`; the old `Owed` with its `msat` is gone) and every amount from `Ledger.owed`; due periods
+    not ascending, a negative ledger amount and a pot owing 0 msat are `SettlesError`; nothing owed is no error
+    (`{ tags: [], rest: [] }`; `planLnPeriods` `{ periods: [], rest: [] }`); `SentError` is a sibling of
+    `SettlesError`, no longer a subclass; a settled `Sent` without `settledAt` is a `SentError` (0 is a real time); a
+    tag refused `already-paid` is a gift only at the msat its periods owe, else they reopen. Vector forms
+    `{"error": "sent" | "settles"}`.
+  - SNP-05 (P3F9-3): docs — a pay call that errored or timed out stays `pending`; `failed` is final only when the
+    wallet reports the hash failed with nothing in flight.
+  - SNP-05 (P3F9-7, P3R9-LAT-01): `planSettles` linear in the payee's paid history (`paidOf` appends in place); a
+    20 000-payment test.
+  - SNP-03 (P3R9-AUD-04, P3F9-8): a url and a 32-byte `receipt_pubkey` map one to one in both directions: a url with
+    two keys makes no group usable (`receipt-key-shared`); only groups that decode are compared.
 
 ### Removed
 
+- P3 R9: the `Owed.msat` input of `planSettles` (the type is `Due`); the "nothing owed" `SettlesError` of
+  `planSettles` and `planLnPeriods`; `SentError extends SettlesError`; the settled-without-time default of 0; the
+  "two keys at one url" exemption of `receipt-key-shared`.
 - P3 R8: the owed-only `planSettles(owed)` (now the internal planner behind `planSettles(due, sent, ledger)`); the
   lock-time-0 coinbase rule and its two vectors; following 300, 304 and 305 redirects.
 - P3 R7: `snp05.zapBefore` and the zap-request judging order (replaced by `paidBefore` over `PaidZap`); the repeated
