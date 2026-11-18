@@ -6,8 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-SNP-08 at plan-nspd P3.7 part C, parity with go-sharenote p3/snp08 (16b828b): every case of
-`testdata/vectors-p3/snp08-reports.json` (165) through the parity CLI byte for byte. **Breaking** (R-0, no
+SNP-08 at plan-nspd P3.7 part C, parity with go-sharenote p3/snp08 (c8acd30): every case of
+`testdata/vectors-p3/snp08-reports.json` (171) through the parity CLI byte for byte. **Breaking** (R-0, no
 compatibility before the first release): the report's `mining` tag is gone.
 
 ### Added
@@ -28,8 +28,9 @@ compatibility before the first release): the report's `mining` tag is gone.
 
 ### Changed
 
-- `reportRumors` refuses (RangeError) a report where any single worker or block alone exceeds `maxBytes`, not only
-  the first (go-sharenote sends that part oversized: finding P3.7c-JS-1).
+- `reportRumors` refuses a report where any single worker or block fits in no part alone, in any position, with
+  `ReportItemSizeError` (a RangeError, `code` `report-item-size`), and never returns a part above `maxBytes`
+  (finding P3.7c-JS-1, fixed alike in go-sharenote c8acd30). Parity CLI: the `report_split` kind.
 
 ### Removed
 

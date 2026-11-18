@@ -2,7 +2,7 @@
 // snp08.json): {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is {"cases": [{"case",
 // "kind", …outcome}]} in input order, each outcome holding exactly the keys of its expect; no expected value is read.
 // See go-sharenote scripts/parity/README.md, "The P3 files" (kinds report, report_request, authorize, interval,
-// subscriptions, rig_report, found).
+// subscriptions, rig_report, report_split, found).
 import { snp01, snp08 } from "../dist/index.js";
 
 /** An event as the reference reads one: absent fields at their zero value. */
@@ -120,6 +120,17 @@ export function snp08P3Outcome(c) {
     case "rig_report": {
       const rp = snp08.rigReport(rigView(c.rig), c.e ?? "", c.requester ?? "", scopeOf(c.scope));
       return { tags: snp08.reportRumors(rp, c.requester ?? "", 0, 0)[0].tags };
+    }
+    case "report_split": {
+      const rp = snp08.rigReport(rigView(c.rig), c.e ?? "", c.requester ?? "", scopeOf(c.scope));
+      let rs;
+      try {
+        rs = snp08.reportRumors(rp, c.requester ?? "", 0, c.max_bytes ?? 0);
+      } catch (e) {
+        if (e instanceof snp08.ReportItemSizeError) return { error: snp08.REPORT_ITEM_SIZE, parts: null };
+        throw e;
+      }
+      return { error: null, parts: rs.map((r) => r.tags.flatMap((t) => (t[0] === "worker" ? [t[1]] : t[0] === "found" ? [t[2]] : []))) };
     }
     case "found": {
       const r = snp08.verifyFound(ev(c.event));

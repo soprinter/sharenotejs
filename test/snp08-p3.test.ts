@@ -19,6 +19,7 @@ import {
   KIND_FOUND,
   MAX_AUXPOW,
   MAX_GUEST_WORKERS,
+  ReportItemSizeError,
   Subscriptions,
   auxPowBytes,
   authorize,
@@ -51,6 +52,27 @@ const A = pk(SK.ALICE);
 const B = pk(SK.BOB);
 const C = pk(SK.CAROL);
 const M = pk(SK.MALLORY);
+const viewOf = (r: Case): RigView => ({
+  state: r.state,
+  since: r.since ?? 0,
+  work: r.work,
+  askOwner: r.ask_owner ?? "",
+  askD: r.ask_d ?? "",
+  queue: r.queue ?? 0,
+  workers: (r.workers ?? []).map((w: Case) => ({
+    identity: w.identity ?? "",
+    name: w.name,
+    algorithm: w.algorithm,
+    rate: BigInt(w.rate || "0"),
+    lastShare: w.last_share ?? 0,
+    ...(w.since ? { since: w.since } : {}),
+    ...(w.shares?.length === 3 ? { shares: { accepted: w.shares[0], rejected: w.shares[1], stale: w.shares[2] } } : {}),
+    ...(w.reject?.length ? { rejects: w.reject.map(([reason, count]: [string, number]) => ({ reason, count })) } : {}),
+    ...(w.diff ? { diff: parseZBit(w.diff)! } : {}),
+  })),
+  balances: new Map(Object.entries(r.balances ?? {}).map(([k, bs]) => [k, (bs as string[][]).map((t) => ({ unit: t[0] as Balance["unit"], chain: t[1]!, earned: BigInt(t[2]!), paid: BigInt(t[3]!), unpaid: BigInt(t[4]!), flags: t.slice(5) as Balance["flags"] }))])),
+  found: (r.found ?? []).map((f: Case) => ({ chain: f.chain, hash: f.hash, state: f.state, identities: f.identities ?? [] })),
+});
 const zev = (e: Case) => ({ id: "", pubkey: "", created_at: 0, kind: 0, tags: [], content: "", sig: "", ...e });
 
 const owner = (extra: string[][] = []) => ({
@@ -65,8 +87,9 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08-reports.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/snp08 writes (165, auxpow cap included)", () => {
-    expect(P3.cases.length).toBe(165);
+  it("has the cases go-sharenote p3/snp08 writes (171: auxpow cap and report_split included)", () => {
+    expect(P3.cases.length).toBe(171);
+    expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });
 
@@ -86,6 +109,24 @@ describe("snp08-reports.json: every case's exact outcome", () => {
       found: (r.found ?? []).map((f) => [f.chain, f.hash, f.state]),
       skipped: (r.skipped ?? []).map((t) => t[0]),
     }).toEqual(c.expect);
+  });
+
+  it.each(byKind("report_split"))("$case", (c) => {
+    const rp = rigReport(viewOf(c.rig), c.e, c.requester, c.scope);
+    let got;
+    try {
+      const rs = reportRumors(rp, c.requester, 0, c.max_bytes);
+      got = { error: null, parts: rs.map((r) => r.tags.flatMap((t) => (t[0] === "worker" ? [t[1]] : t[0] === "found" ? [t[2]] : []))) };
+    } catch (e) {
+      if (!(e instanceof ReportItemSizeError)) throw e;
+      got = { error: e.code, parts: null };
+    }
+    expect(got).toEqual(c.expect);
+  });
+
+  it("an oversized item is refused in every position (first, middle, last)", () => {
+    const pos = byKind("report_split").filter((c) => c.expect.error === "report-item-size");
+    expect(pos.length).toBeGreaterThanOrEqual(3);
   });
 
   it.each(byKind("found"))("$case", (c) => {
@@ -282,7 +323,8 @@ describe("snp08 reports: building", () => {
         try {
           rumors = reportRumors(rp, A, NOW, maxBytes);
         } catch (e) {
-          expect(e).toBeInstanceOf(RangeError); // one worker alone does not fit
+          expect(e).toBeInstanceOf(ReportItemSizeError); // one worker alone does not fit
+          expect((e as ReportItemSizeError).code).toBe("report-item-size");
           return;
         }
         const back = rumors.map((r) => {
@@ -296,7 +338,7 @@ describe("snp08 reports: building", () => {
           expect([b.e, b.state, b.since, b.work, b.d, b.queue, b.count, b.balances]).toEqual([rp.e, rp.state, rp.since, rp.work, rp.d, rp.queue, workers.length, rp.balances ?? []]);
           if (rumors.length > 1) expect(b.part?.n).toBe(rumors.length);
         }
-        if (maxBytes !== undefined && rumors.length > 1) for (const r of rumors) expect(new TextEncoder().encode(JSON.stringify(r)).length).toBeLessThanOrEqual(maxBytes);
+        if (maxBytes !== undefined) for (const r of rumors) expect(new TextEncoder().encode(JSON.stringify(r)).length).toBeLessThanOrEqual(maxBytes); // never a part above the limit
       }),
       { numRuns: 150 },
     );

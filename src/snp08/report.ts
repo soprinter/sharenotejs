@@ -249,8 +249,9 @@ function rumorSize(r: Rumor): number {
  * then each worker's tags (worker, since, shares, reject…, diff), then found…. The `workers` count is the number of
  * workers. When one rumor's JSON would exceed `maxBytes` (absent or 0: no limit), the workers and found blocks are
  * spread over several reports with the same `e`, each carrying `["part", i, n]` and the other tags repeated, every tag
- * of a worker in the part of its worker tag. Throws a TypeError for a report {@link checkReport} refuses, and a
- * RangeError when one worker or block alone does not fit.
+ * of a worker in the part of its worker tag; no part exceeds `maxBytes`. Throws a TypeError for a report
+ * {@link checkReport} refuses, and a {@link ReportItemSizeError} (`report-item-size`) when one worker or block fits
+ * in no part alone, in any position.
  */
 export function reportRumors(rp: Report, rig: string, createdAt: number, maxBytes = 0): Rumor[] {
   const why = checkReport({ ...rp, count: undefined });
@@ -265,21 +266,37 @@ export function reportRumors(rp: Report, rig: string, createdAt: number, maxByte
   };
   const whole = build(items, 1, 1);
   if (maxBytes <= 0 || rumorSize(whole) <= maxBytes) return [whole];
+  // greedy packing; part numbers are written once the count is known (the trial's 99999 is never shorter)
+  const fits = (group: Tag[][]) => rumorSize(build(group, 99999, 99999)) <= maxBytes;
   const groups: Tag[][][] = [];
   let cur: Tag[][] = [];
   for (const it of items) {
-    let next = [...cur, it];
-    if (rumorSize(build(next, 99999, 99999)) > maxBytes) {
-      if (cur.length === 0) throw new RangeError(`snp08: one worker or block does not fit in ${maxBytes} bytes`);
-      groups.push(cur);
-      next = [it];
-      // an item alone past the bound is refused here too, not only as the first item
-      if (rumorSize(build(next, 99999, 99999)) > maxBytes) throw new RangeError(`snp08: one worker or block does not fit in ${maxBytes} bytes`);
+    const next = [...cur, it];
+    if (fits(next)) {
+      cur = next;
+      continue;
     }
-    cur = next;
+    // it does not fit after cur: it starts a part of its own, which it must fit alone — in every position
+    if (!fits([it])) throw new ReportItemSizeError(maxBytes);
+    if (cur.length > 0) groups.push(cur);
+    cur = [it];
   }
   groups.push(cur);
-  return groups.map((g, i) => build(g, i + 1, groups.length));
+  const out = groups.map((g, i) => build(g, i + 1, groups.length));
+  for (const r of out) if (rumorSize(r) > maxBytes) throw new ReportItemSizeError(maxBytes);
+  return out;
+}
+
+/** The stable name of {@link ReportItemSizeError}. */
+export const REPORT_ITEM_SIZE = "report-item-size";
+
+/** Thrown by {@link reportRumors} when one worker (with its tags) or one found block fits in no part of `maxBytes` on its own, wherever it stands. */
+export class ReportItemSizeError extends RangeError {
+  readonly code = REPORT_ITEM_SIZE;
+  constructor(readonly maxBytes: number) {
+    super(`snp08: ${REPORT_ITEM_SIZE}: one worker or block does not fit in ${maxBytes} bytes`);
+    this.name = "ReportItemSizeError";
+  }
 }
 
 const at = (t: Tag, i: number): string => (i < t.length && typeof t[i] === "string" ? t[i]! : "");
