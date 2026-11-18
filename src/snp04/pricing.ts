@@ -6,6 +6,7 @@
  * @module
  */
 import { isLowerHexOf } from "../bytes.js";
+import { isAuthority } from "../hostrule.js";
 import { isXOnlyHex } from "../nostr.js";
 import { weight } from "../snp01/index.js";
 import type { Offer, OfferEvent } from "./index.js";
@@ -157,52 +158,12 @@ export function parseStratum(v: readonly string[]): { url: string; rigKey: strin
   return { url, rigKey };
 }
 
-const IPV4 = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$/;
-
-function isIpv6(h: string): boolean {
-  let s = h;
-  const v4 = /:((?:[0-9]{1,3}\.){3}[0-9]{1,3})$/.exec(s);
-  let extra = 0;
-  if (v4) {
-    if (!IPV4.test(v4[1]!)) return false;
-    s = `${s.slice(0, v4.index)}:0:0`;
-    extra = 0;
-  }
-  const dbl = s.split("::");
-  if (dbl.length > 2) return false;
-  const groups = (x: string) => (x === "" ? [] : x.split(":"));
-  const parts = dbl.flatMap(groups);
-  if (!parts.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g))) return false;
-  return dbl.length === 2 ? parts.length + extra <= 7 : parts.length === 8;
-}
-
-function isHostname(h: string): boolean {
-  return h.length <= 253 && h.split(".").every((l) => /^[A-Za-z0-9-]{1,63}$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
-}
-
 /**
- * Whether `s` is `stratum+tcp://<host>:<port>` or `stratum+ssl://<host>:<port>`: a host (a DNS name or an IP
- * address, IPv6 in brackets) and a port from 1 to 65535 without leading zeros, nothing else.
+ * Whether `s` is `stratum+tcp://<host>:<port>` or `stratum+ssl://<host>:<port>` (SNP-04 §Mining on a stratum,
+ * P3F4-11): the host under SNP-03 §NSP's host rule — a lowercase LDH DNS name, a dotted quad (no IPv4 shorthand) or a
+ * canonical bracketed IPv6 — and a port from 1 to 65535 without leading zero, nothing else.
  */
 export function isStratumUrl(s: string): boolean {
-  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)$/.exec(s);
-  if (!m) return false;
-  const scheme = m[1]!.toLowerCase();
-  const authority = m[2]!;
-  if ((scheme !== "stratum+tcp" && scheme !== "stratum+ssl") || authority.includes("@")) return false;
-  let host: string;
-  let port: string;
-  if (authority.startsWith("[")) {
-    const close = authority.indexOf("]");
-    if (close < 0 || authority[close + 1] !== ":") return false;
-    host = authority.slice(1, close);
-    port = authority.slice(close + 2);
-    if (!isIpv6(host)) return false;
-  } else {
-    const parts = authority.split(":");
-    if (parts.length !== 2) return false;
-    [host, port] = parts as [string, string];
-    if (host === "" || !(IPV4.test(host) || isHostname(host))) return false;
-  }
-  return /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
+  for (const scheme of ["stratum+tcp://", "stratum+ssl://"]) if (s.startsWith(scheme)) return isAuthority(s.slice(scheme.length), true);
+  return false;
 }

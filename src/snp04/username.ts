@@ -111,7 +111,11 @@ const WORKER = /^[A-Za-z0-9._-]{1,64}$/;
 /** Row 4's alphabet: no `.` (that is a pool's user.worker). */
 const RIG_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** What a client SHOULD tell a miner refused `nip05-root` (SNP-04 §Username). */
+/** What a client SHOULD tell a miner refused `pool-username` (SNP-04 §Username), word for word (P3R5-UX-L02). */
+export const POOL_USERNAME_HELP =
+  "this is a pool username — use your npub, NIP-05 name or `ln:` Lightning address; the payout goes to that identity";
+
+/** What a client SHOULD tell a miner refused `nip05-root` (SNP-04 §Username), word for word (P3R5-UX-L02). */
 export const NIP05_ROOT_HELP =
   "a NIP-05 name shown as `example.com` is written `_@example.com`; if this is a pool username, use your npub, NIP-05 name or `ln:` Lightning address";
 

@@ -160,8 +160,9 @@ export interface Ledger {
    */
   owed(s: Span): bigint;
   /**
-   * Whether a received zap signed by the issuer already named any settlement of the span for this payee. A zap signed
-   * by any other key is a gift: it settles nothing and blocks nothing, so it is never counted here.
+   * Whether a good tag of a received zap signed by the issuer (one {@link checkPayout} settled) already settled any
+   * period of the span, or the pot, for this payee (P3F5-4). A tag `checkPayout` refused, or a zap refused whole,
+   * settled nothing and blocks nothing; a zap signed by any other key is a gift and is never counted here.
    */
   paid(s: Span): boolean;
 }
@@ -202,74 +203,130 @@ export function parsePayee(tags: readonly Tag[]): string {
 }
 
 /**
- * Checks a payout zap's settles against what the payee is owed (SNP-05 §Settling): its zap request signed by the
- * receipts' issuer (`z.signer`, else {@link PayoutSignerError}); exactly one `payee` tag, the ledger's payee; parsed
- * for the zap's amount; every receipt of one offer; a pot receipt named alone, a period only by its final part; a
- * range from an earlier final part to a strictly later one, settling every period between its ends no other tag
- * names, both ends periods owed something; each single tag a positive msat; each tag's msat the payee's amount over
- * what it settles; nothing settled twice — by two tags, or by a zap already received (one (offer, period, payee) is
- * never paid twice); a range only over periods whose final parts are all published. Returns the spans the zap pays,
- * single tags first; throws {@link SettlesError}.
+ * Why a payout tag settles nothing while the other tags of its zap are judged on their own (SNP-05 §Settling,
+ * P3F5-4), checked in this order — the first that applies is the tag's reason: `unknown` (names no receipt the reader
+ * holds; for an `ln:` guest, no period of the offer by its bounds), `not-final` (names a period by a part that is not
+ * its final part, or a range spans such a period), `range-end` (a range end is a period owing the payee nothing),
+ * `paid` (settles a period or pot a good tag of an earlier received issuer zap settled), `amount` (its msat is not what
+ * the payee is owed for what it names).
  */
-export function checkPayout(z: PayoutZap, l: Ledger): Span[] {
+export type TagReason = "unknown" | "not-final" | "range-end" | "paid" | "amount";
+
+/**
+ * One payout tag that settles nothing: `index` counts the zap's `settles` tags (for an `ln:` guest, its `period` tags)
+ * from 0 in the order they are written.
+ */
+export interface TagRefusal {
+  readonly index: number;
+  readonly reason: TagReason;
+}
+
+/** A payout zap judged tag by tag (P3F5-4): the spans its good tags settle — single tags first, in tag order, then the range's — and the tags that settle nothing. */
+export interface Payout {
+  readonly spans: Span[];
+  readonly refused: TagRefusal[];
+}
+
+/**
+ * Judges a payout zap in two levels (SNP-05 §Settling, P3F5-4).
+ *
+ * Zap level — any failure throws and the whole zap settles nothing: its zap request signed by the receipts' issuer
+ * (`z.signer`, else {@link PayoutSignerError}); exactly one `payee` tag, the ledger's payee ({@link PayeeError}); the
+ * settles tags in form for the zap's amount ({@link parseSettles}); every single tag a positive msat; the receipts the
+ * ledger holds all of one offer; no pot or period named by two single tags (two ids of one re-signed final part are
+ * one period); a range whose ends the ledger holds from an earlier period to a strictly later one, neither a pot —
+ * each {@link SettlesError}.
+ *
+ * Tag level — each tag on its own, the first {@link TagReason} that applies: a single tag names a receipt the ledger
+ * holds, a pot or a period's final part, not settled before, for exactly the payee's amount; a range's ends are held
+ * final parts of periods owing the payee something, every period between them has its final part, and the periods it
+ * settles — those between its ends no single tag of the zap names — are none settled before and owe the payee exactly
+ * its msat. A refused tag settles nothing and blocks nothing: its periods stay open for a later zap.
+ */
+export function checkPayout(z: PayoutZap, l: Ledger): Payout {
   if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
   if (parsePayee(z.tags) !== l.payee()) throw new PayeeError();
   const ss = parseSettles(z.tags, z.amountMsat);
+  const refs = new Map<string, ReceiptRef | undefined>();
   let offer = "";
-  const resolve = (id: string): ReceiptRef => {
-    const r = l.receipt(id);
-    if (!r) throw new SettlesError(`unknown receipt ${id}`);
-    if (offer !== "" && r.offer !== offer) throw new SettlesError("receipts of two offers");
-    if (!r.pot && !r.final) throw new SettlesError(`receipt ${id} is not a period's final part`);
-    offer = r.offer;
-    return r;
-  };
-  const spans: Span[] = [];
-  const singles = new Set<number>();
+  for (const t of ss) {
+    for (const id of [t.first, t.last]) {
+      if (id === undefined || id === "") continue;
+      const r = l.receipt(id);
+      refs.set(id, r);
+      if (!r) continue;
+      if (offer !== "" && r.offer !== offer) throw new SettlesError("receipts of two offers");
+      offer = r.offer;
+    }
+  }
+  const singles = new Set<number>(); // periods named by a single tag through a held final part: cut out of the range
   let pot = false;
-  let range: Settles | undefined;
-  for (const s of ss) {
-    if (s.last) {
-      range = s;
+  for (const t of ss) {
+    if (t.last) {
+      const f = refs.get(t.first);
+      const la = refs.get(t.last);
+      if (f && la && (f.pot || la.pot || la.period <= f.period)) throw new SettlesError(`range ${t.first}..${t.last} is not from an earlier period to a later one`);
       continue;
     }
-    if (s.msat === 0n) throw new SettlesError("a single tag of 0 msat names nothing owed to the payee");
-    const r = resolve(s.first);
-    const sp: Span = r.pot ? { offer: r.offer, pot: true, from: 0, to: 0 } : { offer: r.offer, pot: false, from: r.period, to: r.period };
-    if (r.pot) {
-      if (pot) throw new SettlesError("the pot settled twice");
+    if (t.msat === 0n) throw new SettlesError("a single tag of 0 msat names nothing owed to the payee");
+    const h = refs.get(t.first);
+    if (!h) continue;
+    if (h.pot) {
+      if (pot) throw new SettlesError("the pot named twice");
       pot = true;
-    } else {
-      if (singles.has(r.period)) throw new SettlesError(`period ${r.period} settled twice`);
-      singles.add(r.period);
+    } else if (h.final) {
+      if (singles.has(h.period)) throw new SettlesError(`period ${h.period} named twice`);
+      singles.add(h.period);
     }
-    if (l.paid(sp)) throw new SettlesError("already paid");
-    if (l.owed(sp) !== s.msat) throw new SettlesError(`settles ${s.msat} msat, the payee is owed ${l.owed(sp)}`);
-    spans.push(sp);
   }
+  const out: Payout = { spans: [], refused: [] };
+  let range: Settles | undefined;
+  let rangeAt = 0;
+  ss.forEach((t, i) => {
+    if (t.last) {
+      range = t;
+      rangeAt = i;
+      return;
+    }
+    const h = refs.get(t.first);
+    const sp: Span = h?.pot ? { offer, pot: true, from: 0, to: 0 } : { offer, pot: false, from: h?.period ?? 0, to: h?.period ?? 0 };
+    let reason: TagReason | undefined;
+    if (!h) reason = "unknown";
+    else if (!h.pot && !h.final) reason = "not-final";
+    else if (l.paid(sp)) reason = "paid";
+    else if (l.owed(sp) !== t.msat) reason = "amount";
+    if (reason) out.refused.push({ index: i, reason });
+    else out.spans.push(sp);
+  });
   if (range) {
-    const first = resolve(range.first);
-    const last = resolve(range.last!);
-    if (first.pot || last.pot || last.period <= first.period) throw new SettlesError("range is not from an earlier final part to a later one");
-    for (const p of [first.period, last.period]) if (l.owed({ offer, pot: false, from: p, to: p }) === 0n) throw new SettlesError(`range end period ${p} owes the payee nothing`);
-    const inside = [...singles].filter((p) => p >= first.period && p <= last.period).sort((a, b) => a - b);
-    const cut: Span[] = [];
-    let from = first.period;
-    for (const p of inside) {
-      if (p > from) cut.push({ offer, pot: false, from, to: p - 1 });
-      from = p + 1;
-    }
-    if (from <= last.period) cut.push({ offer, pot: false, from, to: last.period });
-    if (!l.allFinal({ offer, pot: false, from: first.period, to: last.period })) throw new SettlesError("range spans a period without its final part");
-    let owed = 0n;
-    for (const sp of cut) {
-      if (l.paid(sp)) throw new SettlesError(`periods ${sp.from} to ${sp.to} already paid`);
-      owed += l.owed(sp);
-      spans.push(sp);
-    }
-    if (owed !== range.msat) throw new SettlesError(`range settles ${range.msat} msat, the payee is owed ${owed}`);
+    const r: Settles = range;
+    const v = checkRange(l, offer, refs.get(r.first), refs.get(r.last!), singles, r.msat);
+    if (typeof v === "string") out.refused.push({ index: rangeAt, reason: v });
+    else out.spans.push(...v);
   }
-  return spans;
+  return out;
+}
+
+/** A range tag's tag-level verdict: the spans it settles, or the reason it settles nothing. */
+function checkRange(l: Ledger, offer: string, first: ReceiptRef | undefined, last: ReceiptRef | undefined, singles: ReadonlySet<number>, msat: bigint): Span[] | TagReason {
+  if (!first || !last) return "unknown";
+  if (!first.final || !last.final) return "not-final";
+  for (const p of [first.period, last.period]) if (l.owed({ offer, pot: false, from: p, to: p }) === 0n) return "range-end";
+  if (!l.allFinal({ offer, pot: false, from: first.period, to: last.period })) return "not-final";
+  const inside = [...singles].filter((p) => p >= first.period && p <= last.period).sort((a, b) => a - b);
+  const cut: Span[] = [];
+  let from = first.period;
+  for (const p of inside) {
+    if (p > from) cut.push({ offer, pot: false, from, to: p - 1 });
+    from = p + 1;
+  }
+  if (from <= last.period) cut.push({ offer, pot: false, from, to: last.period });
+  let owed = 0n;
+  for (const sp of cut) {
+    if (l.paid(sp)) return "paid";
+    owed += l.owed(sp);
+  }
+  return owed === msat ? cut : "amount";
 }
 
 // ---------------------------------------------------------------------------------------------- ln: guests
@@ -289,7 +346,8 @@ export function lnPeriodTag(p: LnPeriod): Tag {
 
 /**
  * An `ln:` guest payout's `period` tags: each `["period", <offer id>, <start>, <end>, <msat>]`, a 64-hex offer, start <
- * end numbers of at most 2^53 − 1, msat a positive decimal; 1 to {@link MAX_SETTLES} of them, no (offer, start) twice, adding
+ * end numbers of at most 2^53 − 1, msat a positive decimal; 1 to {@link MAX_SETTLES} of them, all of one offer (P3F5-5,
+ * as `settles` tags name receipts of one offer), no (offer, start) twice, adding
  * up to `amount` (a positive zap amount), and no `settles` tag beside them. Throws {@link SettlesError}.
  */
 export function parseLnPeriods(tags: readonly Tag[], amount: bigint): LnPeriod[] {
@@ -304,6 +362,7 @@ export function parseLnPeriods(tags: readonly Tag[], amount: bigint): LnPeriod[]
     const start = parseNumber(t[2]);
     const end = parseNumber(t[3]);
     if (start === undefined || end === undefined || start >= end) throw new SettlesError(`${JSON.stringify(t)} not in form`);
+    if (out.length > 0 && t[1] !== out[0]!.offer) throw new SettlesError("period tags of two offers (an ln: payout names one offer, P3F5-5)");
     const k = `${t[1]}:${t[2]}`;
     if (seen.has(k)) throw new SettlesError(`period ${k} named twice`);
     seen.add(k);
@@ -338,40 +397,56 @@ export interface LnLedger {
    * guest's pay for it; `undefined` when the offer is not the issuer's or `start` is not one of its periods' starts.
    */
   owed(offer: string, start: number): { readonly end: number; readonly msat: bigint } | undefined;
-  /** Whether a received zap signed by the issuer already paid the guest this (offer, start); any other key's never counts. */
+  /**
+   * Whether a good period tag of a received zap signed by the issuer (one {@link checkLnGuestPayout} settled) already
+   * paid the guest this (offer, start) (P3F5-4). A refused tag, a zap refused whole, or a zap any other key signed is
+   * never counted.
+   */
   paid(offer: string, start: number): boolean;
 }
 
-/**
- * Checks an `ln:` guest's payout zap: its zap request signed by the offers' issuer (`z.signer`), its `payee` tag
- * `ln:<guest>`, its period tags ({@link parseLnPeriods}), each naming one of the issuer's periods by its exact bounds
- * with exactly the guest's pay for it — a short or long msat, or a wrong end, settles nothing —, and no period paid
- * before, so an issuer that crashed between paying and recording, or retries a timed-out payment, never pays a period
- * twice. Returns the periods the zap pays; throws {@link SettlesError}.
- */
-export function checkLnGuestPayout(z: PayoutZap, guest: string, l: LnLedger): LnPeriod[] {
-  if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
-  if (parsePayee(z.tags) !== `ln:${guest}`) throw new PayeeError();
-  const ps = parseLnPeriods(z.tags, z.amountMsat);
-  for (const p of ps) {
-    const o = l.owed(p.offer, p.start);
-    if (o === undefined || o.end !== p.end) throw new SettlesError(`period ${p.offer}:${p.start}-${p.end} is not one of the issuer's periods`);
-    if (o.msat !== p.msat) throw new SettlesError(`period ${p.offer}:${p.start} pays ${p.msat} msat, the guest is owed ${o.msat}`);
-    if (l.paid(p.offer, p.start)) throw new SettlesError(`period ${p.offer}:${p.start} already paid to ${guest}`);
-  }
-  return ps;
+/** An `ln:` guest's payout zap judged tag by tag (P3F5-4): the periods its good tags settle, in tag order, and the period tags that settle nothing. */
+export interface LnPayout {
+  readonly periods: LnPeriod[];
+  readonly refused: TagRefusal[];
 }
 
 /**
- * What a payout zap that {@link checkPayout} accepted adds to the guest's SNP-08 `<paid>` (P3F4-7): the payee's
- * amounts over the spans it settles, each period and pot once — a range tag's msat once, never once per period it
- * covers. It equals the zap's amount, the sum of its tags' msat; a zap `checkPayout` refuses adds nothing.
+ * Judges an `ln:` guest's payout zap in two levels (SNP-05 §Settling, P3F5-4). Zap level — any failure throws and the
+ * zap settles nothing: its zap request signed by the offers' issuer (`z.signer`), its `payee` tag `ln:<guest>`, its
+ * period tags in form for its amount, all of one offer ({@link parseLnPeriods}, P3F5-5). Tag level, each period tag
+ * on its own, the first reason that applies: `unknown` when it is not one of the issuer's periods by its exact bounds
+ * (a wrong end included), `paid` when a good tag of an earlier received issuer zap paid it, `amount` when its msat is
+ * not the guest's pay for it. So an issuer that crashed between paying and recording and retries pays the new periods
+ * of the retry and never a period twice.
+ */
+export function checkLnGuestPayout(z: PayoutZap, guest: string, l: LnLedger): LnPayout {
+  if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
+  if (parsePayee(z.tags) !== `ln:${guest}`) throw new PayeeError();
+  const ps = parseLnPeriods(z.tags, z.amountMsat);
+  const out: LnPayout = { periods: [], refused: [] };
+  ps.forEach((p, i) => {
+    const o = l.owed(p.offer, p.start);
+    let reason: TagReason | undefined;
+    if (o === undefined || o.end !== p.end) reason = "unknown";
+    else if (l.paid(p.offer, p.start)) reason = "paid";
+    else if (o.msat !== p.msat) reason = "amount";
+    if (reason) out.refused.push({ index: i, reason });
+    else out.periods.push(p);
+  });
+  return out;
+}
+
+/**
+ * What a payout zap adds to the guest's SNP-08 `<paid>` (P3F4-7, P3F5-4): the payee's amounts over the spans its good
+ * tags settle ({@link Payout.spans}), each period and pot once — a range tag's msat once, never once per period it
+ * covers. It is the sum of the good tags' msat; a refused tag, or a zap refused whole, adds nothing.
  */
 export function paidMsat(l: Ledger, spans: readonly Span[]): bigint {
   return spans.reduce((sum, sp) => sum + l.owed(sp), 0n);
 }
 
-/** What an `ln:` guest's payout zap that {@link checkLnGuestPayout} accepted adds to its SNP-08 `<paid>`: its period tags' msat, each tag once (P3F4-7). */
+/** What an `ln:` guest's payout zap adds to its SNP-08 `<paid>`: the msat of the period tags {@link checkLnGuestPayout} settled ({@link LnPayout.periods}), each tag once (P3F4-7, P3F5-4). */
 export function lnPaidMsat(periods: readonly LnPeriod[]): bigint {
   return periods.reduce((sum, p) => sum + p.msat, 0n);
 }

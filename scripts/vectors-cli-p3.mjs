@@ -263,10 +263,10 @@ async function outcome(c) {
         paid: (s) => (c.paid ?? []).some((p) => !s.pot && p >= s.from && p <= s.to),
       };
       try {
-        const spans = snp05.checkPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
-        return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]), paid_msat: snp05.paidMsat(ledger, spans).toString() };
+        const po = snp05.checkPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
+        return { ok: true, spans: po.spans.map((s) => [s.pot, s.from, s.to]), refused: po.refused.map((r) => [r.index, r.reason]), paid_msat: snp05.paidMsat(ledger, po.spans).toString() };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, spans: null, paid_msat: "0" };
+        if (e instanceof snp05.SettlesError) return { ok: false, spans: null, refused: null, paid_msat: "0" };
         throw e;
       }
     }
@@ -282,10 +282,10 @@ async function outcome(c) {
         paid: (offer, start) => (c.ln_paid ?? []).some((p) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
       };
       try {
-        const ps = snp05.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", ledger);
-        return { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), paid_msat: snp05.lnPaidMsat(ps).toString() };
+        const lp = snp05.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", ledger);
+        return { ok: true, periods: lp.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: lp.refused.map((r) => [r.index, r.reason]), paid_msat: snp05.lnPaidMsat(lp.periods).toString() };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { ok: false, periods: null, paid_msat: "0" };
+        if (e instanceof snp05.SettlesError) return { ok: false, periods: null, refused: null, paid_msat: "0" };
         throw e;
       }
     }

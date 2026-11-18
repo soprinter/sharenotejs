@@ -333,6 +333,8 @@ export interface BlockReportMsg extends Unknown {
   template?: CheckedTemplate;
   /** A false-refusal claim: the BlockSubmission bytes as sent, at most 64 KiB. */
   submission: Uint8Array;
+  /** A withheld or late claim: a receipt for the same submission, received at least 5 s later (P3F5-3). */
+  laterReceipt?: SubmitReceipt;
 }
 /** `CheckedTemplate`: the parts of a template the NSP's block check reads (§Blocks steps 3–4); its digest is signed in receipts. */
 export interface CheckedTemplate extends Unknown {
@@ -426,6 +428,7 @@ const blockReportDef = def("sharenote.snp07.v1.BlockReport", [
   M(3, "aux", () => chainHeaderDef, { repeated: true }),
   M(4, "template", () => checkedTemplateDef),
   F(5, "submission", "bytes"),
+  M(6, "later_receipt", () => submitReceiptDef),
 ]);
 const checkedTemplateDef = def("sharenote.snp07.v1.CheckedTemplate", [
   F(1, "chain", "string"),

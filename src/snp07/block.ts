@@ -12,7 +12,7 @@ import { auxRoot, headerBits } from "./check.js";
 import type { Job } from "./job.js";
 import { type BlockSubmission, pb } from "./messages.js";
 import { Refusal } from "./refusal.js";
-import { UnknownFieldsError, WireError } from "./wire.js";
+import { type FieldDef, type MessageDef, UnknownFieldsError, WireError } from "./wire.js";
 import { type AuxCommit, type Template, auxCommitMsg, auxEqual, auxOf, checkTime, coinbaseLen, commitAt, decodeAuxCommit, extraAt } from "./template.js";
 
 /** The largest SubmitBlock request, in bytes (SNP-07 §Blocks step 1). */
@@ -127,9 +127,18 @@ export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, r
   } catch {
     rootOK = false;
   }
+  let sent: Map<string, typeof m.aux> | undefined; // the submission's AuxCommits by chain, indexed once (P3F5-6)
   for (const ch of bc.chains) {
     if (ch.chain === t.chain) continue;
-    if (!rootOK || !submittedAux(m, auxOf(t, ch.chain)!)) ch.reason = REASON_AUX_ROOT_MISMATCH;
+    if (!sent) {
+      sent = new Map();
+      for (const a of m.aux) {
+        const l = sent.get(a.chain);
+        if (l) l.push(a);
+        else sent.set(a.chain, [a]);
+      }
+    }
+    if (!rootOK || !submittedAux(sent.get(ch.chain) ?? [], auxOf(t, ch.chain))) ch.reason = REASON_AUX_ROOT_MISMATCH;
   }
   return { check: bc };
 }
@@ -175,20 +184,14 @@ function coinbaseMatches(t: Template, cb: Uint8Array): boolean {
   );
 }
 
-/** Whether the submission carries `want` exactly once, equal field for field. */
-function submittedAux(m: BlockSubmission, want: AuxCommit): boolean {
-  let n = 0;
-  let ok = false;
-  for (const a of m.aux) {
-    if (a.chain !== want.chain) continue;
-    n++;
-    try {
-      ok = auxEqual(decodeAuxCommit(a), want);
-    } catch {
-      ok = false;
-    }
+/** Whether the submission's AuxCommits for `want`'s chain are exactly one, equal field for field. */
+function submittedAux(sent: BlockSubmission["aux"], want: AuxCommit | undefined): boolean {
+  if (!want || sent.length !== 1) return false;
+  try {
+    return auxEqual(decodeAuxCommit(sent[0]!), want);
+  } catch {
+    return false;
   }
-  return n === 1 && ok;
 }
 
 /** A submission whose bytes are not the canonical protobuf of the BlockSubmission they decode to (P3F4-1). */
@@ -222,8 +225,9 @@ export function submissionDigest(m: BlockSubmission): Uint8Array {
 }
 
 /**
- * Whether `raw`, the bytes `m` was decoded from, are `m`'s canonical protobuf (step 1, P3F4-1): what a server that
- * already decoded the request checks, without parsing it again.
+ * Whether `raw`, the bytes `m` was decoded from, are `m`'s canonical protobuf, by re-encoding `m` (step 1, P3F4-1):
+ * the reference {@link canonicalSubmissionWire} is tested against (it does not check the list bounds). Step 1 itself
+ * uses {@link canonicalSubmissionWire}, which builds nothing.
  */
 export function isCanonicalSubmission(m: BlockSubmission, raw: Uint8Array): boolean {
   try {
@@ -238,8 +242,9 @@ function notCanonical(): Refusal {
   return new Refusal("block-malformed", "submission is not a canonical BlockSubmission");
 }
 
-/** The BlockSubmission `raw` canonically encodes, or `undefined` (any decoding error, any other spelling). */
+/** The BlockSubmission `raw` canonically encodes within the step-1 list bounds ({@link canonicalSubmissionWire}, checked before any message is built), or `undefined` (any decoding error, any other spelling). */
 export function decodeCanonicalSubmission(raw: Uint8Array): BlockSubmission | undefined {
+  if (!canonicalSubmissionWire(raw)) return undefined;
   let m: BlockSubmission;
   try {
     m = pb.BlockSubmission.decode(raw);
@@ -247,14 +252,16 @@ export function decodeCanonicalSubmission(raw: Uint8Array): BlockSubmission | un
     if (e instanceof WireError) return undefined;
     throw e;
   }
-  return isCanonicalSubmission(m, raw) ? m : undefined;
+  return m;
 }
 
 /**
  * Step 1 of the NSP's block check on the bytes as received — the protobuf message inside the gRPC frame, uncompressed
  * (SNP-07 §Blocks, P3F4-1): at most {@link MAX_SUBMISSION} bytes, a BlockSubmission, and byte for byte that message's
  * canonical protobuf — every field once and in number order, minimal varints, no default value written, no unknown
- * field or group at any depth. Anything else — bytes no parser reads included (a varint past 64 bits, P3F4S7-2) — is
+ * field or group at any depth — and its lists within {@link MAX_SUBMISSION_AUX} and {@link MAX_SUBMISSION_BRANCH}
+ * (P3F5-6), checked on the wire before any message is built ({@link canonicalSubmissionWire}). Anything else — bytes
+ * no parser reads included (a varint past 64 bits, P3F4S7-2) — is
  * block-malformed, before the proof of work, so never signed: each submission has exactly one parse, the one every
  * reader of a report re-runs.
  */
@@ -263,4 +270,122 @@ export function readSubmission(raw: Uint8Array): { submission: BlockSubmission }
   if (big) return { refusal: big };
   const m = decodeCanonicalSubmission(raw);
   return m ? { submission: m } : { refusal: notCanonical() };
+}
+
+/** The most AuxCommits a submission carries (SNP-07 §Blocks step 1, P3F5-6): the bound a CheckedTemplate already has. */
+export const MAX_SUBMISSION_AUX = 255;
+/** The most hashes in a submission's coinbase_branch and in each AuxCommit's (SNP-07 §Blocks step 1, P3F5-6). */
+export const MAX_SUBMISSION_BRANCH = 30;
+
+const MAX_WIRE_DEPTH = 4;
+
+/**
+ * Step 1's form check on the bytes as received (SNP-07 §Blocks, P3F4-1, P3F5-6), in one linear pass over the wire
+ * that builds no message: every field known, in number order and once (a repeated field's entries together), each
+ * tag, length and varint minimal, no default value written, every string valid UTF-8, each nested AuxCommit canonical
+ * in turn, and the list bounds ({@link MAX_SUBMISSION_AUX}, {@link MAX_SUBMISSION_BRANCH}). It accepts exactly the
+ * bytes that are the canonical protobuf of the BlockSubmission they decode to ({@link isCanonicalSubmission}, its
+ * oracle) and are within the bounds.
+ */
+export function canonicalSubmissionWire(raw: Uint8Array): boolean {
+  return canonicalWire(raw, 0, raw.length, pb.BlockSubmission.def, 0);
+}
+
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function wireCap(def: MessageDef, f: FieldDef): number {
+  if (def.name === "sharenote.snp07.v1.BlockSubmission" && f.proto === "aux") return MAX_SUBMISSION_AUX;
+  if (f.proto === "coinbase_branch") return MAX_SUBMISSION_BRANCH;
+  return 0;
+}
+
+/** A varint at b[i]: its value and length, or `undefined` (truncated, past 10 bytes, past 64 bits). */
+function varintAt(b: Uint8Array, i: number, end: number): [bigint, number] | undefined {
+  let v = 0n;
+  for (let k = 0; k < 10; k++) {
+    if (i + k >= end) return undefined;
+    const c = b[i + k]!;
+    if (k === 9 && c > 1) return undefined;
+    v |= BigInt(c & 0x7f) << BigInt(7 * k);
+    if (c < 0x80) return [v, k + 1];
+  }
+  return undefined;
+}
+
+function varintSize(v: bigint): number {
+  let n = 1;
+  while (v >= 0x80n) {
+    v >>= 7n;
+    n++;
+  }
+  return n;
+}
+
+function canonicalWire(b: Uint8Array, i: number, end: number, def: MessageDef, depth: number): boolean {
+  if (depth > MAX_WIRE_DEPTH) return false;
+  let prev = 0;
+  let count = 0;
+  while (i < end) {
+    const t = varintAt(b, i, end);
+    if (!t || t[1] !== varintSize(t[0])) return false;
+    const no = Number(t[0] >> 3n);
+    const wt = Number(t[0] & 7n);
+    const f = no >= 1 && t[0] >> 3n <= 0x1fffffffn ? def.fields.find((x) => x.no === no) : undefined;
+    if (!f || no < prev) return false;
+    if (no === prev) {
+      if (!f.repeated) return false;
+      count++;
+    } else {
+      prev = no;
+      count = 1;
+    }
+    const cap = wireCap(def, f);
+    if (cap > 0 && count > cap) return false;
+    i += t[1];
+    switch (f.kind) {
+      case "bytes":
+      case "string":
+      case "message": {
+        if (wt !== 2) return false;
+        const l = varintAt(b, i, end);
+        if (!l || l[1] !== varintSize(l[0]) || l[0] > BigInt(end - i - l[1])) return false;
+        const start = i + l[1];
+        const stop = start + Number(l[0]);
+        if (f.kind === "message") {
+          if (!canonicalWire(b, start, stop, f.msg!(), depth + 1)) return false;
+        } else if (!f.repeated && stop === start) {
+          return false; // a default written
+        } else if (f.kind === "string") {
+          try {
+            strictUtf8.decode(b.subarray(start, stop));
+          } catch {
+            return false;
+          }
+        }
+        i = stop;
+        break;
+      }
+      case "uint64":
+      case "uint32":
+      case "int32":
+      case "enum":
+      case "bool": {
+        if (wt !== 0 || f.repeated) return false;
+        const v = varintAt(b, i, end);
+        if (!v || v[1] !== varintSize(v[0]) || v[0] === 0n) return false;
+        const x = BigInt.asIntN(64, v[0]);
+        if (
+          (f.kind === "uint32" && v[0] > 0xffffffffn) ||
+          ((f.kind === "int32" || f.kind === "enum") && (x < -(1n << 31n) || x > (1n << 31n) - 1n)) ||
+          (f.kind === "bool" && v[0] !== 1n)
+        )
+          return false; // a value the decoder reads as another, which re-encodes differently
+        i += v[1];
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
 }

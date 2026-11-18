@@ -10,7 +10,8 @@ import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
-import { endsInNumber } from "./host.js";
+import { bech32Decode } from "../bech32.js";
+import { endsInNumber, isHostUrl } from "../hostrule.js";
 import { type Nsp, parseNsp } from "./nsp.js";
 
 export * from "./nsp.js";
@@ -346,14 +347,36 @@ export function isSecretDestination(s: string): boolean {
   return s.toLowerCase().startsWith("nostr+walletconnect:") || s.toLowerCase().includes("secret=");
 }
 
+/** The longest LNURL a Pay announcement's lightning destination may be, in characters. */
+export const MAX_LNURL = 2048;
+
 /**
- * Whether `s` is a Lightning destination a pay announcement may carry: a Lightning address (`name@domain`) or an
- * LNURL (bech32 `lnurl1…`). Anything else — a wallet connection string above all — is refused.
+ * Reads a LUD-01 LNURL: bech32 (not mixed case, a valid bech32 checksum, at most {@link MAX_LNURL} characters, no
+ * 90-character cap) with the human-readable part `lnurl`, whose data is the URL's bytes. `undefined` for anything
+ * else (data that is not UTF-8 included).
+ */
+export function decodeLnurl(s: string): string | undefined {
+  const r = bech32Decode(s, MAX_LNURL);
+  if (!r || r.hrp !== "lnurl") return undefined;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(r.data);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `s` is a Lightning destination a pay announcement may carry (SNP-03 §Pay, P3F5-10): a Lightning address
+ * ({@link isLightningAddress}: its domain a DNS name, never an IP address), or an LNURL ({@link decodeLnurl}) whose
+ * URL is `https://`, a host[:port] under §NSP's host rule (no IPv4 shorthand; a dotted quad allowed), then nothing, a
+ * path, or a path and a `?` query — no user info, fragment, whitespace, non-ASCII character or `secret=`. Anything
+ * else — a wallet connection string above all — makes the whole announcement not valid. A payer SHOULD still refuse
+ * a loopback, link-local or private address (network policy, not grammar).
  */
 export function isLightningDestination(s: string): boolean {
-  const lud16 = /^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(s);
-  const lnurl = /^lnurl1[02-9ac-hj-np-z]+$/.test(s.toLowerCase()) && (s === s.toLowerCase() || s === s.toUpperCase());
-  return lud16 || lnurl;
+  if (isLightningAddress(s)) return true;
+  const u = decodeLnurl(s);
+  return u !== undefined && isHostUrl(u, "https", false, true) && !isSecretDestination(u);
 }
 
 function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
@@ -365,6 +388,7 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   const pay: Destination[] = [];
   for (const [method, destination] of tagsNamed(e.tags, "pay")) {
     if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" }; // any method: an announcement is public
+    if (method === LIGHTNING && !isLightningDestination(destination)) return { ok: false, reason: "pay" }; // P3F5-10
     pay.push({ method, destination });
   }
   if (pay.length === 0) return { ok: false, reason: "pay" };

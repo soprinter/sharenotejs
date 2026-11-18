@@ -16,6 +16,7 @@ import { type BlockReportMsg, type ChainHeader, type ChainResult, type ReceiptBo
 import { ProtoJsonError, fromProtoJson, toProtoJson } from "./protojson.js";
 import { disproves, rerun } from "./falserefusal.js";
 import { MAX_SUBMISSION } from "./block.js";
+import { reasonKnown } from "./refusal.js";
 import type { Msg } from "./wire.js";
 import { MAX_AUX_ENTRIES, displayHex } from "./template.js";
 import type { ChainBlock } from "./block.js";
@@ -59,11 +60,16 @@ const cmpBytes = (a: Uint8Array, b: Uint8Array) => {
  * throws `receipt-shape`.
  *
  * The body never gains a field under the tag: one carrying an unknown field, at any depth, has no v1 encoding and is
- * refused. A chain's state is its enum number as an int32 sign-extended to 64 bits; its tip_height follows delivered.
+ * refused, and so is a chain whose state is not a v1 State (0–6) or whose reason is neither empty nor a v1 reason code
+ * (P3F5-9). A chain's state is its enum number as an int32 sign-extended to 64 bits; its tip_height follows delivered.
  */
 export function receiptBytes(b: ReceiptBody | undefined): Uint8Array {
   if (!b || hasUnknown(b)) throw new Snp07Error("receipt-shape");
-  for (const c of b.chains) if (!c || hasUnknown(c)) throw new Snp07Error("receipt-shape");
+  // a state not of v1 (0–6) or a reason neither empty nor a v1 code has no v1 encoding either (P3F5-9): a value a
+  // feature adds comes under a new tag, never inside a v1 receipt
+  for (const c of b.chains)
+    if (!c || hasUnknown(c) || !Number.isInteger(c.state) || c.state < State.UNSPECIFIED || c.state > State.ORPHANED || !reasonKnown(c.reason))
+      throw new Snp07Error("receipt-shape");
   const inst = utf8(b.instanceId);
   if (inst.length > MAX_INSTANCE_ID) throw new Snp07Error("receipt-shape");
   const parts: Uint8Array[] = [utf8(RECEIPT_TAG), str(inst), fixed(b.receiptPubkey), fixed(b.announcer), str(utf8(b.group)), fixed(b.submitter), str(b.templateId), fixed(b.tokenDigest), u64be(b.receivedAt)];
@@ -256,24 +262,98 @@ export const MAX_REPORT_CONTENT = 1 << 20;
 export type Claim = "withheld" | "late" | "false-refusal";
 const knownClaim = (c: unknown): c is Claim => c === "withheld" || c === "late" || c === "false-refusal";
 
-/** One chain a block report accuses: its block (raw byte order) and the claim. */
+/**
+ * How much later, in ms, a report's `later_receipt` must have been received than its receipt (SNP-07 §Block report,
+ * P3F5-3): the resubmit rule's 5 s, after which an NSP that has the block has delivered it.
+ */
+export const LATER_RECEIPT_GAP = 5000;
+
+/**
+ * One chain a block report accuses: its block (raw byte order), the claim, the receipt's answer for that chain
+ * (P3F4-3), which a reader shows beside the claim, and whether the report's `later_receipt` — the same submission,
+ * received at least 5 s later — answers the chain pending, not delivered, with no reason (P3F5-3). {@link standing}
+ * judges it.
+ */
 export interface ReportClaim {
   readonly chain: ChainId;
   readonly block: Uint8Array;
   readonly claim: Claim;
-  /** The receipt's answer for the chain (P3F4-3), shown beside the claim and counted by ({@link claimCounts}). */
+  /** The receipt's answer for the chain (P3F4-3). */
   readonly state: number;
   readonly delivered: boolean;
+  /** The later receipt answers the chain pending, not delivered, no reason. */
+  readonly stillHeld: boolean;
 }
 
 /**
- * Whether a valid claim counts as an accusation (SNP-07 §Block report, Counting; P3F4-3): `withheld` only on an answer
- * pending and not delivered — "the NSP received it and never sent it"; `withheld` on an accepted answer, or on a
- * pending one the NSP said it delivered, is shown "accepted, did not land" (or "said delivered") and never counted,
- * since an honest NSP's block lost in a race reads the same. `late` and `false-refusal` always count.
+ * A reader's own main-chain view of a block (SNP-07 §Block report, Counting; P3F5-3): `yes` — the block is in its
+ * main chain; `no` — another block holds its height; `unknown` — it cannot tell yet (its node lags, the height not
+ * yet two blocks deep).
  */
-export function claimCounts(c: Pick<ReportClaim, "claim" | "state" | "delivered">): boolean {
-  return c.claim === "withheld" ? c.state === State.PENDING && !c.delivered : true;
+export type Landed = "yes" | "no" | "unknown";
+
+/** Go's `ChainView` (named apart from the `ChainView` message here): answers, from the reader's own nodes or headers, whether a chain's block landed. `undefined`: unknown for every block. */
+export type MainChainView = (chain: ChainId, block: Uint8Array) => Landed;
+
+/**
+ * What a valid known claim is to a reader (SNP-07 §Block report, Counting): only an `accusation` counts; every other
+ * standing is shown beside the report, never counted.
+ */
+export type Standing = "accusation" | "landed" | "not-landed" | "unconfirmed" | "unverified";
+
+/**
+ * Judges a valid known claim under the reader's main-chain view (SNP-07 §Block report, Counting; P3F5-2, P3F5-3), the
+ * first that applies: a false-refusal is an `accusation` (its evidence is the re-run, not the chain); a withheld or
+ * late claim is `landed` when the view holds the block; `not-landed` unless the receipt answered pending and not
+ * delivered; `unconfirmed` unless the later receipt still answers so; `unverified` while the view cannot tell; else
+ * an `accusation`.
+ */
+export function standing(c: Pick<ReportClaim, "chain" | "block" | "claim" | "state" | "delivered" | "stillHeld">, view?: MainChainView): Standing {
+  if (c.claim === "false-refusal") return "accusation";
+  const landed = view ? view(c.chain, c.block) : "unknown";
+  if (landed === "yes") return "landed";
+  if (c.state !== State.PENDING || c.delivered) return "not-landed";
+  if (!c.stillHeld) return "unconfirmed";
+  if (landed !== "no") return "unverified";
+  return "accusation";
+}
+
+/**
+ * The one text a reader displays for a claim's standing (SNP-07 §Block report, Counting; P3F5-8): `not-landed` by
+ * the receipt's answer, an `accusation` by its claim.
+ */
+export function standingText(c: Pick<ReportClaim, "claim" | "delivered">, s: Standing): string {
+  switch (s) {
+    case "accusation":
+      return c.claim === "false-refusal" ? "refused a valid block" : c.claim === "late" ? "sent it too late" : "received it and never sent it";
+    case "landed":
+      return "the block is in the main chain";
+    case "not-landed":
+      return c.delivered ? "said delivered, did not land" : "accepted, did not land";
+    case "unconfirmed":
+      return "pending once, not shown undelivered 5 s later";
+    case "unverified":
+      return "not yet seen out of the main chain";
+  }
+}
+
+/** The order a counter keeps per block: the strongest standing a reader met wins, so counts never depend on report order. */
+const STANDING_RANK: Readonly<Record<Standing, number>> = { landed: 1, "not-landed": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
+
+/**
+ * Whether, before a client publishes, a withheld or late claim over the receipt's answer for `chain` can count as an
+ * accusation (SNP-07 §Block report, Publish report; P3F5-8): the answer pending, not delivered, no reason, and a later
+ * receipt (`undefined`: none) answering it so too. A client SHOULD warn the miner when it cannot — the claim is then
+ * shown "did not land" or "unconfirmed", never counted — and SHOULD NOT offer it as an accusation. A false-refusal
+ * claim always can (its backing is the re-run).
+ */
+export function willCount(receipt: SubmitReceipt, later: SubmitReceipt | undefined, chain: ChainId, claim: Claim): boolean {
+  if (claim === "false-refusal") return true;
+  const held = (r: SubmitReceipt) => {
+    const c = (r.body?.chains ?? []).find((x) => x.chain === chain);
+    return c !== undefined && c.state === State.PENDING && !c.delivered && c.reason === "";
+  };
+  return later !== undefined && held(receipt) && held(later);
 }
 
 /** A claim of a newer version a valid report carries beside its known ones: shown, never counted, its backing not judged. */
@@ -404,12 +484,12 @@ const REPORT_LIMITS: ReadonlyMap<string, number> = new Map([
  * Reads a block report's content the one way every SDK reads it: SNP-01 §Reading JSON (strict JSON, each key once
  * and compared exactly, nesting at most 64, every number an integer literal) and SNP-03 §Encoding's protojson form
  * (proto field names only, integers canonical, bytes canonical padded standard base64, enums by name). A key or enum
- * value the BlockReport descriptor lacks is ignored — except inside `receipt`, whose subtree is signed: a receipt
- * whose tag this reader does not know is `receipt-version` (a newer version: its fields are not this reader's to
- * judge); under a known tag an unknown inside the receipt (a lowerCamel spelling of a receipt field included) makes
- * the content invalid, so no unsigned value rides beside a valid signature. A key the CheckedTemplate lacks is
+ * value the BlockReport descriptor lacks is ignored — except inside `receipt` and `later_receipt`, whose subtrees are
+ * signed: a receipt whose tag this reader does not know is `receipt-version` (a newer version: its fields are not
+ * this reader's to judge); under a known tag an unknown inside either (a lowerCamel spelling of a receipt field
+ * included) makes the content invalid, so no unsigned value rides beside a valid signature. A key the CheckedTemplate lacks is
  * dropped before the template digest (P3R3-EXT-03). The lists are bounded as cheap checks, before any entry is read
- * (P3F4-8): `aux` and `receipt.body.chains` at most {@link MAX_REPORT_CHAINS} entries, `template.aux` at most
+ * (P3F4-8): `aux` and `receipt.body.chains` (and `later_receipt`'s) at most {@link MAX_REPORT_CHAINS} entries, `template.aux` at most
  * {@link MAX_AUX_ENTRIES}, every branch at most {@link MAX_REPORT_BRANCH} hashes. Throws {@link ReportError}
  * (`receipt-version` for an unknown tag).
  */
@@ -421,7 +501,7 @@ export function decodeReportContent(content: string): BlockReportMsg {
       pb.BlockReport.def,
       content,
       (path) => {
-        if (inReceipt === "" && (path.startsWith("receipt.") || path.startsWith("receipt["))) inReceipt = path;
+        if (inReceipt === "" && signedPath(path)) inReceipt = path;
       },
       REPORT_LIMITS,
     ) as unknown as BlockReportMsg;
@@ -429,10 +509,35 @@ export function decodeReportContent(content: string): BlockReportMsg {
     if (e instanceof ProtoJsonError) throw new ReportError("report", `content: ${e.message}`);
     throw e;
   }
-  const tag = rep.receipt?.tag ?? "";
-  if (tag !== "" && tag !== RECEIPT_TAG) throw new ReceiptVersionReport();
+  for (const r of [rep.receipt, rep.laterReceipt]) {
+    const tag = r?.tag ?? "";
+    if (tag !== "" && tag !== RECEIPT_TAG) throw new ReceiptVersionReport();
+  }
   if (inReceipt !== "") throw new ReportError("report", `content: ${inReceipt} is not a field of the signed receipt`);
   return rep;
+}
+
+/** Whether a content path lies inside a signed receipt (`receipt` or `later_receipt`). */
+function signedPath(path: string): boolean {
+  return ["receipt", "later_receipt"].some((p) => path.startsWith(`${p}.`) || path.startsWith(`${p}[`));
+}
+
+/**
+ * Whether `later` is a receipt of the same submission as `first`, received at least {@link LATER_RECEIPT_GAP} later
+ * (SNP-07 §Block report, P3F5-3): the same announcer, group, submitter, template and submission digests. Another
+ * endpoint of the group may have signed it (the resubmit rule goes to each of them).
+ */
+function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
+  return (
+    later !== undefined &&
+    bytesEqual(first.announcer, later.announcer) &&
+    first.group === later.group &&
+    bytesEqual(first.submitter, later.submitter) &&
+    bytesEqual(first.templateDigest, later.templateDigest) &&
+    bytesEqual(first.submissionDigest, later.submissionDigest) &&
+    later.receivedAt >= first.receivedAt &&
+    later.receivedAt - first.receivedAt >= BigInt(LATER_RECEIPT_GAP)
+  );
 }
 
 /** A block report whose receipt is signed under a tag this reader does not know: not valid here (`report`), and `unknown-version`. */
@@ -489,7 +594,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
   for (const t of ev.tags) {
     if (t.length === 0) continue;
     if (t[0] === "p") {
-      if (t.length < 2) bad("p tag");
+      if (t.length !== 2) bad("p tag"); // exactly two, as claim is exactly three (P3F5S7-7)
       p.push(t[1]!);
     } else if (t[0] === "claim") {
       if (t.length !== 3) bad("claim tag"); // exactly three: a new meaning comes as a new claim value, never an element (P3F4-9)
@@ -497,7 +602,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
       if (knownClaim(t[2])) claims.set(t[1]!, t[2]);
       else unknown.set(t[1]!, t[2]!);
     } else if (t[0] === "x") {
-      if (t.length < 3) bad("x tag");
+      if (t.length !== 3) bad("x tag");
       if (xs.has(t[1]!)) bad(`x tag twice for ${t[1]}`);
       xs.set(t[1]!, t[2]!);
     }
@@ -523,13 +628,17 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
   // every claim's chain first (known and newer), then each known claim's backing (COR-04, P3F4S7-6)
   for (const [chain] of [...sorted, ...unknownSorted]) if (!results.has(chain)) bad(`a claim on ${chain}, not a chain of the receipt`);
   for (const [chain, claim] of sorted) if (!backs(results.get(chain)!, claim)) throw new ReportClaimError(`${claim} ${chain}`);
-  // The receipt: its key listed, then its signature; then the event's.
-  try {
-    verifyReceipt(r, versions);
-  } catch (e) {
-    const c = codeOf(e);
-    if (c === undefined) throw e;
-    throw new ReportError(c, (e as Error).message);
+  const later = rep.laterReceipt;
+  if (later && !laterOf(b, later.body)) bad("later_receipt is not the same submission received at least 5 s later");
+  // The receipts: each key listed, then each signature; then the event's.
+  for (const x of later ? [r, later] : [r]) {
+    try {
+      verifyReceipt(x, versions);
+    } catch (e) {
+      const c = codeOf(e);
+      if (c === undefined) throw e;
+      throw new ReportError(c, `${x === r ? "" : "later_receipt: "}${(e as Error).message}`);
+    }
   }
   if (!verifyEvent(ev)) bad("event signature");
   // The headers and the proofs of work.
@@ -592,8 +701,13 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
     const c = results.get(chain)!;
     return { block: c.block.slice(), state: c.state, delivered: c.delivered };
   };
+  const stillHeld = new Map<string, boolean>();
+  for (const c of later?.body?.chains ?? []) {
+    const x = results.get(c.chain);
+    if (x && bytesEqual(c.block, x.block)) stillHeld.set(c.chain, c.state === State.PENDING && !c.delivered && c.reason === "");
+  }
   return {
-    claims: sorted.map(([chain, claim]) => ({ chain, claim, ...answer(chain) })),
+    claims: sorted.map(([chain, claim]) => ({ chain, claim, ...answer(chain), stillHeld: stillHeld.get(chain) ?? false })),
     unknown: unknownSorted.map(([chain, claim]) => ({ chain, claim, ...answer(chain) })),
     receiptDigest: receiptDigest(b),
     announcer: b.announcer.slice(),
@@ -605,49 +719,44 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
 /**
  * Counts valid block reports against NSPs by distinct (announcer, chain, block), never by event or receipt (SNP-07
  * §Block report): the same receipt re-published under other keys counts once, and so do the many receipts one block
- * earns by resubmission, a joined duplicate or another endpoint. Only claims that count ({@link claimCounts}, P3F4-3)
- * are accusations; a withheld claim over an accepted or said-delivered answer is tallied apart ({@link notLanded}) —
- * shown "accepted, did not land", never an accusation. A block accused by any counting claim is an accusation,
- * whichever report came first (P3F4S7-1).
+ * earns by resubmission, a joined duplicate or another endpoint. Each block keeps the strongest standing any of its
+ * claims has ({@link standing}) under the reader's main-chain view, so the counts never depend on the order the
+ * reports were met: only accusations count ({@link against}); the others are tallied apart ({@link count}) and shown,
+ * never counted (P3F4-3, P3F5-2, P3F5-3). A reader whose view changes adds the reports again.
  */
 export class ReportCounter {
-  /** true: an accusation; false: only "did not land" so far. */
-  private readonly seen = new Map<string, boolean>();
-  private readonly by = new Map<string, number>();
-  private readonly not = new Map<string, number>();
+  private readonly seen = new Map<string, Standing>();
+  private readonly by = new Map<string, Map<Standing, number>>();
 
-  /** Counts `r`'s claims not counted before and returns how many new accusations it added. */
-  add(r: VerifiedReport): number {
+  /** Judges `r`'s claims under `view` and returns how many new accusations it added. */
+  add(r: VerifiedReport, view?: MainChainView): number {
     let n = 0;
     const a = toHex(r.announcer);
-    const bump = (m: Map<string, number>, d: number) => m.set(a, (m.get(a) ?? 0) + d);
+    let tally = this.by.get(a);
+    if (!tally) {
+      tally = new Map();
+      this.by.set(a, tally);
+    }
     for (const c of r.claims) {
       const k = `${a}|${toHex(c.block)}|${c.chain}`;
-      const accused = this.seen.get(k);
-      if (accused === true) continue;
-      if (claimCounts(c)) {
-        if (accused === false) bump(this.not, -1);
-        this.seen.set(k, true);
-        bump(this.by, 1);
-        n++;
-      } else if (accused === undefined) {
-        this.seen.set(k, false);
-        bump(this.not, 1);
-      }
+      const st = standing(c, view);
+      const was = this.seen.get(k);
+      if (was !== undefined && STANDING_RANK[was] >= STANDING_RANK[st]) continue;
+      if (was !== undefined) tally.set(was, tally.get(was)! - 1);
+      this.seen.set(k, st);
+      tally.set(st, (tally.get(st) ?? 0) + 1);
+      if (st === "accusation") n++;
     }
     return n;
   }
 
   /** The number of distinct accused blocks counted against `announcer`. */
   against(announcer: Uint8Array): number {
-    return this.by.get(toHex(announcer)) ?? 0;
+    return this.count(announcer, "accusation");
   }
 
-  /**
-   * The number of distinct blocks reported withheld against `announcer` whose receipt said accepted or delivered, and
-   * that no counting claim accuses: shown "accepted, did not land", never counted.
-   */
-  notLanded(announcer: Uint8Array): number {
-    return this.not.get(toHex(announcer)) ?? 0;
+  /** The number of distinct blocks reported against `announcer` whose strongest standing is `st`. */
+  count(announcer: Uint8Array, st: Standing): number {
+    return this.by.get(toHex(announcer))?.get(st) ?? 0;
   }
 }

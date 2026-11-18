@@ -5,7 +5,7 @@
  * @module
  */
 import { sha256Hex } from "./bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, single, verifyEvent } from "./nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, readEvent, single, verifyEvent } from "./nostr.js";
 import { parseJson } from "./json.js";
 
 /** The NIP-98 event kind. */
@@ -44,6 +44,22 @@ export function encodeHttpAuth(event: NostrEvent): string {
 /** The `Authorization` header value: `Nostr <base64 event>`. */
 export function authorizationHeader(event: NostrEvent): string {
   return `Nostr ${encodeHttpAuth(event)}`;
+}
+
+/**
+ * Reads an event carried as base64 on a bytes path (SNP-01 §Reading JSON: the SNP-07 authorization value after its
+ * scheme, the SNP-09 `Sharenote-Auth` value; P3F5-1): `enc`, at most `maxLen` characters, must be the canonical padded
+ * standard base64 of its bytes (it decodes and re-encodes to itself: no line break, no other alphabet, padding
+ * written, zero pad bits), and those bytes are read with {@link readEvent} — never a lenient decoder that skips line
+ * breaks, folds key case, keeps the last of two keys or reads an invalid byte as U+FFFD. `undefined` for anything
+ * else (a `created_at` past 2^53 − 1 included). The one reader both paths share.
+ */
+export function readBase64Event(enc: string, maxLen: number): NostrEvent | undefined {
+  if (enc === "" || enc.length > maxLen) return undefined;
+  const b = base64Decode(enc);
+  if (b === undefined) return undefined;
+  const r = readEvent(b);
+  return r.ok ? { id: "", sig: "", ...r.event } : undefined;
 }
 
 /**

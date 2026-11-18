@@ -12,7 +12,7 @@ import { REGISTRY } from "../snp02/index.js";
 import { type Amount, type ChainRegistry, Role, TypesError, checkPayoutScript, defaultChainRegistry, hasRole, parseAmount } from "../types/index.js";
 import { Unit } from "../types/amount.js";
 import { type JsonValue, JsonObject, type Unknown, ProtoJsonError, canonicalJson, cmpCodePoints, encode, parseStrictJson, strictDecode } from "./protojson.js";
-import { endsInNumber } from "./host.js";
+import { isAuthority, isCanonicalIPv6 } from "../hostrule.js";
 import { announcementExpiration, checkRelays, isLightningAddress, KIND_NSP, type Parsed } from "./index.js";
 
 export type { Unknown } from "./protojson.js";
@@ -167,90 +167,10 @@ export function isGroupId(s: string): boolean {
  * grammar is checked byte for byte, never through a general URL parser (which accepts spellings it does not).
  */
 export function isEndpointUrl(s: string): boolean {
-  if (!s.startsWith("https://")) return false;
-  let rest = s.slice(8);
-  let host: string;
-  let port: string | undefined;
-  if (rest.startsWith("[")) {
-    const close = rest.indexOf("]");
-    if (close < 0) return false;
-    host = rest.slice(1, close);
-    rest = rest.slice(close + 1);
-    if (rest !== "") {
-      if (rest[0] !== ":") return false;
-      port = rest.slice(1);
-    }
-    if (!isCanonicalIPv6(host)) return false;
-  } else {
-    const c = rest.indexOf(":");
-    host = c < 0 ? rest : rest.slice(0, c);
-    if (c >= 0) port = rest.slice(c + 1);
-    if (!isLdhName(host) || (endsInNumber(host) && !isDottedQuad(host))) return false;
-  }
-  return port === undefined || /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
+  return s.startsWith("https://") && isAuthority(s.slice(8), false);
 }
 
-/** Four decimal octets 0–255 joined by dots, none with a leading zero: the one IPv4 spelling every stack reads alike. */
-function isDottedQuad(h: string): boolean {
-  const parts = h.split(".");
-  return parts.length === 4 && parts.every((p) => /^(?:0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255);
-}
-
-/** A lowercase LDH DNS name of A-labels, at most 253 bytes. */
-function isLdhName(h: string): boolean {
-  return h.length > 0 && h.length <= 253 && h.split(".").every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
-}
-
-/** An IPv6 address written exactly as RFC 5952 writes it: no zone, no embedded IPv4, not IPv4-mapped. */
-export function isCanonicalIPv6(h: string): boolean {
-  if (!/^[0-9a-f:]+$/.test(h)) return false;
-  const halves = h.split("::");
-  if (halves.length > 2) return false;
-  const groups = (part: string): number[] | undefined => {
-    if (part === "") return [];
-    const out: number[] = [];
-    for (const g of part.split(":")) {
-      if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
-      out.push(parseInt(g, 16));
-    }
-    return out;
-  };
-  const head = groups(halves[0]!);
-  const tail = halves.length === 2 ? groups(halves[1]!) : [];
-  if (!head || !tail) return false;
-  let all: number[];
-  if (halves.length === 2) {
-    if (head.length + tail.length > 7) return false;
-    all = [...head, ...new Array<number>(8 - head.length - tail.length).fill(0), ...tail];
-  } else {
-    if (head.length !== 8) return false;
-    all = head;
-  }
-  if (all.slice(0, 5).every((x) => x === 0) && all[5] === 0xffff) return false; // IPv4-mapped
-  return canonicalIPv6(all) === h;
-}
-
-/** RFC 5952 text of eight groups: lowercase, no leading zeros, the first longest run of two or more zero groups as `::`. */
-function canonicalIPv6(g: number[]): string {
-  let best = -1;
-  let bestLen = 1;
-  for (let i = 0; i < 8; ) {
-    if (g[i] !== 0) {
-      i++;
-      continue;
-    }
-    let j = i;
-    while (j < 8 && g[j] === 0) j++;
-    if (j - i > bestLen) {
-      best = i;
-      bestLen = j - i;
-    }
-    i = j;
-  }
-  const hex = (a: number[]) => a.map((x) => x.toString(16)).join(":");
-  if (best < 0) return hex(g);
-  return `${hex(g.slice(0, best))}::${hex(g.slice(best + bestLen))}`;
-}
+export { isCanonicalIPv6 };
 
 /** The NSP rules a version breaks outside every group, which make it invalid. */
 export type NspFailure = "content" | "nsp-tags" | "groups";

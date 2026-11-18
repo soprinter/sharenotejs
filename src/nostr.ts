@@ -5,6 +5,7 @@
  * @module
  */
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { isHostUrl } from "./hostrule.js";
 import { bytesToBigInt, fromHex, isLowerHexOf, sha256Hex, toHex, utf8Length } from "./bytes.js";
 import { JsonNumber, JsonObject, isUintLiteral, parseStrictJson } from "./json.js";
 
@@ -283,9 +284,13 @@ export function single(tags: Tag[], name: string): string | undefined {
   return found.length === 1 ? found[0]![0] : undefined;
 }
 
-/** Whether `s` is a `wss://` URL, the scheme written in lowercase as the SNPs write it. */
+/**
+ * Whether `s` is a relay URL (SNP-03 §Common rules, P3F4-11): `wss://`, a host[:port] under SNP-03 §NSP's host rule
+ * (no IPv4 shorthand, a canonical bracketed IPv6), then nothing or a path — no user info, query, fragment, whitespace
+ * or non-ASCII character. Checked byte for byte, never through a general URL parser.
+ */
 export function isWssUrl(s: string): boolean {
-  return isUrlOf(s, "wss:");
+  return isHostUrl(s, "wss", false, false);
 }
 
 /** Whether `s` is an `https` URL with no trailing slash (SNP-03 §Common rules). */

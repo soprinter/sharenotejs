@@ -6,7 +6,7 @@
  */
 import { bytesEqual, concatBytes, fromHex, isDecimal, isLowerHex, sha256Bytes, sha256Hex, toHex, u32be, utf8ToBytes } from "../bytes.js";
 import { type EventTemplate, type NostrEvent } from "../nostr.js";
-import { checkHttpAuth, decodeHttpAuth, encodeHttpAuth, httpAuthTemplate } from "../nip98.js";
+import { checkHttpAuth, encodeHttpAuth, httpAuthTemplate, readBase64Event } from "../nip98.js";
 import { type Registry, type ZBit, formatZBit, isAlgorithmId, parseRecord, parseZBit, weight } from "../snp01/index.js";
 import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
 import { hostToASCII } from "../uts46/index.js";
@@ -301,9 +301,22 @@ export interface CallerProofCheck {
   readonly registry?: Registry;
 }
 
+/** The longest `Sharenote-Auth` value a service reads (SNP-09 §Caller proof, P3F5O-6): 16 KiB, as SNP-07's authorization header. */
+export const MAX_CALLER_AUTH = 16 << 10;
+
+/**
+ * Reads a `Sharenote-Auth` value the one way every SDK reads it (SNP-01 §Reading JSON, its third bytes path; P3F5-1):
+ * canonical padded standard base64 of at most {@link MAX_CALLER_AUTH} characters, its bytes read as an event text
+ * (`readBase64Event`) — never a lenient decoder that skips line breaks, folds key case, keeps the last of two keys or
+ * reads an invalid byte as U+FFFD. `undefined` for anything else: the call fails check 9 (`caller`).
+ */
+export function readCallerAuth(value: string): NostrEvent | undefined {
+  return readBase64Event(value, MAX_CALLER_AUTH);
+}
+
 /**
  * Whether a call carries a valid caller proof for its payment (SNP-09 §Caller proof, check 9): every record parses
- * and all share one `identity`; `Sharenote-Auth` is a NIP-98 `kind:27235` event signed by it, `created_at` within the
+ * and all share one `identity`; `Sharenote-Auth`, read by {@link readCallerAuth}, is a NIP-98 `kind:27235` event signed by it, `created_at` within the
  * window of `now`, `u` the origin and request target, `method`, `payload` with a body, and exactly one `sharenote`
  * tag over the records.
  */
@@ -316,7 +329,9 @@ export function verifyCallerProof(c: CallerProofCheck): boolean {
     ids.add(toHex(p.fields.identity));
   }
   if (c.auth === undefined || ids.size !== 1) return false;
-  const auth = checkHttpAuth(decodeHttpAuth(c.auth), {
+  const ev = readCallerAuth(c.auth);
+  if (!ev) return false;
+  const auth = checkHttpAuth(ev, {
     url: c.origin + c.requestTarget,
     method: c.method,
     now: c.now,

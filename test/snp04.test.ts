@@ -143,7 +143,7 @@ describe("snp04 offers", () => {
     const full = valid(make([...base, ["pricing", "pot"], ["reward", "5", "sat"], ["method", "lightning"], ["method", "ecash"], ["closes", "1731003600"], ["target", T], ["via", "7"], ["via", "1111"], ["unknown", "x"]]));
     expect(full).toMatchObject({ closes: 1731003600, target: T, via: [7, 1111], methods: ["lightning", "ecash"], pricing: { case: "pot" } });
     expect(pays(full) && !perNote(full)).toBe(true);
-    const pn = valid(make([...base, ["pricing", "per_note", "1000", "10000", "3600", "extra"], ["method", "lightning"], ["stratum", "STRATUM+TCP://[::1]:3333", RIG], ["stratum", "stratum+ssl://10.0.0.1:65535", RIG]]));
+    const pn = valid(make([...base, ["pricing", "per_note", "1000", "10000", "3600", "extra"], ["method", "lightning"], ["stratum", "stratum+tcp://[::1]:3333", RIG], ["stratum", "stratum+ssl://10.0.0.1:65535", RIG]]));
     expect(pn.pricing).toEqual({ case: "per_note", rate: 1000n, cap: 10000n, period: 3600 });
     expect(perNote(pn)).toBe(true);
     const unknown = valid(make([...base, ["pricing", "auction", "x"], ["reward", "5", "sat"], ["method", "lightning"]]));

@@ -5,7 +5,7 @@
  * @module
  */
 import { sha256Hex } from "../bytes.js";
-import { base64Decode } from "../nip98.js";
+import { readBase64Event } from "../nip98.js";
 import { type EventTemplate, type NostrEvent, readEvent, verifyEvent } from "../nostr.js";
 import { Refusal } from "./refusal.js";
 
@@ -53,21 +53,17 @@ export const MAX_AUTH_HEADER = 16 << 10;
  * (case-sensitive), the whole at most {@link MAX_AUTH_HEADER} bytes, then canonical padded standard base64 (no line
  * break, no other alphabet), whose bytes are read as an event text ({@link readEvent}: strict UTF-8, each key once and
  * spelled exactly, the value budget) — never by a lenient decoder that folds key case, keeps the last of two keys or
- * reads an invalid byte as U+FFFD. Anything else is `undefined`: no event, so the call is auth-invalid (why bad-sig)
- * by {@link verifyAuth}.
+ * reads an invalid byte as U+FFFD ({@link readBase64Event}, the reader SNP-09's `Sharenote-Auth` shares). Anything
+ * else is `undefined`: no event, so the call is auth-invalid with why `header` by {@link verifyAuth} (P3F5-8) — the
+ * encoding is at fault, never `bad-sig`.
  */
 export function readAuthHeader(v: string): NostrEvent | undefined {
   if (!v.startsWith(AUTH_SCHEME)) return undefined;
-  const enc = v.slice(AUTH_SCHEME.length);
-  if (enc === "" || new TextEncoder().encode(v).length > MAX_AUTH_HEADER) return undefined;
-  const b = base64Decode(enc);
-  if (b === undefined) return undefined;
-  const r = readEvent(b);
-  return r.ok ? { id: "", sig: "", ...r.event } : undefined;
+  return readBase64Event(v.slice(AUTH_SCHEME.length), MAX_AUTH_HEADER - AUTH_SCHEME.length);
 }
 
 /** The `why` values of auth-invalid. */
-export type Why = "clock-skew" | "payload-mismatch" | "bad-sig" | "url" | "method";
+export type Why = "header" | "clock-skew" | "payload-mismatch" | "bad-sig" | "url" | "method";
 
 // ---------------------------------------------------------------------------------------------- replay guard
 
@@ -261,7 +257,8 @@ function lowerHex64(s: string): boolean {
 
 /**
  * Checks one call's auth event over the exact request bytes received and returns the client key, or the refusal:
- * auth-invalid (why: clock-skew, payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
+ * auth-invalid (why: header for no event — no value, or one {@link readAuthHeader} does not read — clock-skew,
+ * payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
  * in Unix ms — or rate-limited when the key holds its quota of live ids, the replay memory is nearly full for a key
  * the NSP does not serve, or full. The checks run in the reference's order; the id is recorded (for
  * {@link REPLAY_MEMORY} seconds) only once every other check passed, so a forged event never takes a place.
@@ -273,7 +270,8 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
     if (why) md.why = why;
     return { refusal: new Refusal(code, "NIP-98 auth", md) };
   };
-  if (typeof ev !== "object" || ev === null) return refuse("auth-invalid", "bad-sig");
+  // no authorization value, or one readAuthHeader does not read: why header (P3F5-8, P3F5S7-5)
+  if (typeof ev !== "object" || ev === null) return refuse("auth-invalid", "header");
   const e = ev as NostrEvent;
   const createdAt = e.created_at;
   if (a.started !== 0 && typeof createdAt === "number" && createdAt < a.started && createdAt <= 2 ** 62) return refuse("auth-replayed");

@@ -15,7 +15,7 @@ import { concatBytes } from "@noble/hashes/utils.js";
 import fc from "fast-check";
 import { getConversationKey, v2 } from "nostr-tools/nip44";
 import { describe, expect, it } from "vitest";
-import { fromHex, utf8ToBytes } from "../src/bytes.js";
+import { fromHex, toHex, utf8ToBytes } from "../src/bytes.js";
 import { base64Encode } from "../src/nip98.js";
 import { type NostrEvent, getPublicKey, makeRumor, readEvent, readPlaintext, signEvent } from "../src/nostr.js";
 import { isDomain, isLightningAddress } from "../src/snp03/index.js";
@@ -213,15 +213,16 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   it("one range over 30 periods: <paid> is its msat once, never 30 times", () => {
     const owed = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [i + 1, 100n]));
     const l = ledger(owed);
-    const spans = S.checkPayout(zap(3000n, [["settles", id(1), "3000", id(30)]]), l);
-    expect(S.paidMsat(l, spans)).toBe(3000n);
+    const po = S.checkPayout(zap(3000n, [["settles", id(1), "3000", id(30)]]), l);
+    expect(S.paidMsat(l, po.spans)).toBe(3000n);
   });
 
   it("a range 1 msat short settles none of its periods; singles and a range sum each tag once", () => {
     const l = ledger({ 1: 100n, 2: 100n, 3: 100n, 5: 7n });
-    expect(() => S.checkPayout(zap(299n, [["settles", id(1), "299", id(3)]]), l)).toThrow(S.SettlesError);
-    const spans = S.checkPayout(zap(307n, [["settles", id(5), "7"], ["settles", id(1), "300", id(3)]]), l);
-    expect(S.paidMsat(l, spans)).toBe(307n);
+    const short = S.checkPayout(zap(299n, [["settles", id(1), "299", id(3)]]), l);
+    expect([short.spans, short.refused, S.paidMsat(l, short.spans)]).toEqual([[], [{ index: 0, reason: "amount" }], 0n]);
+    const po = S.checkPayout(zap(307n, [["settles", id(5), "7"], ["settles", id(1), "300", id(3)]]), l);
+    expect(S.paidMsat(l, po.spans)).toBe(307n);
   });
 
   it("ln: the period tags' msat, each once", () => {
@@ -264,10 +265,10 @@ describe("the authorization header is read strictly, never by a lenient NIP-98 p
     ["a case-variant key", `Nostr ${base64Encode(utf8ToBytes(text.replace(/}$/, ',"Content":""}')))}`],
     ["a byte FF", `Nostr ${base64Encode(concatBytes(utf8ToBytes(text.slice(0, -1)), Uint8Array.of(0x2c, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d)))}`],
     ["created_at past 2^53", `Nostr ${base64Encode(utf8ToBytes(text.replace(/"created_at":\d+/, '"created_at":9007199254740992')))}`],
-  ])("%s: no event (auth-invalid, bad-sig)", (_n, h) => {
+  ])("%s: no event (auth-invalid, why header, P3F5-8)", (_n, h) => {
     expect(snp07.readAuthHeader(h)).toBeUndefined();
     const r = snp07.verifyAuth({ endpointUrl: H.endpoint, started: H.started, now: () => H.now }, snp07.readAuthHeader(h), H.method, fromHex(H.request));
-    expect("refusal" in r && [r.refusal.code, r.refusal.metadata.why]).toEqual(["auth-invalid", "bad-sig"]);
+    expect("refusal" in r && [r.refusal.code, r.refusal.metadata.why]).toEqual(["auth-invalid", "header"]);
   });
 
   it("the whole value is at most 16 KiB: 16 382 bytes read, 16 386 refused", () => {
@@ -389,13 +390,17 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
   const wvs = versionsOf(W.versions);
   const forged = (ev: NostrEvent) => ({ ...ev, sig: "00".repeat(64) });
 
-  it("each claim carries the receipt's state and delivered; withheld counts only over pending, not delivered", () => {
+  it("each claim carries the receipt's state and delivered; withheld or late is an accusation only over pending, not delivered, still held, seen lost (P3F5-2/3)", () => {
     const r = snp07.verifyBlockReport(wev, wvs);
-    for (const c of r.claims) expect([c.state, c.delivered, snp07.claimCounts(c)]).toEqual([snp07.State.ACCEPTED, true, false]);
-    expect(snp07.claimCounts({ claim: "withheld", state: snp07.State.PENDING, delivered: false })).toBe(true);
-    expect(snp07.claimCounts({ claim: "withheld", state: snp07.State.PENDING, delivered: true })).toBe(false);
-    expect(snp07.claimCounts({ claim: "withheld", state: snp07.State.REJECTED, delivered: false })).toBe(false);
-    for (const claim of ["late", "false-refusal"] as const) expect(snp07.claimCounts({ claim, state: snp07.State.ACCEPTED, delivered: true })).toBe(true);
+    const no = () => "no" as const;
+    for (const c of r.claims) expect([c.state, c.delivered, c.stillHeld, snp07.standing(c, no)]).toEqual([snp07.State.ACCEPTED, true, false, "not-landed"]);
+    const base = { chain: "flokicoin-regtest", block: new Uint8Array(32), stillHeld: true };
+    for (const claim of ["withheld", "late"] as const) {
+      expect(snp07.standing({ ...base, claim, state: snp07.State.PENDING, delivered: false }, no)).toBe("accusation");
+      expect(snp07.standing({ ...base, claim, state: snp07.State.PENDING, delivered: true }, no)).toBe("not-landed");
+      expect(snp07.standing({ ...base, claim, state: snp07.State.ACCEPTED, delivered: true }, no)).toBe("not-landed");
+    }
+    expect(snp07.standing({ ...base, claim: "false-refusal", state: snp07.State.REJECTED, delivered: false })).toBe("accusation");
   });
 
   it("a claim tag of 2 or 4 elements is report, before any signature", () => {
@@ -468,17 +473,19 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
       expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, [...others, ...order]), wvs))).toBe("report");
   });
 
-  it("property: counts never depend on the order a reader meets reports (P3F4S7-1, 200 shuffles)", () => {
-    const C = caseOf("reports", "an engineered orphan (accepted at tip + 1, the rival block pushed first) reported withheld, then the same block withheld over a pending, undelivered receipt: one accusation, nothing left did not land");
+  it("property: counts never depend on the order a reader meets reports (P3F4S7-1, P3F5S7-1, 200 shuffles)", () => {
+    const C = caseOf("reports", "an engineered orphan (accepted at tip + 1, the rival block pushed first) reported withheld, then the same block withheld over a pending, undelivered receipt and its later one: one accusation, nothing left did not land");
     const vs = versionsOf(C.input.versions);
+    const lv = new Map((C.input.chain_view as { chain: string; block: string; landed: snp07.Landed }[]).map((l) => [`${l.chain}/${l.block}`, l.landed]));
+    const view = (chain: string, block: Uint8Array) => lv.get(`${chain}/${toHex(block)}`) ?? "unknown";
     const reports = (C.input.events as NostrEvent[]).map((e) => snp07.verifyBlockReport(e, vs));
     const an = fixedHex(C.input.against, 32);
     fc.assert(
       fc.property(fc.shuffledSubarray(reports, { minLength: reports.length, maxLength: reports.length }), fc.array(fc.nat(reports.length - 1), { maxLength: 4 }), (order, dups) => {
         const counter = new snp07.ReportCounter();
         let added = 0;
-        for (const r of [...order, ...dups.map((i) => reports[i]!)]) added += counter.add(r);
-        expect([counter.against(an), counter.notLanded(an), added]).toEqual([C.expect.against, C.expect.not_landed, C.expect.against]);
+        for (const r of [...order, ...dups.map((i) => reports[i]!)]) added += counter.add(r, view);
+        expect([counter.against(an), counter.count(an, "not-landed"), added]).toEqual([C.expect.against, C.expect.not_landed, C.expect.against]);
       }),
       { numRuns: 200 },
     );
@@ -502,11 +509,14 @@ describe("credits: cap-range first, duplicate before the horizon, stored state a
     for (const cap of [31n * D, 400n * D]) expect(snp07.credit(acc, pay, book, 1000n, cap).credited, String(cap)).toBe(true);
   });
 
-  it("cap-range before received, received before duplicate, duplicate before payment-horizon", () => {
+  it("one refusal order (P3F5-7): cap-range, duplicate, payment-horizon, then received", () => {
     const first = snp07.credit(acc, pay, book, 1000n, 31n * D);
     const short = { ...pay, receivedMsat: 1n };
     expect(snp07.errName(snp07.credit(first.account, short, book, 1000n + 40n * D, 0n).error)).toBe("cap-range");
-    expect(snp07.errName(snp07.credit(first.account, short, book, 1000n + 40n * D, 31n * D).error)).toBe("received");
+    expect(snp07.errName(snp07.credit(first.account, short, book, 1000n + 40n * D, 31n * D).error)).toBe("duplicate");
+    const other = { ...short, hash: new Uint8Array(32).fill(3) };
+    expect(snp07.errName(snp07.credit(first.account, other, book, 1000n + 40n * D, 31n * D).error)).toBe("payment-horizon");
+    expect(snp07.errName(snp07.credit(first.account, other, book, 1000n, 31n * D).error)).toBe("received");
     // re-delivered at T0 + 36 d under a 31-d cap: past the horizon, but the hash is held: duplicate
     expect(snp07.errName(snp07.credit(first.account, pay, book, 1000n + 36n * D, 31n * D).error)).toBe("duplicate");
     expect(snp07.errName(snp07.credit(first.account, { ...pay, hash: new Uint8Array(32).fill(2) }, book, 1000n + 36n * D, 31n * D).error)).toBe("payment-horizon");

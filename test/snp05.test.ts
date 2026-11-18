@@ -262,14 +262,15 @@ describe("snp05 settles (snp05.json)", () => {
       owed: (s) => (s.pot ? BigInt(c.pot_owed || 0) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + BigInt(v as string) : sum), 0n)),
       paid: (s) => (c.paid ?? []).some((p: number) => !s.pot && p >= s.from && p <= s.to),
     };
-    let out: { ok: boolean; spans: unknown; paid_msat: string };
+    let out: { ok: boolean; spans: unknown; refused: unknown; paid_msat: string };
     try {
-      const spans = S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger);
-      // paid_msat: what the accepted payout adds to the guest's <paid>, each tag once (P3F4-7)
-      out = { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]), paid_msat: S.paidMsat(ledger, spans).toString() };
+      const po = S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger);
+      // ok: the zap-level verdict; refused: [index, reason] per tag that settles nothing; paid_msat: what the good tags
+      // add to the guest's <paid>, each tag once (P3F4-7, P3F5-4)
+      out = { ok: true, spans: po.spans.map((s) => [s.pot, s.from, s.to]), refused: po.refused.map((r) => [r.index, r.reason]), paid_msat: S.paidMsat(ledger, po.spans).toString() };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, spans: null, paid_msat: "0" };
+      out = { ok: false, spans: null, refused: null, paid_msat: "0" };
     }
     expect(out).toEqual(c.expect);
   });
@@ -283,13 +284,13 @@ describe("snp05 settles (snp05.json)", () => {
       },
       paid: (offer, start) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
     };
-    let out: { ok: boolean; periods: unknown; paid_msat: string };
+    let out: { ok: boolean; periods: unknown; refused: unknown; paid_msat: string };
     try {
-      const ps = S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger);
-      out = { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), paid_msat: S.lnPaidMsat(ps).toString() };
+      const lp = S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger);
+      out = { ok: true, periods: lp.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: lp.refused.map((r) => [r.index, r.reason]), paid_msat: S.lnPaidMsat(lp.periods).toString() };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
-      out = { ok: false, periods: null, paid_msat: "0" };
+      out = { ok: false, periods: null, refused: null, paid_msat: "0" };
     }
     expect(out).toEqual(c.expect);
   });

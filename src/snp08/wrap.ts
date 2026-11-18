@@ -88,9 +88,34 @@ function giftWrap(seal: NostrEvent, recipient: string, opts: WrapOptions, random
   return signEvent({ kind: KIND_GIFT_WRAP, created_at: past(), tags, content: encrypt(JSON.stringify(seal), getConversationKey(ephemeral, recipient), random(32)) }, ephemeral);
 }
 
-/** Seals a rumor from `senderKey` to `recipient` and gift-wraps it under a one-time key. */
+/**
+ * A rumor {@link wrap} and {@link wrapWith} refuse to send (P3R5-PAR-02): a string of it (content or a tag element)
+ * holds U+FFFD or a lone surrogate (which JSON writes as an escape no strict reader takes as text). Every reader drops
+ * such a seal or rumor (SNP-01 §Reading JSON, P3F4-10), so the sender is told now instead of the message vanishing.
+ * Go's `snp08.ErrRumorText`.
+ */
+export class RumorTextError extends TypeError {
+  constructor() {
+    super("snp08: a rumor string holds U+FFFD or a lone surrogate: every reader would drop it");
+    this.name = "RumorTextError";
+  }
+}
+
+const BAD_TEXT = /\uFFFD|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Throws {@link RumorTextError} unless every string of the template is text a reader keeps. */
+function checkRumorText(t: EventTemplate): void {
+  if (typeof t.content === "string" && BAD_TEXT.test(t.content)) throw new RumorTextError();
+  for (const tag of t.tags) for (const v of tag) if (typeof v === "string" && BAD_TEXT.test(v)) throw new RumorTextError();
+}
+
+/**
+ * Seals a rumor from `senderKey` to `recipient` and gift-wraps it under a one-time key. A rumor holding U+FFFD or a
+ * lone surrogate in any string is {@link RumorTextError}: every reader would drop it.
+ */
 export function wrap(template: EventTemplate, senderKey: Uint8Array, recipient: string, opts: WrapOptions = {}): NostrEvent {
   if (!isXOnlyHex(recipient)) throw new TypeError("recipient is not an x-only key");
+  checkRumorText(template);
   const { random, past } = pastTimes(opts);
   const rumor = makeRumor(template, getPublicKey(senderKey));
   const seal = signEvent(
@@ -100,9 +125,13 @@ export function wrap(template: EventTemplate, senderKey: Uint8Array, recipient: 
   return giftWrap(seal, recipient, opts, random, past);
 }
 
-/** {@link wrap} with a {@link Sealer}: the rumor is the sender's, sealed and signed by it. A sender's failure rejects. */
+/**
+ * {@link wrap} with a {@link Sealer}: the rumor is the sender's, sealed and signed by it. A sender's failure rejects;
+ * so does a rumor {@link wrap} refuses ({@link RumorTextError}).
+ */
 export async function wrapWith(template: EventTemplate, sender: Sealer, recipient: string, opts: WrapOptions = {}): Promise<NostrEvent> {
   if (!isXOnlyHex(recipient)) throw new TypeError("recipient is not an x-only key");
+  checkRumorText(template);
   const { random, past } = pastTimes(opts);
   const rumor = makeRumor(template, await sender.getPublicKey());
   const seal = await sender.signEvent({ kind: KIND_SEAL, created_at: past(), tags: [], content: await sender.nip44Encrypt(recipient, JSON.stringify(rumor)) });

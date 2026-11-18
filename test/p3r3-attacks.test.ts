@@ -463,7 +463,7 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
     const counter = new snp07.ReportCounter();
     // the unknown claim is not counted; the known withheld one is over an accepted, delivered answer: did not land
     expect(counter.add(r)).toBe(0);
-    expect([counter.against(r.announcer), counter.notLanded(r.announcer)]).toEqual([0, 1]);
+    expect([counter.against(r.announcer), counter.count(r.announcer, "not-landed")]).toEqual([0, 1]);
     expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "lost"], ["claim", c1, "stolen"])), wvs))).toBe("claim-version");
     expect(snp07.isUnknownVersion((() => {
       try {
@@ -497,7 +497,8 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
     expect(backs({ state: snp07.State.ACCEPTED, delivered: true })).toBe(true);
     for (const state of [snp07.State.UNSPECIFIED, snp07.State.STALE, snp07.State.REJECTED, snp07.State.MATURED, snp07.State.ORPHANED]) expect(backs({ state }), String(state)).toBe(false);
     expect(backs({ reason: "untracked" })).toBe(false);
-    expect(backs({ reason: "future-code" })).toBe(false);
+    // a reason not of v1 has no v1 receipt encoding at all (P3F5-9): nothing is signed to back a claim
+    expect(() => backs({ reason: "future-code" })).toThrow(/receipt body has no canonical encoding/);
     expect(backs({ tipHeight: 121n })).toBe(false);
     expect(backs({ height: 0n, tipHeight: U64 })).toBe(false);
     expect(backs({ height: U64, tipHeight: U64 - 1n })).toBe(true);

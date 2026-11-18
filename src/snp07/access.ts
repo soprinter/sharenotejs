@@ -265,9 +265,13 @@ function creditInputsInRange(acc: Account, p: Payment, now: bigint, capSeconds: 
  *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
  * 5. A held part is listed when worth at least one hour at e's price.
  *
- * A cap outside {@link MIN_CAP_SECONDS}…{@link MAX_CAP_SECONDS} is `cap-range`. A payment is taken once, by payment
- * hash: a hash the account holds is `duplicate`, whatever its age (P3F4-4), then a payment settled a cap or more before
- * now is `payment-horizon`, each with the account unchanged. The account keeps each hash until {@link MAX_CAP_SECONDS}
+ * The refusals come in one order, SNP-07 §Crediting's (P3F5-7): `cap-range` (a cap outside
+ * {@link MIN_CAP_SECONDS}…{@link MAX_CAP_SECONDS}), `overflow` (an input outside 0…2^64 − 1), `duplicate`,
+ * `payment-horizon`, `unmappable`, then `received`. A payment is taken once, by payment hash: a hash the account holds
+ * is `duplicate`, whatever its age (P3F4-4), then a payment settled a cap or more before now is `payment-horizon`,
+ * each with the account unchanged. A payment naming no hourly version is `unmappable` before the received amount is
+ * weighed: it is held whole at what the wallet received, at most the request's amount; a mappable one received short
+ * is `received`. The account keeps each hash until {@link MAX_CAP_SECONDS}
  * (400 d) after its settled_at — a fixed horizon, so a cap raised later never reopens a replay (P3F3-6). Received msat above the zap request's amount is the `excess`, held for refund
  * (overpaid) whatever the payment's fate — unmappable and whole holds included (unlisted when unmappable: there is no
  * price to weigh it by); below it, `received`. On `unmappable` the returned account holds the new hash and MUST be
@@ -280,31 +284,35 @@ function creditInputsInRange(acc: Account, p: Payment, now: bigint, capSeconds: 
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
   const refuse = (code: "overflow" | "cap-range" | "duplicate" | "payment-horizon" | "received"): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
   const overflow = () => refuse("overflow");
+  // the refusals, in one order (SNP-07 §Crediting, P3F5-7): cap-range, overflow, duplicate, payment-horizon,
+  // unmappable, then received
+  if (capSeconds < MIN_CAP_SECONDS || capSeconds > MAX_CAP_SECONDS) return refuse("cap-range");
   // every amount, time, carry and credit_seq of the rule — the stored state included (P3R4-MON-03) — is a uint64
   if (!creditInputsInRange(acc0, p, now, capSeconds)) return overflow();
   const received = p.receivedMsat === undefined || p.receivedMsat === 0n ? p.msat : p.receivedMsat;
-  // the refusals, in order: cap-range, received, duplicate, payment-horizon (P3F4-4, P3F4S7-4)
-  if (capSeconds < MIN_CAP_SECONDS || capSeconds > MAX_CAP_SECONDS) return refuse("cap-range");
-  if (received < p.msat) return refuse("received");
   // a hash the account holds first, whatever its age: a re-delivery past the horizon is a duplicate, never a payment
   // left for a manual credit, which would pay it twice
   const taken = acc0.payments ?? [];
   if (taken.some((r) => bytesEqual(r.hash, p.hash))) return refuse("duplicate");
   if (p.settledAt + capSeconds <= now) return refuse("payment-horizon");
+  const e = book.versions.find((v) => v.id === p.version);
+  const mappable = e !== undefined && e.hourly && e.priceMsat !== 0n;
+  if (mappable && received < p.msat) return refuse("received");
   // the hashes kept: those whose settled_at + 400 d (capSeconds ≤ MAX_CAP_SECONDS) lies ahead of now, and this payment's
   const keep = MAX_CAP_SECONDS;
   const payments = [...taken.filter((r) => !(r.settledAt + keep <= U64 && r.settledAt + keep <= now)), { hash: p.hash.slice(), settledAt: p.settledAt }];
   let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
   let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed }, payments };
-  // the excess, before the version lookup: held overpaid whatever the payment's fate
-  const x = received - p.msat;
-  const e = book.versions.find((v) => v.id === p.version);
-  if (!e || !e.hourly || e.priceMsat === 0n) {
+  // the excess, before the version lookup: held overpaid whatever the payment's fate; an unmappable payment may
+  // arrive short — never a negative excess
+  const x = received > p.msat ? received - p.msat : 0n;
+  if (!mappable) {
     return {
       credited: false,
       seconds: 0n,
       uncreditedMsat: 0n,
-      held: { reason: HeldReason.UNMAPPABLE, msat: p.msat, capSeconds: 0n, listed: false, whole: true },
+      // held whole at what the wallet received, at most the request's amount: never more than arrived (P3F5-7)
+      held: { reason: HeldReason.UNMAPPABLE, msat: received < p.msat ? received : p.msat, capSeconds: 0n, listed: false, whole: true },
       ...(x > 0n ? { excess: { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: false, whole: false } } : {}),
       account: acc,
       error: new Snp07Error("unmappable"),

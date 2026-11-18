@@ -219,22 +219,22 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
 
   it("a forged or missing payee tag never pays: another key, two tags, an empty value", () => {
     const settles = ["settles", id(1), "10"];
-    expect(snp05.checkPayout(zap([["payee", PAYEE], settles], 10n), ledger())).toHaveLength(1);
+    expect(snp05.checkPayout(zap([["payee", PAYEE], settles], 10n), ledger()).spans).toHaveLength(1);
     for (const tags of [[settles], [["payee", "ef".repeat(32)], settles], [["payee", PAYEE], ["payee", PAYEE], settles], [["payee", ""], settles], [["payee"], settles]])
       expect(() => snp05.checkPayout(zap(tags, 10n), ledger()), JSON.stringify(tags)).toThrow(snp05.PayeeError);
   });
 
-  it("a range only over final parts: one period without its final part refuses the whole range", () => {
+  it("a range only over final parts: one period without its final part refuses the whole range (tag level, P3F5-4)", () => {
     const range = zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n);
-    expect(snp05.checkPayout(range, ledger())).toEqual([{ offer: OFFER, pot: false, from: 1, to: 3 }]);
-    expect(() => snp05.checkPayout(range, ledger({ notFinal: [2] }))).toThrow(snp05.SettlesError);
-    expect(snp05.checkPayout(range, ledger({ notFinal: [4] }))).toHaveLength(1); // outside the range
+    expect(snp05.checkPayout(range, ledger())).toEqual({ spans: [{ offer: OFFER, pot: false, from: 1, to: 3 }], refused: [] });
+    expect(snp05.checkPayout(range, ledger({ notFinal: [2] }))).toEqual({ spans: [], refused: [{ index: 0, reason: "not-final" }] });
+    expect(snp05.checkPayout(range, ledger({ notFinal: [4] })).spans).toHaveLength(1); // outside the range
   });
 
   it("a replayed payout never pays a period twice, inside a range included", () => {
     const range = zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n);
-    expect(() => snp05.checkPayout(range, ledger({ paid: [3] }))).toThrow(snp05.SettlesError);
-    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n), ledger({ paid: [2] }))).toThrow(snp05.SettlesError);
+    expect(snp05.checkPayout(range, ledger({ paid: [3] }))).toEqual({ spans: [], refused: [{ index: 0, reason: "paid" }] });
+    expect(snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n), ledger({ paid: [2] }))).toEqual({ spans: [], refused: [{ index: 0, reason: "paid" }] });
   });
 
   it("settles: a 5th element is ignored; a 4th that is not an id is not in form", () => {
@@ -276,14 +276,14 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
 
   it("checkPayout: a 0-msat single tag, a range end owed nothing, or a range of one period never pays (COR-03, COR-06)", () => {
     const l = { ...ledger(), owed: (s: snp05.Span) => (s.from === s.to && (s.from === 1 || s.from === 3) ? 0n : BigInt(s.to - s.from + 1) * 10n) };
-    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "0"]], 0n), l)).toThrow(snp05.SettlesError);
-    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n), l)).toThrow(snp05.SettlesError);
-    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10", id(2)]], 10n), ledger())).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "0"]], 0n), l)).toThrow(snp05.SettlesError); // zap level
+    expect(snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n), l).refused).toEqual([{ index: 0, reason: "range-end" }]);
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10", id(2)]], 10n), ledger())).toThrow(snp05.SettlesError); // one id twice
   });
 
   it("checkPayout: only the issuer's zap request is a payout; a stranger's settles and blocks nothing (P3R2-AUD-04)", () => {
     const z = (signer: string) => zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n, signer);
-    expect(snp05.checkPayout(z(ISSUER), ledger())).toHaveLength(1);
+    expect(snp05.checkPayout(z(ISSUER), ledger()).spans).toHaveLength(1);
     for (const signer of ["", PAYEE, "ab".repeat(32), ISSUER.toUpperCase()]) expect(() => snp05.checkPayout(z(signer), ledger()), signer).toThrow(snp05.PayoutSignerError);
     expect(() => snp05.checkPayout({ amountMsat: 10n, tags: z(ISSUER).tags }, ledger())).toThrow(snp05.PayoutSignerError); // no signer read
   });
@@ -301,19 +301,21 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
       paid,
     });
     const at = (amountMsat: bigint, t: string[][]) => ({ signer: ISSUER, amountMsat, tags: t });
-    expect(snp05.checkLnGuestPayout(z, "alice@example.com", ln())).toEqual([p1, p2]);
-    expect(() => snp05.checkLnGuestPayout(z, "alice@example.com", ln((o, s) => o === OFFER && s === 3600))).toThrow(snp05.SettlesError); // replayed
+    expect(snp05.checkLnGuestPayout(z, "alice@example.com", ln())).toEqual({ periods: [p1, p2], refused: [] });
+    // replayed: the paid period is refused alone, the other still settles (P3F5-4)
+    expect(snp05.checkLnGuestPayout(z, "alice@example.com", ln((o, s) => o === OFFER && s === 3600))).toEqual({ periods: [p1], refused: [{ index: 1, reason: "paid" }] });
     expect(() => snp05.checkLnGuestPayout(z, "bob@example.com", ln())).toThrow(snp05.PayeeError); // forged payee
     expect(() => snp05.checkLnGuestPayout({ ...z, signer: PAYEE }, "alice@example.com", ln())).toThrow(snp05.PayoutSignerError); // a stranger's zap
     expect(() => snp05.checkLnGuestPayout(at(10n, tags([p1, { ...p1, msat: 5n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // one period twice
     expect(() => snp05.checkLnGuestPayout(at(5n, [...tags([p1]), ["settles", id(1), "5"]]), "alice@example.com", ln())).toThrow(snp05.SettlesError);
     expect(() => snp05.checkLnGuestPayout(at(0n, tags([{ ...p1, msat: 0n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // a zero zap
     // P3R2-MON-06: exactly the owed msat and the period's own bounds
-    expect(() => snp05.checkLnGuestPayout(at(4n, tags([{ ...p1, msat: 4n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // short
-    expect(() => snp05.checkLnGuestPayout(at(6n, tags([{ ...p1, msat: 6n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // long
-    expect(() => snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, end: 3599 }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // wrong end
-    expect(() => snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, start: 1, end: 3600 }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // not a period start
-    expect(() => snp05.checkLnGuestPayout(at(5n, tags([p1])), "alice@example.com", ln(undefined, [p2]))).toThrow(snp05.SettlesError); // not owed
+    const one = (reason: string) => ({ periods: [], refused: [{ index: 0, reason }] });
+    expect(snp05.checkLnGuestPayout(at(4n, tags([{ ...p1, msat: 4n }])), "alice@example.com", ln())).toEqual(one("amount")); // short
+    expect(snp05.checkLnGuestPayout(at(6n, tags([{ ...p1, msat: 6n }])), "alice@example.com", ln())).toEqual(one("amount")); // long
+    expect(snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, end: 3599 }])), "alice@example.com", ln())).toEqual(one("unknown")); // wrong end
+    expect(snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, start: 1, end: 3600 }])), "alice@example.com", ln())).toEqual(one("unknown")); // not a period start
+    expect(snp05.checkLnGuestPayout(at(5n, tags([p1])), "alice@example.com", ln(undefined, [p2]))).toEqual(one("unknown")); // not owed
     expect(() => snp05.lnGuestPayout("alice@example.com", [p1, { ...p2, msat: 0n }])).toThrow(snp05.SettlesError); // 0 msat is not in form
   });
 

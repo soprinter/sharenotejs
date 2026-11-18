@@ -890,8 +890,9 @@ const SNP07_SECTIONS = {
   },
   auth(i) {
     // the seen ids pre-recorded under the event's key (an event id commits to its pubkey)
-    // a header (the authorization value as sent) is read with readAuthHeader: none read is no event (bad-sig)
-    const ev = i.header ? snp07.readAuthHeader(i.header) : i.event;
+    // a header (the authorization value as sent) is read with readAuthHeader: none read is no event (why header);
+    // neither a header nor an event is no value at all (why header too)
+    const ev = i.header ? snp07.readAuthHeader(i.header) : i.event ?? undefined;
     const replay = new snp07.ReplayGuard();
     for (const id of i.seen ?? []) replay.use(ev?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
     const req = fromHex(i.request);
@@ -947,6 +948,9 @@ const SNP07_SECTIONS = {
   },
   reports(i) {
     const versions = versions07(i.versions);
+    // the reader's main-chain view: a block not listed is unknown
+    const landed = new Map((i.chain_view ?? []).map((l) => [`${l.chain}/${l.block}`, l.landed === "yes" || l.landed === "no" ? l.landed : "unknown"]));
+    const view = (chain, block) => landed.get(`${chain}/${toHex(block)}`) ?? "unknown";
     // the event as SNP-01 §Reading an event reads its JSON text
     const read = (ev) => {
       const r = nostr.readEvent(JSON.stringify(ev));
@@ -960,7 +964,7 @@ const SNP07_SECTIONS = {
           valid: true,
           why: null,
           claim_backed: true,
-          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName07(c.state), delivered: c.delivered, counts: snp07.claimCounts(c) })),
+          claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName07(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view) })),
           unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
           receipt_digest: toHex(r.receiptDigest),
           author_is_submitter: r.authorIsSubmitter,
@@ -976,10 +980,17 @@ const SNP07_SECTIONS = {
     const c = new snp07.ReportCounter();
     const counted = i.events.map((ev) => {
       const r = one(ev)[1];
-      return r ? c.add(r) : 0;
+      return r ? c.add(r, view) : 0;
     });
     const an = fixedHex(i.against, 32);
-    return { counted, against: c.against(an), not_landed: c.notLanded(an) };
+    return {
+      counted,
+      against: c.against(an),
+      not_landed: c.count(an, "not-landed"),
+      unconfirmed: c.count(an, "unconfirmed"),
+      unverified: c.count(an, "unverified"),
+      landed: c.count(an, "landed"),
+    };
   },
   order_fit(i) {
     const f = snp07.orderFit({

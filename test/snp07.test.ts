@@ -124,7 +124,7 @@ const stateName = (n: number) => {
 };
 
 /** A report's outcome as the vectors state it. */
-function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp07.VerifiedReport | undefined] {
+function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[], view?: snp07.MainChainView): [Any, snp07.VerifiedReport | undefined] {
   try {
     const r = snp07.verifyBlockReport(ev, vs);
     return [
@@ -132,8 +132,9 @@ function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp0
         valid: true,
         why: null,
         claim_backed: true,
-        // each claim with the receipt's answer for its chain and whether it counts (P3F4-3)
-        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName(c.state), delivered: c.delivered, counts: snp07.claimCounts(c) })),
+        // each claim with the receipt's answer for its chain, whether the later receipt still holds it, and its standing
+        // under the reader's chain view (P3F4-3, P3F5-2/3)
+        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim, state: stateName(c.state), delivered: c.delivered, still_held: c.stillHeld, standing: snp07.standing(c, view) })),
         unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
         receipt_digest: toHex(r.receiptDigest),
         author_is_submitter: r.authorIsSubmitter,
@@ -205,17 +206,21 @@ describe("snp07 vectors through the source", () => {
   it("reports, adjustments, order fit, zaps, refusals", () => {
     for (const c of V.reports) {
       const vs = versions(c.input.versions);
+      // the reader's main-chain view: a block not listed is unknown
+      const lv = new Map<string, snp07.Landed>((c.input.chain_view ?? []).map((l: Any) => [`${l.chain}/${l.block}`, l.landed]));
+      const view = (chain: string, block: Uint8Array) => lv.get(`${chain}/${toHex(block)}`) ?? "unknown";
       if (!c.input.events) {
-        expect(reportOutcome(c.input.event, vs)[0], c.case).toEqual(c.expect);
+        expect(reportOutcome(c.input.event, vs, view)[0], c.case).toEqual(c.expect);
         continue;
       }
       const counter = new snp07.ReportCounter();
       const counted = c.input.events.map((ev: NostrEvent) => {
-        const r = reportOutcome(ev, vs)[1];
-        return r ? counter.add(r) : 0;
+        const r = reportOutcome(ev, vs, view)[1];
+        return r ? counter.add(r, view) : 0;
       });
       const an = fixedHex(c.input.against, 32);
-      expect({ counted, against: counter.against(an), not_landed: counter.notLanded(an) }, c.case).toEqual(c.expect);
+      const n = (st: snp07.Standing) => counter.count(an, st);
+      expect({ counted, against: counter.against(an), not_landed: n("not-landed"), unconfirmed: n("unconfirmed"), unverified: n("unverified"), landed: n("landed") }, c.case).toEqual(c.expect);
     }
     for (const c of V.adjust) {
       let got: Any;
