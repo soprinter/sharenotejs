@@ -467,9 +467,28 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     a `payout_destination` announcement that `parsePay` refuses gives `null`.
   - Docs (P3R12-COR-03, UX-L03): `payoutDestination` takes the payee's current valid version only; `checkInvoice`
     points to `checkPayoutInvoice` for payouts.
+- P3 R13 (parity with go-sharenote p3/integration 88a4229 and snps e916080: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included; `fuzz-receipts.sh` go = js = py):
+  - SNP-03 (P3F13-3), **breaking**: a Pay announcement's `d` is `lightning`, exactly; any other `d` (a genesis id,
+    `Lightning`, empty) is `d`. `payFilter(identity)` asks for `#d: ["lightning"]`; `selectPayAnnouncement(identity,
+    events)` reads the lightning address only; `payTemplate` writes `d` = `lightning`.
+  - SNP-05 (P3F13-1), **breaking**: `parseZapRequest` refuses an `amount` above `MAX_ZAP_MSAT` (922337203685477580,
+    compared as a bigint); the reason is "not exactly one amount, a positive number of msat at most
+    922337203685477580". `MAX_ZAP_MSAT` is now defined in the zap module (still exported from `snp05`).
+  - SNP-08 (P3R13-UX-L03, COR-02): `checkReport` writes the report and reads it back with `parseReport` (nothing
+    skipped), checking itself only what a rumor cannot show (count below the workers, a guest's work/d/queue, an
+    owner's balance, a worker `since` that is not a number from 0, a found reason that is not a code);
+    `reportRumors` reads back every part, `created_at` included. Its refusal texts are the reader's.
+  - Docs (P3F13-2, MON-03): `no-pay-address` covers every hold at the guest's destination, only `payout-unreadable`
+    carries no flag (`Flag`, `checkPayoutInvoice`, `payoutDestination`); `payoutDestination` says a reader learns
+    the one server key of each version it holds.
+  - Parity CLI: the Pay output has no `d`, the snp03 output no `pay_lightning`.
 
 ### Removed
 
+- P3 R13: `snp03.isGenesisId`, `Pay.d`, the chain parameter of `payFilter` and `selectPayAnnouncement`; the
+  `payment-hash` receipt reason (with its tests: the judges trust `readZapReceipt`'s fields); `snp08`'s `nat` digit
+  bounds and the separate bound list of `checkReport`.
 - P3 R12: the receipt `created-at-range` reason and the "past 2^53 − 1, last by receipt id" order of `judgePayouts` /
   `judgeLnPayouts` (with their tests); `readZapReceipt`'s private `shaped()` / `signed()` (`isEventShape` +
   `verifyEvent`); the `exact()` bigint `receipt_created_at` of the parity CLI.
