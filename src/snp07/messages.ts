@@ -272,8 +272,11 @@ export interface ChainResult extends Unknown {
   block: Uint8Array;
   height: bigint;
   state: number;
+  /** A code of the reason list, never node text (BlockState.nodeText has it). */
   reason: string;
   delivered: boolean;
+  /** The NSP's tip height of this chain when the request arrived. */
+  tipHeight: bigint;
 }
 /** `BlockStatusRequest`. */
 export interface BlockStatusRequest extends Unknown {
@@ -324,7 +327,10 @@ export interface BlockReportMsg extends Unknown {
 /** `ChainHeader`. */
 export interface ChainHeader extends Unknown {
   chain: string;
+  /** 80 bytes. */
   header: Uint8Array;
+  /** An aux chain: the block's AuxPoW proof over the report's parent header. */
+  auxpow: Uint8Array;
 }
 
 const blockSubmissionDef = def("sharenote.snp07.v1.BlockSubmission", [
@@ -346,6 +352,7 @@ const chainResultDef = def("sharenote.snp07.v1.ChainResult", [
   F(4, "state", "enum", { enumNames: STATE_NAMES }),
   F(5, "reason", "string"),
   F(6, "delivered", "bool"),
+  F(7, "tip_height", "uint64"),
 ]);
 const receiptBodyDef = def("sharenote.snp07.v1.ReceiptBody", [
   F(1, "instance_id", "string"),
@@ -378,7 +385,7 @@ const blockStateDef = def("sharenote.snp07.v1.BlockState", [
   F(8, "node_text", "string"),
   F(9, "updated_at", "uint64"),
 ]);
-const chainHeaderDef = def("sharenote.snp07.v1.ChainHeader", [F(1, "chain", "string"), F(2, "header", "bytes")]);
+const chainHeaderDef = def("sharenote.snp07.v1.ChainHeader", [F(1, "chain", "string"), F(2, "header", "bytes"), F(3, "auxpow", "bytes")]);
 const blockReportDef = def("sharenote.snp07.v1.BlockReport", [
   M(1, "receipt", () => submitReceiptDef),
   M(2, "parent", () => chainHeaderDef),
@@ -524,6 +531,10 @@ export interface AdjustmentBody extends Unknown {
   creditSeq: bigint;
   reason: string;
   createdAt: bigint;
+  /** The entry's paid_until the adjustment was applied to. */
+  previousPaidUntil: bigint;
+  /** paid_until − previous_paid_until: negative for a decrease. */
+  seconds: bigint;
 }
 /** `HeldPayment`. */
 export interface HeldPayment extends Unknown {
@@ -593,6 +604,8 @@ const adjustmentBodyDef = def("sharenote.snp07.v1.AdjustmentBody", [
   F(5, "credit_seq", "uint64"),
   F(6, "reason", "string"),
   F(7, "created_at", "uint64"),
+  F(8, "previous_paid_until", "uint64"),
+  F(9, "seconds", "sint64"),
 ]);
 
 // ---------------------------------------------------------------------------------------------- handles

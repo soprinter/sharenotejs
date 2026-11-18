@@ -6,7 +6,7 @@
 import { bytesEqual, concatBytes, occurrences } from "../bytes.js";
 import { sha256d } from "../snp01/index.js";
 import { COMMITMENT_SIZE, MARKER, type TxOutput, branchRoot, commitment, compactTarget, parseCoinbase, slot as slotOf } from "../snp02/index.js";
-import { type ChainId, type ChainRegistry, blockHash, checkGroup, defaultChainRegistry } from "../types/index.js";
+import { type ChainId, type ChainRegistry, blockHash, checkGroup, defaultChainRegistry, subsidy } from "../types/index.js";
 import { CheckError, Snp07Error } from "./errors.js";
 import { MergeScheme } from "./messages.js";
 import { MAX_AUX_TREE_HEIGHT, type Template, type AuxTree, type AuxCommit, assembleCoinbase, commitAt, extraAt, reopens } from "./template.js";
@@ -31,6 +31,30 @@ export interface VersionTerms {
 /** The tip rule of SNP-07 §Chain events for one chain: whether a template whose prev_block is `prev` may be mined. */
 export interface TipView {
   mineable(chain: ChainId, prev: Uint8Array): boolean;
+  /**
+   * The height a template whose prev_block for `chain` is `prev` must carry — the viewed tip's height + 1 — or
+   * `undefined` when the view cannot tell (TipTracker implements it). A view that has it makes check 7 compare the
+   * template's heights, which the subsidy floor of check 4 reads.
+   */
+  nextHeight?(chain: ChainId, prev: Uint8Array): bigint | undefined;
+}
+
+/**
+ * How many bytes the NSP may add to the parent coinbase's first input script besides the height push, the
+ * commitment and the extra-nonce (SNP-07 client check 1): too few to commit to another chain's block.
+ */
+export const MAX_COINBASE_FREE = 16;
+
+/**
+ * The length of a script's first push when it can be a BIP34 height (OP_0, OP_1…OP_16, or a push of 1 to 8 bytes):
+ * the bytes check 1 does not count as the NSP's own. 0 for any other first opcode.
+ */
+export function heightPushLen(script: Uint8Array): number {
+  if (script.length === 0) return 0;
+  const op = script[0]!;
+  if (op === 0x00 || (op >= 0x51 && op <= 0x60)) return 1;
+  if (op >= 0x01 && op <= 0x08 && script.length > op) return 1 + op;
+  return 0;
 }
 
 /** What a client checks every template of a stream against. */
@@ -80,6 +104,8 @@ export function check(t: Template, terms: Terms): VersionTerms {
   const ea = extraAt(t);
   if (ca < start || ca + COMMITMENT_SIZE > end) fail(1, "commit-place");
   if (ea < start || ea + t.extranonceSize > end) fail(1, "extranonce-place");
+  const first = parsed.inputs[0]!.script;
+  if (first.length - heightPushLen(first) - COMMITMENT_SIZE - t.extranonceSize > MAX_COINBASE_FREE) fail(1, "script-sig");
   const auxOuts: (readonly TxOutput[])[] = [];
   for (const a of t.aux) {
     const p = parseCoinbase(a.coinbase);
@@ -129,9 +155,13 @@ export function check(t: Template, terms: Terms): VersionTerms {
   }
 
   // 4. Outputs.
+  const rule = (c: ChainId, height: bigint, payout: Uint8Array, fee: ChainFee, parent: boolean): OutputRule => {
+    const rc = reg.lookup(c);
+    return { payout, fee, parent, segwit: !!rc && rc.addresses.segwitHrp !== "", floor: (rc && subsidy(rc, height)) ?? 0n };
+  };
   try {
-    checkOutputs(parsed.outputs, payout, parentFee, true);
-    t.aux.forEach((a, i) => checkOutputs(auxOuts[i]!, terms.payouts.get(a.chain)!, fees[i]!, false));
+    checkOutputs(parsed.outputs, rule(t.chain, t.height, payout, parentFee, true));
+    t.aux.forEach((a, i) => checkOutputs(auxOuts[i]!, rule(a.chain, a.height, terms.payouts.get(a.chain)!, fees[i]!, false)));
   } catch (e) {
     throw new CheckError(4, e as Error);
   }
@@ -151,10 +181,16 @@ export function check(t: Template, terms: Terms): VersionTerms {
   }
   if ((t.versionMask & ~groupMask) >>> 0 !== 0) fail(6, "mask");
 
-  // 7. Tip.
-  if (terms.tips) {
-    if (!terms.tips.mineable(t.chain, t.prevBlock)) fail(7, "stale", t.chain);
-    for (const a of t.aux) if (!terms.tips.mineable(a.chain, a.header.subarray(4, 36))) fail(7, "stale", a.chain);
+  // 7. Tip, and the height on the viewed tip.
+  const tips = terms.tips;
+  if (tips) {
+    const tipCheck = (c: ChainId, prev: Uint8Array, height: bigint) => {
+      if (!tips.mineable(c, prev)) fail(7, "stale", c);
+      const want = tips.nextHeight?.(c, prev);
+      if (want !== undefined && want !== height) fail(7, "height", c);
+    };
+    tipCheck(t.chain, t.prevBlock, t.height);
+    for (const a of t.aux) tipCheck(a.chain, a.header.subarray(4, 36), a.height);
   }
   return v;
 }
@@ -235,11 +271,35 @@ export function feeOf(v: bigint, ppm: number): bigint {
 }
 
 /**
- * A coinbase's outputs against SNP-07 §Outputs: with V their sum and f = feeOf(V, ppm), the first pays `payout`
- * V − f′, the second pays the fee script f′ only when f′ > 0, and every later one is worth zero; f′ = f, or on the
- * parent f − 1 as well. Throws an {@link Snp07Error}.
+ * What one coinbase's outputs are checked against (SNP-07 §Outputs): the client's payout script, the version's fee
+ * for the chain, whether it is the parent (the one-unit shift allowed), whether the chain has segwit (one zero-value
+ * witness commitment allowed) and the floor of V — the chain's block subsidy at the template's height when the
+ * registry computes it there, else 0.
  */
-export function checkOutputs(outs: readonly TxOutput[], payout: Uint8Array, fee: ChainFee, parent: boolean): void {
+export interface OutputRule {
+  readonly payout: Uint8Array;
+  readonly fee: ChainFee;
+  readonly parent: boolean;
+  readonly segwit?: boolean;
+  readonly floor?: bigint;
+}
+
+/** Opens a segwit coinbase's witness commitment script (BIP141): OP_RETURN, a 36-byte push, the tag aa21a9ed. */
+export const WITNESS_COMMITMENT_PREFIX = Uint8Array.of(0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed);
+
+/** Whether `script` is a witness commitment: {@link WITNESS_COMMITMENT_PREFIX} and a 32-byte hash, 38 bytes in all. */
+export function isWitnessCommitment(script: Uint8Array): boolean {
+  return script.length === 38 && bytesEqual(script.subarray(0, 6), WITNESS_COMMITMENT_PREFIX);
+}
+
+/**
+ * A coinbase's outputs against SNP-07 §Outputs: with V their sum (at least `r.floor`) and f = feeOf(V, ppm), the
+ * first pays `r.payout` V − f′, the second pays the fee script f′ only when f′ > 0, and after them comes at most one
+ * more output, worth zero: the witness commitment, on a segwit chain only; f′ = f, or on the parent f − 1 as well.
+ * Throws an {@link Snp07Error}.
+ */
+export function checkOutputs(outs: readonly TxOutput[], r: OutputRule): void {
+  const { payout, fee, parent } = r;
   if (fee.ppm > 1_000_000) throw new Snp07Error("fee-terms");
   if (outs.length === 0) throw new Snp07Error("no-outputs");
   let v = 0n;
@@ -247,6 +307,7 @@ export function checkOutputs(outs: readonly TxOutput[], payout: Uint8Array, fee:
     v += o.value;
     if (v > U64) throw new Snp07Error("value");
   }
+  if (v < (r.floor ?? 0n)) throw new Snp07Error("under-claimed");
   const f = feeOf(v, fee.ppm);
   let fp = 0n;
   let rest = 1;
@@ -257,5 +318,7 @@ export function checkOutputs(outs: readonly TxOutput[], payout: Uint8Array, fee:
   if (fp !== f && (!parent || f === 0n || fp !== f - 1n)) throw new Snp07Error("fee");
   if (fp > 0n && !bytesEqual(outs[1]!.script, fee.script)) throw new Snp07Error("fee-script");
   if (!bytesEqual(outs[0]!.script, payout) || outs[0]!.value !== v - fp) throw new Snp07Error("payee");
-  for (const o of outs.slice(rest)) if (o.value !== 0n) throw new Snp07Error("extra-output");
+  const extra = outs.slice(rest);
+  for (const o of extra) if (o.value !== 0n) throw new Snp07Error("extra-output");
+  if (extra.length > 1 || (extra.length === 1 && (!r.segwit || !isWitnessCommitment(extra[0]!.script)))) throw new Snp07Error("zero-output");
 }

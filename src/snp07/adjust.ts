@@ -18,17 +18,30 @@ export const ADJUST_URL_PREFIX = "snp07-adjust:";
 
 /**
  * The canonical AdjustmentBody an adjustment event signs: its Prepaid carries only announcement, paid_until and
- * next, and nothing anywhere is an unknown field (`adjust-body` otherwise).
+ * next, and nothing anywhere is an unknown field; previous_paid_until is the paid_until the adjustment was computed
+ * on and seconds the signed change, paid_until − previous_paid_until — negative for a decrease, non-zero for a
+ * transfer (each side of it) — so the body proves by how much the time moved, not only where it ended
+ * (`adjust-body` otherwise).
  */
 export function adjustmentBytes(b: AdjustmentBody): Uint8Array {
   const p = b.entitlement?.case === "prepaid" ? b.entitlement.value : undefined;
   if (!p || p.graceUntil !== 0n || p.creditSeq !== 0n || p.credits.length !== 0 || p.held.length !== 0 || p.carry !== 0n) throw new Snp07Error("adjust-body");
+  if (!deltaFits(p.paidUntil, b.previousPaidUntil, b.seconds, b.reason)) throw new Snp07Error("adjust-body", "seconds is not paid_until − previous_paid_until, or its sign does not fit the reason");
   try {
     return pb.AdjustmentBody.canonical(b);
   } catch (e) {
     if (e instanceof UnknownFieldsError) throw new Snp07Error("adjust-body");
     throw e;
   }
+}
+
+/** Whether seconds = until − prev exactly (as int64, no wrap) and its sign fits reason. */
+export function deltaFits(until: bigint, prev: bigint, seconds: bigint, reason: string): boolean {
+  const d = until - prev;
+  if (d > (1n << 63n) - 1n || d < -(1n << 63n) || d !== seconds) return false;
+  if (reason === "decrease") return seconds < 0n;
+  if (reason === "transfer") return seconds !== 0n;
+  return true;
 }
 
 /** The unsigned kind:27235 event of an adjustment: u = snp07-adjust:<announcer>, POST, payload = SHA-256 of the body. */
