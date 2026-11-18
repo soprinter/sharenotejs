@@ -176,6 +176,13 @@ async function outcome(c) {
       const o = snp04.parseOptions(c.password ?? "", c.known ?? []);
       return o ? { error: null, options: o.map((x) => [x.key, x.value, x.critical]) } : { error: snp04.CODE_BAD_OPTION, options: null };
     }
+    case "rig_auth": {
+      // a rig-name connection on a server that takes rig names (it knows the option rig) with rig secret rig_secret:
+      // the mining.authorize error message, or null when it connects
+      const o = snp04.parseOptions(c.password ?? "", [snp04.OPTION_RIG]);
+      const refusal = o === undefined ? { code: snp04.CODE_BAD_OPTION } : snp04.checkRig(o, c.rig_secret ?? "");
+      return { error: refusal === undefined ? null : snp04.authorizeError(refusal)[1] };
+    }
     case "answer": {
       const a = answer(mustOffer(c.offer), c.record, c.via_event ? ev(c.via_event) : undefined);
       return { answers: a.answers, fails: a.fails };

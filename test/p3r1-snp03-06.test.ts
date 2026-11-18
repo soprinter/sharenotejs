@@ -142,7 +142,10 @@ describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
 
   it("whitespace at either end (a paste) is its own refusal, inner space is not", () => {
     for (const s of [" alice@example.com", "alice@example.com ", "alice@example.com ", "　rig", "rig "]) expect(why(s), JSON.stringify(s)).toBe("whitespace");
-    expect(why("alice@example.com\t")).toBe("forbidden-char"); // a control is refused first
+    // P3R2-UX-L01: a pasted newline, tab, CR, VT, FF or NEL is whitespace (checked before forbidden-char)
+    for (const s of ["alice@example.com\t", "alice@example.com\n", "\talice", "rig\r", "\u000brig", "rig\u000c", "\u0085rig", "rig\r\n"]) expect(why(s), JSON.stringify(s)).toBe("whitespace");
+    // U+001C–U+001F are no White_Space (Python's str.isspace takes them): forbidden-char, as any other control
+    for (const s of ["rig\u001c", "\u001frig", "a\nb", "\u200erig"]) expect(why(s), JSON.stringify(s)).toBe("forbidden-char");
     expect(why("rig﻿")).toBe("rig-name"); // U+FEFF is not white space here
   });
 
@@ -154,9 +157,18 @@ describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
 
   it("the rig secret: exactly the critical !rig option, equal in full; replayed with another value, non-critical or a prefix refused", () => {
     const opts = (pw: string) => snp04.parseOptions(pw, [snp04.OPTION_RIG]) ?? [];
-    expect(snp04.checkRig(opts("x,!rig=s3cret"), "s3cret")).toBe(true);
-    for (const pw of ["x", "!rig=wrong", "rig=s3cret", "!rig=", "!rig=s3cre", "!rig=s3cret0", "!rig=S3CRET"]) expect(snp04.checkRig(opts(pw), "s3cret"), pw).toBe(false);
-    expect(snp04.checkRig(opts("!rig="), "")).toBe(false); // no configured secret accepts nothing
+    const AUTH = { code: "rig-auth" };
+    const PLAIN = { code: "rig-auth", why: "not-critical" };
+    expect(snp04.checkRig(opts("x,!rig=s3cret"), "s3cret")).toBeUndefined();
+    for (const pw of ["x", "!rig=wrong", "!rig=", "!rig=s3cre", "!rig=s3cret0", "!rig=S3CRET"]) expect(snp04.checkRig(opts(pw), "s3cret"), pw).toEqual(AUTH);
+    // P3R2-UX-L02: written without "!", refused distinctly whatever the value (never compared: it tells nothing of it)
+    for (const pw of ["rig=s3cret", "rig=wrong", "rig="]) expect(snp04.checkRig(opts(pw), "s3cret"), pw).toEqual(PLAIN);
+    // the first critical rig decides: a guess after a wrong one, or a plain one beside a wrong critical one, never helps
+    expect(snp04.checkRig(opts("!rig=wrong,!rig=s3cret"), "s3cret")).toEqual(AUTH);
+    expect(snp04.checkRig(opts("!rig=wrong,rig=s3cret"), "s3cret")).toEqual(AUTH);
+    expect(snp04.checkRig(opts("rig=s3cret,!rig=wrong"), "s3cret")).toEqual(AUTH);
+    expect(snp04.checkRig(opts("rig=x,!rig=s3cret"), "s3cret")).toBeUndefined();
+    expect(snp04.checkRig(opts("!rig="), "")).toEqual(AUTH); // no configured secret accepts nothing
     expect(snp04.parseOptions("!rig=s3cret", [])).toBeUndefined(); // a server without rig names: bad-option
   });
 
@@ -164,6 +176,10 @@ describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
     expect(snp04.authorizeError({ code: "bad-username", why: "key" })).toEqual([24, "bad-username: key", null]);
     expect(snp04.authorizeError({ code: "rig-auth" })).toEqual([24, "rig-auth", null]);
     expect(snp04.authorizeError({ code: "nip05-unresolved" })).toEqual([24, "nip05-unresolved", null]);
+    expect(snp04.authorizeError({ code: "rig-auth", why: "not-critical" })).toEqual([24, "rig-auth: not-critical", null]);
+    expect(snp04.authorizeError({ code: "bad-username" })).toEqual([24, "bad-username", null]);
+    // P3R2-UX-L07: what the server cannot name is internal, never a bad username
+    for (const e of [new Error("resolver: timeout"), undefined, null, "x", { code: "bogus" }, { code: "bad-username-ish" }]) expect(snp04.authorizeError(e), String(e)).toEqual([24, "internal", null]);
   });
 
   it("potMsat converts only sat and msat, exactly those names; pays() refuses a pot in any other unit", () => {
