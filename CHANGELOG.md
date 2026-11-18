@@ -342,9 +342,34 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
       `payload` (else why `shape`); the payload is compared byte for byte, never case-folded (`payload-mismatch`);
       the time window compares whole seconds (`Math.floor(now)`, P3R7-ATT-07).
     - `checkBlock` (P3R7-COR-06): step 2 (`templateAdmits`) before step 3's sizes, as the wire path.
+- P3 R8 (parity with go-sharenote p3/integration 2c5f3ce and snps b069b70: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-05 (P3F8-1, P3F8P-1…4), **breaking**: the issuer's books are its own wallet —
+    `planSettles(due, sent, ledger)` and the new `planLnPeriods(due, sent, guest, lnLedger)` take `Sent` (the zap
+    request, `paymentHash`, `state` `pending` / `settled` / `failed`, `settledAt`): settled payments judged in wallet
+    order (`settledAt`, then the hash), the spans of tags refused `already-paid` and every span a pending payment
+    names kept out, order-free refusals and failed payments owed again; `SentError` for books that are not a
+    wallet's. Vector kind `plan_ln_periods`; `plan_settles` inputs `sent` and the ledger.
+  - SNP-05 (P3F8-2, P3F8-3, P3F8P-5…7, P3R8-PAR-01), **breaking**: `PaidZap` gains `paymentHash` and
+    `receiptPubkey`, `PayoutZap` gains `payee` (the request's `p`); a payment counts only by its one counting
+    receipt — else `ReceiptError` `created-at-range` (a safe integer only: a `bigint` or a rounded `number` past
+    2^53 − 1 is never compared), `payment-hash`, `receipt-signer`, `receipt-duplicate` — and is not judged; those
+    past the bound come last, by receipt id. Verdict field `receipt`.
+  - SNP-03 (P3F8-5): a version listing one `receipt_pubkey` at two endpoint urls has no usable group
+    (`receipt-key-shared`, after `no-endpoint`).
+  - SNP-03 (P3F8-4, P3R8-ATT-02, COR-08): `payerFetch` bounds the whole fetch by `timeoutMs` (one timer, the body
+    and every redirect included, as Go's `Client.Timeout`) and each answer by `maxBytes`; it follows only 301, 302,
+    303, 307 and 308 (`PAYER_REDIRECT_STATUSES`), the 5th redirect followed and the 6th refused, each hop of a loop
+    counted.
+  - SNP-07 (P3F8-6): client check 1 takes a coinbase lock time below its height (the template's, or the AuxCommit's)
+    and below `MAX_HEIGHT_LOCK` (500 000 000) instead of 0 (BIP54); the `coinbase-shape` text follows. Auth docs:
+    `payload` always required, compared last, the body hashed once (P3R8-COR-06, LAT-01); `later_receipt` matched by
+    `receipt_pubkey` only (P3R8-EXT-03).
 
 ### Removed
 
+- P3 R8: the owed-only `planSettles(owed)` (now the internal planner behind `planSettles(due, sent, ledger)`); the
+  lock-time-0 coinbase rule and its two vectors; following 300, 304 and 305 redirects.
 - P3 R7: `snp05.zapBefore` and the zap-request judging order (replaced by `paidBefore` over `PaidZap`); the repeated
   `%HH` decoding of `isSecretDestination`; the `instance_id` match of `later_receipt`; the duplicate `ReceiptRef` /
   `Span` declarations.
