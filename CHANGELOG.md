@@ -26,7 +26,7 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   `partAmounts`, `lnGuestPay`, `parseUsername`, `parseOptions`.
 - `snp05`: per_note parts (`partTemplate`, `auditPeriod`, part equivocation), zaps (`canonicalZapRequest`,
   `descriptionHash`, `parseZapRequest`, `checkInvoice`, `received`, `zapRelays`, `payoutDestination`), settles
-  (`parseSettles`, `planSettles`, `checkPayout`).
+  (`parseSettles`, `planSettles`, `judgePayouts`, `judgeLnPayouts`).
 - `snp06`: quotes in msat, `whereToPay`, `orderZap`, `OrderBook.payment` (taken, or held for refund) and `refunded`.
 - `snp08.parseReport(rumor, scope)`: a report read as an owner (`work`, `queue`, its own running ask's `d`) or a
   guest (no work, d or queue; `balance` tags in sharenote.types.v1 units `lightning-msat` / `chain-sat` /
@@ -273,9 +273,47 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   - SNP-08 (P3R5-PAR-02): `wrap` / `wrapWith` refuse a rumor holding U+FFFD or a lone surrogate
     (`RumorTextError`).
   - SNP-04 (P3R5-UX-L02): `POOL_USERNAME_HELP` beside `NIP05_ROOT_HELP`, both SNP-04's text word for word (tested).
+- P3 R6 (parity with go-sharenote p3/integration 296dad4 and snps 6b96b3b: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-05 (P3F6-4, P3F6O-1…3/9), **breaking**: payouts are judged as one pure function — `judgePayouts(zaps,
+    ledger)` / `judgeLnPayouts(zaps, guest, ledger)` judge every zap in the order (`created_at`, id) (`zapBefore`)
+    and return one `PayoutVerdict` / `LnPayoutVerdict` per zap (`error` the zap-level refusal, else `spans` /
+    `periods` and `refused`; `paidMsat`). A single tag names a period only through its final part (a non-final part
+    is `not-final`, never "named twice", never cut out of a range); a range end whose period a single tag names makes
+    the zap invalid; `not-final` before `range-end`. `ZapRequest.id` (set by `parseZapRequest`). Vector kinds
+    `judge_payouts`, `judge_ln_payouts`.
+  - SNP-03 (P3F6-2, P3F6O-5…7): an LNURL host is a DNS name (`isDomain`: no IP literal, no `localhost`, no `a.0x`;
+    amends P3F5O-4); `secret=` refused also behind repeated `%HH` escapes (`isSecretDestination`); LNURL data ASCII
+    only (`decodeLnurl`, PAR-04). `publicAddr` / `parseIpAddr`: a payer dials only public addresses, after DNS
+    resolution. Vector kind `public_addr`.
+  - SNP-09 (P3F6-1): the caller proof has exactly one `u` and one `method` tag and at most one `payload` (exactly one
+    with a body; the empty body's hash without one), each of two elements, compared byte for byte, checked before the
+    NIP-98 checks.
+  - SNP-07:
+    - Reports (P3F6-3, P3F6S7-1…4), **breaking**: `judge(reports, view)` — pure, re-run whenever the view changes —
+      gives one `JudgedBlock` per (announcer, chain, block) (strongest standing, evidence by lowest receipt digest,
+      then claim value; its `text`); `against` / `countStanding` on the `Judgement`. `STANDING_TEXT` is SNP-07's one
+      standing-text table (`unconfirmed`: "pending once, not confirmed by a second receipt"); `standingText` reads the
+      receipt's answer (`accepted` vs said delivered). `willCount(ev, versions, reg, view)` = `verifyBlockReport` +
+      `judge` (an invalid report throws). `late` is backed exactly like `withheld`; `later_receipt` must have the
+      same `instance_id` and `receipt_pubkey`; `MAX_REPORT_BRANCH` 30 (COR-06).
+    - Auth (P3F6-6): a readable event of another kind, or without exactly one `u` and one `method` tag each with a
+      value, is auth-invalid why `shape`, before the signature.
+    - Step 2 on the wire (P3F6-5): `readSubmissionHead` (step 1 returning template id, group, token, announcement
+      and the AuxCommit count; views, no parse), `templateAdmits`, and `readSubmission(raw, admit)` running step 2
+      before decoding; more AuxCommits than the template is `block-malformed`, never signed (also in `checkBlock`).
+    - Receipt reasons (P3F6-7), **breaking**: `REASON_CODES` becomes `reasonCodes()`, a copy of the display list;
+      a v1 receipt is checked against a separate frozen, unexported list and the literal states 0–6.
+    - Credits (P3R6-MON-04): a version priced outside 0…2^64 − 1 is `overflow` before `duplicate`.
+  - SNP-08 (P3R6-PAR-03): the `Sealer.nip44Decrypt` doc says any U+FFFD makes the rumor malformed.
+  - `.gitignore` ignores `node_modules` as a file or symlink too (P3R6-PAR-07).
 
 ### Removed
 
+- P3 R6: `snp05.checkPayout`, `checkLnGuestPayout`, `paidMsat`, `lnPaidMsat`, `Payout`, `LnPayout` and the
+  ledgers' `paid` (replaced by `judgePayouts` / `judgeLnPayouts`); `snp07.ReportCounter` (replaced by `judge`);
+  `snp07.REASON_CODES` (replaced by `reasonCodes()`); vector kinds `check_payout`, `ln_payout` and the report
+  field `counted`.
 - The SNP-05 destination request DM and every BOLT11 parser (`hrpAmountMsat`, `invoiceHrp`, `invoiceMsat`,
   `invoiceExpiry`, `checkInvoiceAnswer`, …).
 - `snp08.reportTemplates`, the one-argument `parseReport`, `WorkerLine` and `ReportSchedule` (replaced by
