@@ -1,6 +1,6 @@
 // go-sharenote scripts/parity/extra.json (copied byte for byte into test/fixtures/parity at go-sharenote p3/integration
-// 7b6e673; unchanged at 0e1d8b8) and the Go reference CLI's canonical output over it (extra.go.json, `go run ./cmd/sharenote-vectors
-// extra.json` at 0e1d8b8, P3 R2; both SHA-256s in MANIFEST): this SDK's parity CLI prints exactly the same bytes, so the
+// 7b6e673; unchanged at 0e1d8b8 and 77fae94) and the Go reference CLI's canonical output over it (extra.go.json, `go run
+// ./cmd/sharenote-vectors extra.json` at 0e1d8b8, P3 R2, byte-identical at 77fae94, P3 R3; both SHA-256s in MANIFEST): this SDK's parity CLI prints exactly the same bytes, so the
 // cross-SDK run's extra.json check holds even where go-sharenote is not checked out.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";

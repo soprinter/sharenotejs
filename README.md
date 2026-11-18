@@ -32,6 +32,11 @@ One namespace per SNP:
 Shared: `bytes` (strict hex, integers), `nostr` (NIP-01 ids, BIP-340 signing/verification, x-only keys), `nip98`
 (HTTP Auth).
 
+Events from a relay or any other wire are read from their text with `nostr.readEvent` (SNP-01 §Reading an event:
+exact keys once, integer literals, strict UTF-8, at most 65 536 values) before any typed reader sees them: a lenient
+decoder (`JSON.parse`, which keeps the last of two keys) can read one text as another event than the other SDKs.
+`verifyEvent` refuses objects no strict text gives (a key outside the seven, kind past 65535, a lone surrogate).
+
 ## Examples
 
 Verify a note and value it exactly:

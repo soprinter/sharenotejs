@@ -171,6 +171,34 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     `payment-horizon`, `received`, `excess` OVERPAID), a version price past 2^64 − 1 refused `overflow`;
     `ReplayGuard` (per-key quota, priority reserve, time buckets, 150 s).
   - SNP-08: a created-at-range refusal names no rumor (no `e`); `found` reason; flag `period-open`.
+- P3 R3 (parity with go-sharenote p3/integration 77fae94 and snps 04a8d98: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-01 (P3F3-4, P3F3-7): `readEvent` and `parseStrictJson` take bytes too, read as UTF-8 strictly — invalid
+    UTF-8 is `malformed`, never U+FFFD (`json.decodeUtf8`, a BOM kept); at most 65 536 JSON values per text
+    (`MAX_VALUES`). `verifyEvent` / `isEventShape` hold what a strict text holds: own keys only the seven, kind
+    0…65535, created_at 0…2^53 − 1, strings valid Unicode (no lone surrogate). Gift wraps decrypt NIP-44 to bytes
+    (`nip44.ts` `decryptBytes`; nostr-tools' `decrypt` replaces bad bytes), `Sealer.nip44DecryptBytes` used when
+    present; protobuf strings and NIP-98 tokens keep a leading U+FEFF. Vector kinds `event_hex`, `event_verify`.
+  - SNP-03 (P3F3-5): an endpoint host whose last label is all digits or `0x` + hex must be a dotted quad; `xn--`
+    labels LDH only.
+  - SNP-04 (P3F3-8): `bad-username` why `pool-username` for a `user.worker` or a coin address (base58check, bech32 /
+    bech32m by checksum: `looksLikePoolUsername`); rig names lose `.`.
+  - SNP-06 (P3F3-3, P3F3-6): outcome `no-order` (no `e`, an empty one, two) held whole, `heldFor("")`; the hash is
+    looked up first; `paid` is private (`#paid`, only `payment` pays an order); payment hashes indexed by order;
+    `pubkey` getter; a negative `maxMsat` throws `NegativeLimitError`.
+  - SNP-07 (P3F3-1, -2, -6, -8, -9): `ReceiptBody.submission_digest` (12), `CheckedTemplate` (was `TemplateParent`,
+    + `slot`, `aux_branch`, `aux`), `BlockReport.submission` (was `coinbase`); `checkedTemplateOf`,
+    `submissionDigestOf`, `refusalDisproved` (the whole block check re-run on the bound bytes; `parentPasses` and the
+    AuxPoW-only disproof are gone); `Submitted.submissionDigest`; withheld backed only by pending / accepted, no
+    reason, at tip + 1; claims of a newer version listed in `VerifiedReport.unknown` (`ClaimVersionReport` when all
+    are); a submission past 64 KiB refused before the signatures; `ReportError.why` and `errorCode` give every
+    SNP-07 §Error codes code (new `version-field`, `checked-template`, `claim-version`, `report-claim`, `key-quota`,
+    `nearly-full`, `adjust-mismatch`, `adjust-delta`; `version-mask`, `aux-root-marker`, `extranonce-marker`,
+    `bits-target`, `event-shape` now named); `commit-place` / `extranonce-place` inside the BIP34 push;
+    `parseFeatures` reads the first 32 raw elements; credits keep hashes `max(400 d, cap)` and hold an unmappable
+    payment's excess overpaid.
+  - SNP-08: a status tag without its value (`d`, `e`, `state`, `g`, `z`, `queue`, `rate`, `reason`, `progress` short
+    of two) is malformed; vector kind `ask_status`.
 
 ### Removed
 
