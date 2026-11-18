@@ -145,9 +145,14 @@ const EVENT_KEYS = new Set(["id", "pubkey", "created_at", "kind", "tags", "conte
  * sign, fraction, exponent or leading zero), `kind` at most 65535; `tags` an array of arrays of strings (an empty tag
  * `[]` included); `content` a string; `pubkey` 64, `id` 64 and `sig` 128 lowercase hex. Anything else is
  * `malformed`; a text that passes every rule with `created_at` above 2^53 − 1 (up to and past 2^64) is
- * `created-at-range`, decided from the literal. `JSON.parse` would see neither a duplicate key nor `1.0`.
+ * `created-at-range`, decided from the literal. `JSON.parse` would see neither a duplicate key nor `1.0`. The text
+ * holds at most 65 536 JSON values; given as bytes (a NIP-44 plaintext, a file), it must be valid UTF-8 — never read
+ * with U+FFFD in place of bad bytes (P3F3-4).
+ *
+ * Every typed reader of the SDK takes an event object: an event from a relay or any other wire is read here first,
+ * from its text, never taken from a lenient decoder (`JSON.parse` keeps the last of two keys).
  */
-export function readEvent(text: string): ReadOutcome {
+export function readEvent(text: string | Uint8Array): ReadOutcome {
   const malformed = { ok: false as const, error: MALFORMED };
   let o: unknown;
   try {
@@ -189,21 +194,35 @@ export function readEvent(text: string): ReadOutcome {
   return { ok: true, event };
 }
 
+const LONE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+/** A string a strict text read could give: valid Unicode, so valid UTF-8 (no unpaired surrogate). */
+const isText = (x: unknown): x is string => typeof x === "string" && !LONE.test(x);
+
 /**
- * Whether `e` has the NIP-01 field types (kind, created_at, tags, content, pubkey, id): `tags` an array of arrays of
- * strings, an empty tag `[]` included (SNP-01 §Reading an event: it is hashed and matches no name).
+ * Whether `e` is an event object a strict text read (SNP-01 §Reading an event) could give (P3F3-4): a plain object
+ * whose own keys are only `id`, `pubkey`, `created_at`, `kind`, `tags`, `content` and `sig` (a case variant, `relay`
+ * or any other key refuses it); `kind` an integer 0…65535; `created_at` an integer 0…2^53 − 1; `content`, `pubkey`
+ * and `id` strings, `sig` a string when present; `tags` an array of arrays of strings, an empty tag `[]` included
+ * (it is hashed and matches no name); every string valid Unicode (an unpaired surrogate is not UTF-8). The hex forms
+ * are checked by {@link verifyEvent}.
  */
 export function isEventShape(e: unknown): boolean {
-  if (typeof e !== "object" || e === null) return false;
+  if (typeof e !== "object" || e === null || Array.isArray(e)) return false;
+  for (const k of Object.keys(e)) if (!EVENT_KEYS.has(k)) return false;
+  if (Object.getOwnPropertySymbols(e).length > 0) return false;
   const ev = e as Record<string, unknown>;
   return (
-    Number.isSafeInteger(ev.kind) &&
+    Number.isInteger(ev.kind) &&
+    (ev.kind as number) >= 0 &&
+    (ev.kind as number) <= MAX_KIND &&
     Number.isSafeInteger(ev.created_at) &&
-    typeof ev.content === "string" &&
-    typeof ev.pubkey === "string" &&
-    typeof ev.id === "string" &&
+    (ev.created_at as number) >= 0 &&
+    isText(ev.content) &&
+    isText(ev.pubkey) &&
+    isText(ev.id) &&
+    (ev.sig === undefined || isText(ev.sig)) &&
     Array.isArray(ev.tags) &&
-    ev.tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === "string"))
+    ev.tags.every((t) => Array.isArray(t) && t.every(isText))
   );
 }
 

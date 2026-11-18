@@ -146,10 +146,33 @@ export class JsonObject {
 
 /** The deepest nesting of objects and arrays any SNP JSON text may have, the outermost value at depth 1 (SNP-01 §Reading JSON). */
 export const MAX_DEPTH = 64;
+/**
+ * The most JSON values one SNP JSON text may hold (SNP-01 §Reading JSON, P3F3-7): objects, arrays, strings, numbers,
+ * `true`, `false` and `null`, the outermost value included, object keys not; the 65 537th refuses the text.
+ */
+export const MAX_VALUES = 65536;
+
+// ignoreBOM keeps a leading U+FEFF in the text (the strict reader then refuses it), as every SDK reads the bytes
+const fatalUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * The text of UTF-8 bytes, read strictly: `undefined` for bytes that are not valid UTF-8 — never a U+FFFD in their
+ * place (SNP-01 §Reading JSON, P3F3-4), so one byte string is never read as another's text. A leading BOM is kept.
+ */
+export function decodeUtf8(b: Uint8Array): string | undefined {
+  try {
+    return fatalUtf8.decode(b);
+  } catch {
+    return undefined;
+  }
+}
 
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
 
-/** Text that is not strict JSON: not exactly one RFC 8259 value, a duplicate key, or nesting past {@link MAX_DEPTH}. */
+/**
+ * Text that is not strict JSON: not exactly one RFC 8259 value, a duplicate key, nesting past {@link MAX_DEPTH}, more
+ * than {@link MAX_VALUES} values, or bytes that are not UTF-8.
+ */
 export class StrictJsonError extends SyntaxError {
   constructor(message: string) {
     super(`not strict JSON: ${message}`);
@@ -161,11 +184,16 @@ export class StrictJsonError extends SyntaxError {
  * Reads JSON text the one way every Sharenote SDK reads it (SNP-01 §Reading JSON): exactly one RFC 8259 value and
  * nothing after it; object keys compared exactly (case-sensitive), each at most once per object; nesting at most
  * {@link MAX_DEPTH}; objects as {@link JsonObject} (a `Map`, so no key reaches a prototype), numbers as
- * {@link JsonNumber} (their literal, never rounded). A lone surrogate escape decodes to U+FFFD, as the reference
- * decoder reads it. Iterative: deep text never exhausts the stack. Throws {@link StrictJsonError}.
+ * {@link JsonNumber} (their literal, never rounded); at most {@link MAX_VALUES} values. A lone surrogate escape
+ * decodes to U+FFFD, as the reference decoder reads it. Bytes are read as UTF-8 strictly ({@link decodeUtf8}): invalid
+ * UTF-8 is refused, never replaced. Iterative: deep text never exhausts the stack. Throws {@link StrictJsonError}.
  */
-export function parseStrictJson(text: string): JsonValue {
+export function parseStrictJson(input: string | Uint8Array): JsonValue {
+  const decoded = typeof input === "string" ? input : decodeUtf8(input);
+  if (decoded === undefined) throw new StrictJsonError("not UTF-8");
+  const text = decoded;
   let i = 0;
+  let values = 0;
   const fail = (m = "syntax error"): never => {
     throw new StrictJsonError(`${m} at ${i}`);
   };
@@ -207,6 +235,7 @@ export function parseStrictJson(text: string): JsonValue {
   const stack: Frame[] = [];
   let root: JsonValue | undefined;
   const put = (v: JsonValue) => {
+    if (++values > MAX_VALUES) fail(`more than ${MAX_VALUES} values`);
     const top = stack[stack.length - 1];
     if (!top) root = v;
     else if (Array.isArray(top.c)) top.c.push(v);

@@ -53,7 +53,8 @@ export class WireError extends Error {
 
 const MAX_DEPTH = 100;
 const U64 = (1n << 64n) - 1n;
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM: a string field starting with U+FEFF keeps it (a default TextDecoder drops it; Go and Python keep it)
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const utf8enc = new TextEncoder();
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 

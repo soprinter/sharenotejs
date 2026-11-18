@@ -54,7 +54,7 @@ export function decodeHttpAuth(token: string): unknown {
   const bytes = base64Decode(token);
   if (bytes === undefined) return undefined;
   try {
-    return parseJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return parseJson(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   } catch {
     return undefined;
   }

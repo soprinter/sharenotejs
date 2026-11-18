@@ -5,7 +5,9 @@
  * @module
  */
 import { randomBytes } from "@noble/hashes/utils.js";
-import { decrypt, encrypt, getConversationKey } from "nostr-tools/nip44";
+import { encrypt, getConversationKey } from "nostr-tools/nip44";
+import { decodeUtf8 } from "../json.js";
+import { Nip44Error, decryptBytes } from "../nip44.js";
 import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, type Rumor, eventId, getPublicKey, isWssUrl, isXOnlyHex, makeRumor, readEvent, signEvent, tagsNamed, verifyEvent } from "../nostr.js";
 import type { Filter } from "../snp01/index.js";
 
@@ -30,8 +32,16 @@ export interface Sealer {
   signEvent(template: EventTemplate): Promise<NostrEvent>;
   /** Encrypts `plaintext` for `peer` under the NIP-44 v2 conversation key of this key and `peer`'s. */
   nip44Encrypt(peer: string, plaintext: string): Promise<string>;
-  /** Opens a NIP-44 v2 payload `peer` sent to this key. */
+  /**
+   * Opens a NIP-44 v2 payload `peer` sent to this key. A remote signer decodes the plaintext itself: text it returns
+   * with U+FFFD in place of invalid UTF-8 cannot be told apart, so give {@link nip44DecryptBytes} where the key is local.
+   */
   nip44Decrypt(peer: string, ciphertext: string): Promise<string>;
+  /**
+   * Opens a NIP-44 v2 payload to its plaintext bytes; used instead of {@link nip44Decrypt} when present, so a
+   * plaintext that is not UTF-8 is refused by the strict reader, never read with U+FFFD (P3F3-4).
+   */
+  nip44DecryptBytes?(peer: string, ciphertext: string): Promise<Uint8Array>;
 }
 
 /** The {@link Sealer} of a 32-byte secret key, for tests and simple callers. */
@@ -41,7 +51,12 @@ export function secretKeySealer(secretKey: Uint8Array): Sealer {
     getPublicKey: async () => pubkey,
     signEvent: async (t) => signEvent(t, secretKey),
     nip44Encrypt: async (peer, plaintext) => encrypt(plaintext, getConversationKey(secretKey, peer)),
-    nip44Decrypt: async (peer, ciphertext) => decrypt(ciphertext, getConversationKey(secretKey, peer)),
+    nip44Decrypt: async (peer, ciphertext) => {
+      const text = decodeUtf8(decryptBytes(ciphertext, getConversationKey(secretKey, peer)));
+      if (text === undefined) throw new Nip44Error("plaintext is not UTF-8");
+      return text;
+    },
+    nip44DecryptBytes: async (peer, ciphertext) => decryptBytes(ciphertext, getConversationKey(secretKey, peer)),
   };
 }
 
@@ -106,7 +121,7 @@ function isWrapFor(w: unknown, recipient: string): w is NostrEvent {
 }
 
 /** Reads the seal out of the decrypted wrap content under SNP-01 §Reading an event: a signed `kind:13`. */
-function readSeal(json: string): NostrEvent | undefined {
+function readSeal(json: string | Uint8Array): NostrEvent | undefined {
   const r = readEvent(json);
   if (!r.ok) return undefined;
   const seal = { id: "", sig: "", ...r.event };
@@ -117,9 +132,10 @@ function readSeal(json: string): NostrEvent | undefined {
  * Checks the decrypted rumor against its seal, read under SNP-01 §Reading an event (so a text another SDK reads
  * differently — keys in another case or twice, a non-integer number, upper-case hex — is never a rumor): its id, when
  * it carries one, its hash, and authored by the seal's key. A rumor whose created_at is past 2^53 − 1 is returned
- * with no id (`""`), for a rig to refuse `created-at-range` naming no rumor; every other reader drops it.
+ * with no id (`""`), for a rig to refuse `created-at-range` naming no rumor; every other reader drops it. A plaintext
+ * that is not valid UTF-8 is no rumor (P3F3-4).
  */
-function readRumor(json: string, seal: NostrEvent): Unwrapped {
+function readRumor(json: string | Uint8Array, seal: NostrEvent): Unwrapped {
   const r = readEvent(json);
   if (!r.ok && r.error !== CREATED_AT_RANGE) return { ok: false, reason: "rumor" };
   const e = r.ok ? r.event : (r as { event: Rumor }).event;
@@ -131,9 +147,9 @@ function readRumor(json: string, seal: NostrEvent): Unwrapped {
 }
 
 /** The synchronous {@link unwrap} over a decryption with the recipient's key. */
-function openWith(w: unknown, pubkey: string, open: (peer: string, ciphertext: string) => string): Unwrapped {
+function openWith(w: unknown, pubkey: string, open: (peer: string, ciphertext: string) => Uint8Array): Unwrapped {
   if (!isWrapFor(w, pubkey)) return { ok: false, reason: "wrap" };
-  let sealJson: string;
+  let sealJson: Uint8Array;
   try {
     sealJson = open(w.pubkey, w.content);
   } catch (cause) {
@@ -141,7 +157,7 @@ function openWith(w: unknown, pubkey: string, open: (peer: string, ciphertext: s
   }
   const seal = readSeal(sealJson);
   if (!seal) return { ok: false, reason: "seal" };
-  let rumorJson: string;
+  let rumorJson: Uint8Array;
   try {
     rumorJson = open(seal.pubkey, seal.content);
   } catch (cause) {
@@ -153,26 +169,29 @@ function openWith(w: unknown, pubkey: string, open: (peer: string, ciphertext: s
 /**
  * Opens a gift wrap with the recipient's key: the wrap must verify and name the recipient in a `p` tag, the seal
  * must verify, the rumor must be well-shaped with its id, and the seal's `pubkey` must equal the rumor's —
- * otherwise the message is dropped.
+ * otherwise the message is dropped. Seal and rumor are read from the decrypted bytes: a plaintext that is not valid
+ * UTF-8 drops the message (P3F3-4).
  */
 export function unwrap(w: unknown, recipientKey: Uint8Array): Unwrapped {
-  return openWith(w, getPublicKey(recipientKey), (peer, c) => decrypt(c, getConversationKey(recipientKey, peer)));
+  return openWith(w, getPublicKey(recipientKey), (peer, c) => decryptBytes(c, getConversationKey(recipientKey, peer)));
 }
 
 /** {@link unwrap} with a {@link Sealer}; a failure of the recipient's decryption (such as a locked key) is a `decrypt` failure with its cause. */
 export async function unwrapWith(w: unknown, recipient: Sealer): Promise<Unwrapped> {
   const pubkey = await recipient.getPublicKey();
   if (!isWrapFor(w, pubkey)) return { ok: false, reason: "wrap" };
-  let sealJson: string;
+  const open = (peer: string, c: string): Promise<string | Uint8Array> =>
+    recipient.nip44DecryptBytes ? recipient.nip44DecryptBytes(peer, c) : recipient.nip44Decrypt(peer, c);
+  let sealJson: string | Uint8Array;
   try {
-    sealJson = await recipient.nip44Decrypt(w.pubkey, w.content);
+    sealJson = await open(w.pubkey, w.content);
   } catch (cause) {
     return { ok: false, reason: "decrypt", cause };
   }
   const seal = readSeal(sealJson);
   if (!seal) return { ok: false, reason: "seal" };
   try {
-    return readRumor(await recipient.nip44Decrypt(seal.pubkey, seal.content), seal);
+    return readRumor(await open(seal.pubkey, seal.content), seal);
   } catch (cause) {
     return { ok: false, reason: "decrypt", cause };
   }

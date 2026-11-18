@@ -106,11 +106,15 @@ async function outcome(c) {
     case "event_read": {
       // SNP-01 §Reading an event: malformed, created-at-range (no id computed), or the event read: its id, its
       // content and whether it verifies
-      const r = nostr.readEvent(c.event_json);
+      // The text is event_json, or the bytes of event_hex (a text that may not be UTF-8, P3R3-PAR-01).
+      const r = nostr.readEvent(c.event_hex ? bytes.fromHex(c.event_hex) : c.event_json);
       if (!r.ok) return { read: r.error };
       const e = ev(r.event);
       return { read: "ok", id: nostr.eventId(e), content: e.content, valid: nostr.verifyEvent(e) };
     }
+    case "event_verify":
+      // An event given as an object (P3R3-ATT-03, PAR-05): verifyEvent on the object itself, keys and types strict.
+      return { valid: nostr.verifyEvent(c.event_object) };
     // ------------------------------------------------------------ SNP-03
     case "nsp": {
       const n = snp03.parseNsp(ev(c.event));

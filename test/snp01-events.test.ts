@@ -4,7 +4,7 @@
 // plus this SDK's attacks on the reading, the serialization and on verification.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { sha256Hex } from "../src/bytes.js";
+import { fromHex, sha256Hex } from "../src/bytes.js";
 import { eventId, readEvent, serializeEvent, signEvent, verifyEvent } from "../src/nostr.js";
 import { NOW, SK, sk, vector } from "./helpers.js";
 
@@ -13,14 +13,22 @@ type Any = any;
 const CASES = vector("snp01-events.json").cases as Any[];
 
 describe("snp01-events.json", () => {
-  it("has the 15 event_id and 67 event_read cases", () => {
+  it("has the 15 event_id, 76 event_read and 17 event_verify cases", () => {
     expect(CASES.filter((c) => c.kind === "event_id").length).toBe(15);
-    expect(CASES.filter((c) => c.kind === "event_read").length).toBe(67);
-    expect(CASES.length).toBe(82);
+    expect(CASES.filter((c) => c.kind === "event_read").length).toBe(76);
+    expect(CASES.filter((c) => c.kind === "event_read" && c.event_hex !== undefined).length).toBe(7);
+    expect(CASES.filter((c) => c.kind === "event_verify").length).toBe(17);
+    expect(CASES.length).toBe(108);
   });
 
   it.each(CASES.map((c) => [c.case, c]))("%s", (_name, c) => {
-    const r = readEvent(c.event_json);
+    if (c.kind === "event_verify") {
+      // the object itself, keys and types strict (P3F3-4)
+      expect({ valid: verifyEvent(c.event_object) }).toEqual(c.expect);
+      return;
+    }
+    // the text, or the bytes of event_hex (that may not be UTF-8: malformed, never U+FFFD)
+    const r = readEvent(c.event_hex !== undefined ? fromHex(c.event_hex) : c.event_json);
     if (c.kind === "event_id") {
       expect(r.ok).toBe(true);
       const e = { id: "", sig: "", ...(r as Any).event };
@@ -117,9 +125,10 @@ describe("attack: NIP-01 serialization (SNP-01 §Event ids)", () => {
     expect(serializeEvent({ ...tmpl("\ud83d\ude00"), pubkey: "" })).toContain('"\ud83d\ude00"]'); // a pair: the character, verbatim
   });
 
-  it("an event signed over the lone surrogate kept escaped does not verify, one signed over U+FFFD does", () => {
+  it("an object holding a lone surrogate never verifies (not UTF-8, P3F3-4), whatever id it carries", () => {
     const good = signEvent(tmpl("x�y"), sk(SK.ALICE));
-    expect(verifyEvent({ ...good, content: "x\ud800y" })).toBe(true); // read as U+FFFD: the same id
+    expect(verifyEvent(good)).toBe(true);
+    expect(verifyEvent({ ...good, content: "x\ud800y" })).toBe(false); // no replacement on an object
     const escaped = `[0,"${good.pubkey}",${NOW},1,[],"x\\ud800y"]`;
     expect(verifyEvent({ ...good, content: "x\ud800y", id: sha256Hex(escaped) })).toBe(false);
   });
