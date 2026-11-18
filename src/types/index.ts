@@ -15,3 +15,4 @@ export * from "./amount.js";
 export * from "./address.js";
 export * from "./registry.js";
 export * from "./group.js";
+export * from "./proto.js";

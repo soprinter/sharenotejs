@@ -209,11 +209,61 @@ describe("types: crafted registries and groups", () => {
       { ...d, roles: [2, 2] },
       { ...d, addresses: { ...d.addresses, p2shVersions: [30] } },
       { ...d, subsidy: [] },
+      { ...d, headerFormat: 0 }, // HEADER_FORMAT_UNSPECIFIED
+      { ...d, headerFormat: 2 }, // a format this reader does not know
+      { ...d, network: T.Network.ANY }, // NETWORK_ANY is the z-chain's only
+      { ...d, network: T.Network.UNSPECIFIED }, // unknown, never "every network"
     ]) {
       const others = base.filter((c) => c.id !== "dogecoin");
       expect(() => new T.ChainRegistry([...others, bad as T.Chain]), JSON.stringify(bad.id)).toThrow(expect.objectContaining({ code: "registry" }));
     }
-    expect(() => new T.ChainRegistry([...base, crafted("pepe2", 0x77, 0xffff0000, 56)])).toThrow(expect.objectContaining({ code: "registry" })); // pepecoin's P2PKH
+    // the z-chain on one network, or with no network: refused (it is NETWORK_ANY)
+    const z = reg.lookup("zchain")!;
+    expect(z.network).toBe(T.Network.ANY);
+    for (const network of [T.Network.UNSPECIFIED, T.Network.MAIN, T.Network.REGTEST])
+      expect(() => new T.ChainRegistry([{ ...z, network }]), String(network)).toThrow(expect.objectContaining({ code: "registry" }));
+  });
+
+  it("P3 R1 EXT-14: address versions and segwit prefixes may be shared (an address is read for a named chain)", () => {
+    // dingocoin uses dogecoin's P2PKH 0x1E: both in one registry, each address read only for its own chain
+    const r = new T.ChainRegistry([...base, crafted("pepe2", 0x77, 0xffff0000, 56), { ...crafted("fc2", 0x78, 0xffff0000, 0x23), addresses: { p2pkh: 0x23, segwitHrp: "fc", p2shVersions: [0x05] } }]);
+    expect(r.lookup("pepe2")!.addresses.p2pkh).toBe(r.lookup("pepecoin")!.addresses.p2pkh);
+    expect(r.lookup("fc2")!.addresses.segwitHrp).toBe("fc");
+    const addr = T.addressOf(r.lookup("pepecoin")!, T.p2pkhScript(new Uint8Array(20).fill(7)));
+    expect(T.addressOf(r.lookup("pepe2")!, T.parseAddress(r.lookup("pepe2")!, addr))).toBe(addr);
+  });
+
+  it("P3 R1 EXT-05/06/10/11: the built-in records as protojson equal types.json's registry, and a drifted record differs", () => {
+    const want = JSON.parse(JSON.stringify(T.registryRecords(reg)));
+    expect(T.registryRecords(reg).length).toBe(13);
+    for (const c of want) expect(c.header_format, c.id).toBe("HEADER_FORMAT_BITCOIN80");
+    expect(want[0]).toEqual({ id: "zchain", name: "z-chain", network: "NETWORK_ANY", roles: ["ROLE_AUX"], aux_chain_id: 0x534e, merge_scheme: "MERGE_SCHEME_AUXPOW", block_hash: "BLOCK_HASH_SHA256D", header_format: "HEADER_FORMAT_BITCOIN80" });
+    // P2SH versions (known only to refuse them) are part of the record; litecoin has two
+    expect(want.find((c: { id: string }) => c.id === "litecoin").addresses.p2sh_versions).toEqual([5, 50]);
+    // uint64 as decimal strings, a zero halving floor left out, a oneof member written even at 0
+    expect(want.find((c: { id: string }) => c.id === "litecoin").subsidy).toEqual([{ halving: { base_sat: "5000000000", interval: "840000" } }]);
+    const d = reg.lookup("dogecoin")!;
+    expect(T.chainRecord({ ...d, subsidy: [{ from: 0n, kind: "fixed", sat: 0n }] }).subsidy).toEqual([{ fixed_sat: "0" }]);
+    expect(T.chainRecord({ ...d, auxChainId: 0 }).aux_chain_id).toBe(0); // optional: written when set, even 0
+    expect("aux_chain_id" in T.chainRecord({ ...d, auxChainId: undefined })).toBe(false);
+    expect(T.chainRecord({ ...d, addresses: { ...d.addresses, p2shVersions: [22, 23] } })).not.toEqual(T.chainRecord(d));
+  });
+
+  it("errorCode: the stable code of a types refusal, \"\" for anything else", () => {
+    expect(T.ERROR_CODES.length).toBe(16);
+    const code = (f: () => unknown) => {
+      try {
+        f();
+      } catch (e) {
+        return T.errorCode(e);
+      }
+      return "none";
+    };
+    expect(code(() => T.parseAddress(reg.lookup("dogecoin")!, "x"))).toBe("address");
+    expect(code(() => T.checkGroup(reg, "nochain", []))).toBe("unknown_chain");
+    expect(code(() => new T.ChainRegistry([{ ...reg.lookup("dogecoin")!, decimals: 6 }]))).toBe(""); // registry: no code
+    expect(code(() => T.blockHash(reg.lookup("dogecoin")!, new Uint8Array(79)))).toBe(""); // header_size: no code
+    for (const e of [undefined, null, new Error("address"), { code: "address" }, "address"]) expect(T.errorCode(e)).toBe("");
   });
 
   it("a chain from the registry is frozen: a caller cannot reach another's copy", () => {

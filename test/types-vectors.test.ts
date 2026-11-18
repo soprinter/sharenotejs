@@ -99,4 +99,10 @@ describe("types.json", () => {
     }
     expect(v.groups.length).toBe(17);
   });
+
+  it("registry: the built-in registry, every record as protojson, equals the section exactly (P3 R1 EXT-05/06/10/11)", () => {
+    expect(v.registry.length).toBe(13);
+    expect(JSON.parse(JSON.stringify(T.registryRecords(reg)))).toEqual(v.registry);
+    expect(reg.all().map((c) => c.id)).toEqual(v.registry.map((c: { id: string }) => c.id)); // registration order
+  });
 });

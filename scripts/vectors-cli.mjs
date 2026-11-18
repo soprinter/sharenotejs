@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { bytes, nostr, types, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
 import { isP3, p3File } from "./vectors-cli-p3.mjs";
 import { requestAnswer, runRig } from "./vectors-cli-snp08.mjs";
+import { descriptorsFile, typesFile } from "./vectors-cli-types.mjs";
 
 const { fromHex, toHex } = bytes;
 const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
@@ -1288,6 +1289,8 @@ const FILES = {
   snp07: snp07File,
   snp08: snp08File,
   snp09: snp09File,
+  types: typesFile,
+  descriptors: descriptorsFile,
   extra: extraFile,
 };
 

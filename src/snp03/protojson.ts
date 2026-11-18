@@ -220,7 +220,7 @@ export function canonicalJson(v: JsonValue): string {
 
 type Kind = "string" | "uint32" | "bytes" | "enum" | "message";
 
-interface Field {
+export interface Field {
   readonly kind: Kind;
   /** The property the decoded object holds it in. */
   readonly js: string;
@@ -556,4 +556,14 @@ export function encode(value: Record<string, unknown>, msg: MessageName): JsonOb
       out.vals.set(name, enc(x));
   }
   return out;
+}
+
+/**
+ * The reader's own message table, for checking it against the descriptor (snp03/descriptor.ts): per message (short
+ * name), per proto field name, its kind, whether repeated, its message (short name), oneof and enum values.
+ *
+ * @internal
+ */
+export function protojsonTable(): Readonly<Record<string, Readonly<Record<string, Field>>>> {
+  return MESSAGES;
 }

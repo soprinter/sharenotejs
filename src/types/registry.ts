@@ -15,12 +15,15 @@ import { TypesError } from "./errors.js";
 /** sharenote.types.v1 enums. 0 and any value a reader does not know mean "not supported". */
 export const MergeScheme = Object.freeze({ UNSPECIFIED: 0, AUXPOW: 1 } as const);
 export const BlockHashFunc = Object.freeze({ UNSPECIFIED: 0, SHA256D: 1 } as const);
-export const Network = Object.freeze({ UNSPECIFIED: 0, MAIN: 1, TEST: 2, REGTEST: 3 } as const);
+/** NETWORK_UNSPECIFIED is unknown, never read as "every network"; NETWORK_ANY (every network) is the z-chain's only. */
+export const Network = Object.freeze({ UNSPECIFIED: 0, MAIN: 1, TEST: 2, REGTEST: 3, ANY: 4 } as const);
+/** The layout of a chain's block header; BITCOIN80, the 80-byte Bitcoin header, is the only v1 value. */
+export const HeaderFormat = Object.freeze({ UNSPECIFIED: 0, BITCOIN80: 1 } as const);
 export const Role = Object.freeze({ UNSPECIFIED: 0, PARENT: 1, AUX: 2 } as const);
 
 /** The version bits BIP320 leaves to miners (13 to 28). */
 export const BIP320_VERSION_MASK = 0x1fffe000;
-/** The size of a header of the v1 algorithms. */
+/** The size of a {@link HeaderFormat}.BITCOIN80 header, the only header format of the v1 registry. */
 export const HEADER_SIZE = 80;
 /** The decimals of every registered chain: sat = 10⁻⁸ coin. */
 export const DECIMALS = 8;
@@ -43,7 +46,7 @@ export interface Chain {
   readonly id: ChainId;
   /** Display name; error texts name chains by it. */
   readonly name: string;
-  /** UNSPECIFIED only for the z-chain. */
+  /** ANY only for the z-chain. */
   readonly network: number;
   /** Genesis block id, 64 lowercase hex, display order; `""` only for the z-chain. */
   readonly genesis: string;
@@ -67,6 +70,8 @@ export interface Chain {
   /** Seconds. */
   readonly targetInterval: number;
   readonly blockHash: number;
+  /** {@link HeaderFormat}.BITCOIN80, the only v1 value. */
+  readonly headerFormat: number;
   /** Ascending `from`, the first from 0; empty for the z-chain. */
   readonly subsidy: readonly SubsidyEra[];
 }
@@ -175,6 +180,7 @@ function chain(c: ChainInit): Chain {
     decimals: 0,
     targetInterval: 0,
     blockHash: BlockHashFunc.SHA256D,
+    headerFormat: HeaderFormat.BITCOIN80,
     subsidy: [],
     ...c,
   };
@@ -185,7 +191,7 @@ function builtin(): Chain[] {
   const aux = [Role.AUX];
   const auxpow = { chainIdMask: 0, auxPowFlag: AUXPOW_FLAG, mergeScheme: MergeScheme.AUXPOW, decimals: DECIMALS, algorithm: "scrypt" };
   return [
-    chain({ id: ids.ZCHAIN, name: "z-chain", network: Network.UNSPECIFIED, roles: aux, auxChainId: ZCHAIN_ID, mergeScheme: MergeScheme.AUXPOW }),
+    chain({ id: ids.ZCHAIN, name: "z-chain", network: Network.ANY, roles: aux, auxChainId: ZCHAIN_ID, mergeScheme: MergeScheme.AUXPOW }),
     chain({
       ...auxpow, id: ids.FLOKICOIN, name: "Flokicoin", network: Network.MAIN,
       genesis: "c3474fa0b6c00824b01ce630d03f4ba49e11ced6373164b38ed2741dcd90ba84",
@@ -293,15 +299,14 @@ export class ChainRegistry {
    * Builds a registry, refusing (`registry`) an entry whose attributes are inconsistent: a bad id, genesis or fork
    * block; an id whose network suffix (-regtest, -testnet) is not its network's; decimals other than 8; an unknown
    * algorithm, role, merge scheme or block-hash function; an aux role without an aux chain id or AuxPoW; an aux chain
-   * id outside its mask or equal to the z-chain's; a subsidy schedule out of order. Across entries it refuses a
-   * repeated id, a repeated (genesis, fork block), two chains of one network with one aux chain id, and on main net
-   * two chains sharing a P2PKH version or a segwit prefix.
+   * id outside its mask or equal to the z-chain's; a header format other than BITCOIN80; a subsidy schedule out of
+   * order. Across entries it refuses a repeated id, a repeated (genesis, fork block) and two chains of one network
+   * with one aux chain id. Address versions and segwit prefixes may be shared (dogecoin and dingocoin both use P2PKH
+   * 0x1E): an address is always read for a named chain, never used to find one.
    */
   constructor(chains: Iterable<Chain>) {
     const byGenesis = new Map<string, ChainId>();
     const byAuxId = new Map<string, ChainId>();
-    const byP2pkh = new Map<number, ChainId>();
-    const byHrp = new Map<string, ChainId>();
     for (const c of chains) {
       validate(c);
       const bad = (m: string) => new TypesError("registry", `invalid registry entry: ${m}`);
@@ -315,14 +320,6 @@ export class ChainRegistry {
         const k = `${c.network}/${c.auxChainId}`;
         if (byAuxId.has(k)) throw bad(`${byAuxId.get(k)} and ${c.id} share aux chain id 0x${c.auxChainId.toString(16)}`);
         byAuxId.set(k, c.id);
-      }
-      if (c.network === Network.MAIN) {
-        if (byP2pkh.has(c.addresses.p2pkh)) throw bad(`${byP2pkh.get(c.addresses.p2pkh)} and ${c.id} share a P2PKH version`);
-        byP2pkh.set(c.addresses.p2pkh, c.id);
-        if (c.addresses.segwitHrp !== "") {
-          if (byHrp.has(c.addresses.segwitHrp)) throw bad(`${byHrp.get(c.addresses.segwitHrp)} and ${c.id} share a segwit prefix`);
-          byHrp.set(c.addresses.segwitHrp, c.id);
-        }
       }
       this.chains.set(c.id, freezeChain(c));
     }
@@ -354,8 +351,9 @@ function validate(c: Chain): void {
   if (!isChainId(c.id)) throw new TypesError("registry", "invalid registry entry: not a chain id");
   if (!c.name) throw bad("no name");
   if (c.blockHash !== BlockHashFunc.SHA256D) throw bad("unknown block-hash function");
+  if (c.headerFormat !== HeaderFormat.BITCOIN80) throw bad("unknown header format");
   if (c.id === ids.ZCHAIN) {
-    if (c.roles.length !== 1 || c.roles[0] !== Role.AUX || c.auxChainId !== ZCHAIN_ID || c.mergeScheme !== MergeScheme.AUXPOW || c.network !== Network.UNSPECIFIED || c.genesis !== "")
+    if (c.roles.length !== 1 || c.roles[0] !== Role.AUX || c.auxChainId !== ZCHAIN_ID || c.mergeScheme !== MergeScheme.AUXPOW || c.network !== Network.ANY || c.genesis !== "")
       throw bad("the z-chain is an aux chain of id 0x534E on every network, without genesis");
     return;
   }

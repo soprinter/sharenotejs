@@ -21,6 +21,8 @@
  * @packageDocumentation
  */
 export * as bytes from "./bytes.js";
+export { descriptors } from "./descriptors.js";
+export type { EnumDescriptor, FieldDescriptor, FileDescriptor, MessageDescriptor, MethodDescriptor, ServiceDescriptor } from "./descriptors.js";
 export * as types from "./types/index.js";
 export * as nostr from "./nostr.js";
 export * as nip98 from "./nip98.js";
