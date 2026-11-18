@@ -213,7 +213,8 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     vector field `paid_msat`.
   - SNP-07 (P3F4-1…5, 8, 9; P3F4S7-1…7):
     - `readAuthHeader`: `Nostr ` (case-sensitive), at most 16 KiB (`MAX_AUTH_HEADER`), canonical padded base64,
-      then the strict event reader — anything else is no event (auth-invalid, bad-sig); vector input `header`.
+      then the strict event reader — anything else is no event (auth-invalid, bad-sig; why `header` since R5);
+      vector input `header`.
     - Canonical submissions: `readSubmission` (step 1: size, then byte for byte the canonical protobuf — fields in
       order and once, minimal varints, no unknown field at any depth, bytes no parser reads included),
       `submissionBytes`, `isCanonicalSubmission`, `decodeCanonicalSubmission`, `SubmissionFormError`;
@@ -232,6 +233,46 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     - Error codes: `time-roll`, `delta-parent`, `cap-range` added; `version-field`, `adjust-mismatch`,
       `adjust-delta` dropped; `ERROR_CODES` pinned to SNP-07 §Error codes by a test.
     - `parseFeatures` doc: the first 32 raw elements (P3R4-EXT-06).
+- P3 R5 (parity with go-sharenote p3/integration e191a1c and snps 1056399: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - Hosts (P3F4-11, P3F5-10, P3F5O-4/5): one host rule (internal `hostrule`) for endpoints, relays and stratum
+    servers. `nostr.isWssUrl` is `wss://` + host rule (no IPv4 shorthand, lowercase, canonical bracketed IPv6) +
+    optional path — no user info, query, fragment, non-ASCII — so every relay list (SNP-03/04/05/06/08, NSP zap
+    relays) refuses `wss://0x7f.1`, `wss://R.example`; `snp04.isStratumUrl` likewise (the scheme in lower case, the
+    port required, no leading zero). A Pay `lightning` destination must be `snp03.isLightningDestination`: a
+    Lightning address or a LUD-01 LNURL (`snp03.decodeLnurl`, `MAX_LNURL` 2048, no 90-character cap, internal
+    `bech32`) to `https://` + host rule + optional path / query; anything else makes the announcement invalid.
+  - SNP-01 / SNP-09 (P3F5-1, P3F5O-6): `nip98.readBase64Event` — canonical padded base64, then the strict event
+    reader — is the one reader of the SNP-07 authorization value and of `Sharenote-Auth`
+    (`snp09.readCallerAuth`, `MAX_CALLER_AUTH` 16 KiB); `verifyCallerProof` no longer uses `decodeHttpAuth`.
+  - SNP-05 (P3F5-4/5, P3F5O-2/3), **breaking**: `checkPayout` returns `{ spans, refused }` and
+    `checkLnGuestPayout` `{ periods, refused }` (`TagRefusal`: index among the zap's settles / period tags, reason
+    `unknown`, `not-final`, `range-end`, `paid`, `amount`); zap-level failures still throw. A refused tag settles
+    and blocks nothing; `paidMsat` / `lnPaidMsat` sum the good tags. `parseLnPeriods` refuses period tags of two
+    offers. Vector field `refused`.
+  - SNP-07:
+    - Standings (P3F5-2/3/8, P3F5S7-1…3), **breaking**: `claimCounts` and `ReportCounter.notLanded` are gone;
+      `standing(claim, view)` (`accusation`, `landed`, `not-landed`, `unconfirmed`, `unverified`) under a
+      `MainChainView` (`Landed`: `yes` / `no` / `unknown`), `standingText`, `ReportCounter.add(r, view)` keeping each
+      block's strongest standing and `count(announcer, standing)`, `willCount` for *Publish report*.
+      `ReportClaim.stillHeld`.
+    - `BlockReport.later_receipt` (field 6; `LATER_RECEIPT_GAP` 5 000 ms): read as signed bytes like `receipt`,
+      checked after the backing (same announcer, group, submitter, template and submission digests, ≥ 5 s later),
+      then verified after the receipt (`receipt-*` codes). `x` tags exactly 3 elements, `p` exactly 2.
+    - Auth (P3F5-8): no authorization value, or one `readAuthHeader` does not read, is auth-invalid why `header`
+      (was `bad-sig`); a readable forged event stays `bad-sig`.
+    - Step 1 on the wire (P3F5-6): `canonicalSubmissionWire` — one linear pass, no message built — checks the
+      canonical form and the bounds `MAX_SUBMISSION_AUX` 255 and `MAX_SUBMISSION_BRANCH` 30 before decoding
+      (`readSubmission`, `decodeCanonicalSubmission`, so reports re-run nothing past them); `checkBlock` indexes the
+      submission's AuxCommits by chain once.
+    - Receipts (P3F5-9): a chain state outside 0–6 or a reason neither empty nor a v1 code has no encoding
+      (`receipt-shape`).
+    - Credits (P3F5-7): refusals in the order `cap-range`, `overflow`, `duplicate`, `payment-horizon`,
+      `unmappable`, `received`; an unmappable payment received short is held whole at what arrived; the excess
+      never goes negative.
+  - SNP-08 (P3R5-PAR-02): `wrap` / `wrapWith` refuse a rumor holding U+FFFD or a lone surrogate
+    (`RumorTextError`).
+  - SNP-04 (P3R5-UX-L02): `POOL_USERNAME_HELP` beside `NIP05_ROOT_HELP`, both SNP-04's text word for word (tested).
 
 ### Removed
 

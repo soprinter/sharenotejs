@@ -37,8 +37,10 @@ exact keys once, integer literals, strict UTF-8, at most 65 536 values) before a
 decoder (`JSON.parse`, which keeps the last of two keys) can read one text as another event than the other SDKs.
 `verifyEvent` refuses objects no strict text gives (a key outside the seven, kind past 65535, a lone surrogate).
 A gift wrap's seal and rumor are read with `nostr.readPlaintext`, which also refuses U+FFFD in any string: a remote
-signer may already have replaced bad bytes. NSP call auth headers are read with `snp07.readAuthHeader`, never a
-lenient NIP-98 parser, and an NSP takes only the canonical protobuf of a submission (`snp07.readSubmission`).
+signer may already have replaced bad bytes. NSP call auth headers (`snp07.readAuthHeader`) and SNP-09
+`Sharenote-Auth` values (`snp09.readCallerAuth`) are read by one strict base64 reader (`nip98.readBase64Event`),
+never a lenient NIP-98 parser, and an NSP takes only the canonical protobuf of a submission within its list bounds
+(`snp07.readSubmission`). Relay, stratum and LNURL hosts follow SNP-03's one host rule, checked byte for byte.
 
 ## Examples
 
