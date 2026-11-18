@@ -47,11 +47,20 @@ export interface CustomerConfig {
   /**
    * The most the customer pays for this order's quote, in msat, set before it orders (`checkQuote`'s `maxMsat`):
    * required to pay a provider whose terms price nothing, never above the announced cap otherwise. Absent: none set;
-   * 0: a limit no quote meets.
+   * 0: a limit no quote meets (every quote `over-own-limit`, nothing paid automatically; P3F3-3); negative: the
+   * constructor throws {@link NegativeLimitError}.
    */
   readonly maxMsat?: bigint;
   /** Where the order's phase is kept; absent ⇒ a fresh {@link MemoryPhases}. The ledger keeps the checked notes. */
   readonly store?: PhaseStore;
+}
+
+/** A customer limit below 0: refused, never read as "no limit" (P3R3-COR-01). */
+export class NegativeLimitError extends RangeError {
+  constructor(readonly maxMsat: bigint) {
+    super(`snp06: a negative auto-pay limit (${maxMsat} msat)`);
+    this.name = "NegativeLimitError";
+  }
 }
 
 /** An order's phase as a {@link PhaseStore} keeps it. */
@@ -104,6 +113,7 @@ export class Customer {
   constructor(private readonly cfg: CustomerConfig) {
     if (!/^[0-9a-f]{64}$/.test(cfg.orderId) || orderProvider(cfg.order) === undefined) throw new TypeError("snp06: an order with its id and a provider service");
     if (!termsForOrder(cfg.terms, cfg.order)) throw new TermsVersionError(cfg.terms, cfg.order);
+    if (cfg.maxMsat !== undefined && cfg.maxMsat < 0n) throw new NegativeLimitError(cfg.maxMsat);
     this.store = cfg.store ?? new MemoryPhases();
     const p = this.store.phase(cfg.orderId);
     if (p) {

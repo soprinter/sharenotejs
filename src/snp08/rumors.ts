@@ -191,12 +191,18 @@ export function isReasonOf(reason: string, state: AskState): reason is AskReason
  * but a `created-at-range` refusal, which has none (SNP-08 §The status); `g` and `z`
  * present exactly while queued or running; `queue` (at least 1) exactly while queued; `progress` in any state, with at
  * least one note and a Z-bit; `rate` only while running; `reason` exactly when refused or failed, a code of that
- * state. No tag of these appears twice.
+ * state. No tag of these appears twice; a `d`, `e`, `state`, `g`, `z`, `queue`, `rate` or `reason` tag without its value,
+ * or a `progress` tag without both, makes the status malformed.
  */
 export function parseStatus(r: { kind: number; tags: Tag[] }): (Status & StatusExtras) | undefined {
   if (r.kind !== KIND_STATUS || createdAtOutOfRange(r)) return undefined;
   const all = (n: string) => tagsNamed(r.tags, n);
   for (const n of ["d", "e", "state", "g", "z", "queue", "progress", "rate", "reason"]) if (all(n).length > 1) return undefined;
+  // a tag without its value is malformed, never read as the tag left out (P3R3-PAR-04)
+  for (const t of r.tags) {
+    if (["d", "e", "state", "g", "z", "queue", "rate", "reason"].includes(t[0]!) && t.length < 2) return undefined;
+    if (t[0] === "progress" && t.length < 3) return undefined;
+  }
   const one = (n: string): string | undefined => all(n)[0]?.[0];
   const d = one("d");
   const e = one("e");

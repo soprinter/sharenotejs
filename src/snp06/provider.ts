@@ -171,7 +171,11 @@ function copyEntry<T extends Entry>(e: T): T {
 
 /** What a received payment does to the order book (SNP-06 §Paying). */
 export type PaymentOutcome =
-  /** Not a payment the provider counts (not received by SNP-05 §Zaps, or naming no order in exactly one `e`): nothing changes. */
+  /**
+   * Not a payment the provider received (SNP-05 `received` fails: a forged or invalid zap request, an invoice amount or
+   * description hash that does not match, no payment hash, less received than the invoice): nothing changes and nothing
+   * is recorded.
+   */
   | "none"
   /** The quote is paid — settled at or before its expiration — and the order queued. */
   | "taken"
@@ -182,7 +186,12 @@ export type PaymentOutcome =
   /** Naming the order with an amount other than its quote's: held for refund. */
   | "amount"
   /** Naming an order the provider does not hold: held whole by the provider for refund. */
-  | "unknown";
+  | "unknown"
+  /**
+   * Received, but its zap request names no single order — no `e` tag, an empty one, or more than one: held whole for
+   * refund, its record's `order` "" (P3R3-MON-04, P3F3-6).
+   */
+  | "no-order";
 
 /**
  * The provider's memory of one payment, by its payment hash (SNP-06 §Paying, step 6): what it did, and what of it is
@@ -194,7 +203,7 @@ export type PaymentOutcome =
 export interface PaymentRecord {
   /** 64 lowercase hex. */
   readonly paymentHash: string;
-  /** The order the zap request named in its one `e` tag. */
+  /** The order the zap request named in its one `e` tag; "" for `no-order`. */
   readonly order: string;
   readonly outcome: PaymentOutcome;
   /** The zap request's amount: what the invoice was for. */
@@ -230,6 +239,12 @@ function capMsat(d: Decision): bigint | undefined {
   return undefined;
 }
 
+function sortRecords(rs: PaymentRecord[]): PaymentRecord[] {
+  return rs
+    .sort((a, b) => a.settledAt - b.settledAt || (a.paymentHash < b.paymentHash ? -1 : a.paymentHash > b.paymentHash ? 1 : 0))
+    .map((r) => ({ ...r }));
+}
+
 /** An order quoted and not paid or ended. */
 const quoted = (e: Held): boolean => Boolean(e.quote) && !e.paid && e.state === undefined;
 
@@ -251,6 +266,8 @@ export class PriceError extends Error {
 export class OrderBook {
   private readonly orders = new Map<string, Held>();
   private readonly payments = new Map<string, PaymentRecord>();
+  /** Payment hashes by the order their zap request named (LAT-02: {@link forget} touches only a forgotten order's records). */
+  private readonly byOrder = new Map<string, Set<string>>();
   private readonly services: ReadonlyMap<string, Terms>;
   private readonly store: ProviderStore;
   private arrivals = 0;
@@ -265,12 +282,34 @@ export class OrderBook {
       this.orders.set(e.id, copyEntry(e) as Held);
       this.arrivals = Math.max(this.arrivals, e.arrival);
     }
-    for (const r of this.store.loadPayments()) this.payments.set(r.paymentHash, { ...r });
+    for (const r of this.store.loadPayments()) this.index({ ...r });
   }
 
   private savePayment(r: PaymentRecord): void {
     this.store.savePayment({ ...r });
+    this.index(r);
+  }
+
+  /** Puts `r` in the payment records and the per-order index. A record's order never changes. */
+  private index(r: PaymentRecord): void {
     this.payments.set(r.paymentHash, r);
+    let set = this.byOrder.get(r.order);
+    if (!set) this.byOrder.set(r.order, (set = new Set()));
+    set.add(r.paymentHash);
+  }
+
+  private unindex(r: PaymentRecord): void {
+    this.payments.delete(r.paymentHash);
+    const set = this.byOrder.get(r.order);
+    if (set) {
+      set.delete(r.paymentHash);
+      if (set.size === 0) this.byOrder.delete(r.order);
+    }
+  }
+
+  /** The provider key: the payee its quotes' zap requests name. */
+  get pubkey(): string {
+    return this.cfg.pubkey;
   }
 
   private save(e: Held): void {
@@ -379,14 +418,11 @@ export class OrderBook {
   }
 
   /**
-   * A payment matched, at `now`, to the order's quote (a received zap naming it, {@link payment}), settled at `settledAt`: one settled at
-   * or before the quote's expiration makes the order `queued`, even when `now` is past it (a restart, a lookup in
-   * flight). A payment settled later, or for an order not quoted, already paid or ended, changes nothing (SNP-06
-   * §Paying, step 3).
+   * Queues, at `now`, the order a payment just took ({@link payment}, after its record is saved). Private: an order
+   * queued without its payment's record would hold that payment, matched later, as a second one (P3R3-MON-03).
    */
-  paid(id: string, settledAt: number, now: number): ProviderMessage[] {
-    const e = this.orders.get(id);
-    if (!e || !quoted(e) || settledAt > e.quote!.expiration) return [];
+  #paid(id: string, now: number): ProviderMessage[] {
+    const e = this.orders.get(id)!;
     e.paid = true;
     e.state = "queued";
     this.save(e);
@@ -395,38 +431,39 @@ export class OrderBook {
 
   /**
    * Applies, at `now`, a payment the provider's own wallet confirmed settled for zap request `zr` (SNP-06 §Paying,
-   * steps 3, 5 and 6): it counts only when SNP-05 `received` holds and the request names one order in exactly one
-   * `e`. A payment of the quote's amount settled at or before the quote's expiration takes the order — even when
+   * steps 3, 5 and 6): it counts only when SNP-05 `received` holds. A payment whose request names one order in
+   * exactly one `e`, of the quote's amount, settled at or before the quote's expiration takes the order — even when
    * matched after it — and queues it; anything received above the quote is held for refund. A payment settled later,
-   * a second one, one of another amount, or one naming an order the provider does not hold is held whole for refund,
-   * never silently kept. A zap receipt alone credits nothing.
+   * a second one, one of another amount, one naming an order the provider does not hold, and one naming no single
+   * order (no `e`, an empty one, or two: `no-order`) is held whole for refund, never silently kept. A zap receipt
+   * alone credits nothing.
    *
-   * A payment is its payment hash: it is looked up among the provider's payment records before the order is, so the
-   * same hash matched again returns the outcome it got the first time and changes nothing (no message, nothing held
-   * twice) — after a restart, after it was refunded, and after its order was forgotten; a payment with another hash
-   * is another payment, even for the same zap request.
+   * A payment is its payment hash: it is looked up among the provider's payment records before anything else of it,
+   * so the same hash matched again returns the outcome it got the first time and changes nothing (no message, nothing
+   * held twice) — after a restart, after it was refunded, and after its order was forgotten; a payment with another
+   * hash is another payment, even for the same zap request. This is the only way an order becomes paid.
    */
   payment(zr: unknown, s: Settled, now: number): { messages: ProviderMessage[]; outcome: PaymentOutcome } {
     const z = received(zr, s);
     const none = { messages: [], outcome: "none" as const };
     if (!z.ok) return none;
-    const es = z.zap.tags.filter((t) => t[0] === "e");
-    const orderId = es.length === 1 ? (es[0]![1] ?? "") : "";
-    if (orderId === "") return none;
     const known = this.payments.get(s.paymentHash);
     if (known) return { messages: [], outcome: known.outcome };
+    const es = z.zap.tags.filter((t) => t[0] === "e");
+    const orderId = es.length === 1 ? (es[0]![1] ?? "") : "";
     const base = { paymentHash: s.paymentHash, order: orderId, amountMsat: z.zap.amountMsat, refunded: false, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id, until: now + HASH_KEEP };
     const hold = (outcome: PaymentOutcome) => {
       this.savePayment({ ...base, outcome, heldMsat: z.zap.amountMsat + z.excessMsat });
       return { messages: [], outcome };
     };
+    if (orderId === "") return hold("no-order");
     const e = this.orders.get(orderId);
     if (!e) return hold("unknown");
     if (!quoted(e)) return hold("second");
     if (z.zap.amountMsat !== e.quote!.amountMsat) return hold("amount");
     if (s.settledAt > e.quote!.expiration) return hold("late");
     this.savePayment({ ...base, outcome: "taken", heldMsat: z.excessMsat });
-    return { messages: this.paid(orderId, s.settledAt, now), outcome: "taken" };
+    return { messages: this.#paid(orderId, now), outcome: "taken" };
   }
 
   /**
@@ -446,15 +483,23 @@ export class OrderBook {
 
   /** The payments held for refund and not yet refunded, oldest settled first (then by hash): what the operator refunds, each by its hash. */
   held(): PaymentRecord[] {
-    return [...this.payments.values()]
-      .filter(isHeld)
-      .sort((a, b) => a.settledAt - b.settledAt || (a.paymentHash < b.paymentHash ? -1 : a.paymentHash > b.paymentHash ? 1 : 0))
-      .map((r) => ({ ...r }));
+    return sortRecords([...this.payments.values()].filter(isHeld));
   }
 
-  /** The payments held for an order and not yet refunded ({@link held}, of that order). */
+  /** The payments held for an order and not yet refunded ({@link held}, of that order; "" the payments naming no single order). */
   heldFor(order: string): PaymentRecord[] {
-    return this.held().filter((r) => r.order === order);
+    const out: PaymentRecord[] = [];
+    for (const h of this.byOrder.get(order) ?? []) {
+      const r = this.payments.get(h)!;
+      if (isHeld(r)) out.push(r);
+    }
+    return sortRecords(out);
+  }
+
+  /** Whether an order has a payment held and not refunded. */
+  private hasHeld(order: string): boolean {
+    for (const h of this.byOrder.get(order) ?? []) if (isHeld(this.payments.get(h)!)) return true;
+    return false;
   }
 
   /** The provider's record of a payment hash. */
@@ -504,21 +549,21 @@ export class OrderBook {
    * has come.
    */
   forget(now: number): void {
-    const held = new Set<string>();
-    for (const r of this.payments.values()) if (isHeld(r)) held.add(r.order);
     for (const e of [...this.orders.values()].sort((a, b) => a.arrival - b.arrival)) {
       const refusedGone = !e.taken && Math.min(e.expiration, e.ended! + KEEP_REFUSED) <= now;
       const takenGone = e.taken && e.expiration <= now && e.state !== undefined && isFinal(e.state) && e.ended! + KEEP <= now;
-      if ((refusedGone || takenGone) && !held.has(e.id)) {
-        for (const r of [...this.payments.values()]) if (r.order === e.id && r.until < now + HASH_KEEP) this.savePayment({ ...r, until: now + HASH_KEEP });
-        this.store.delete(e.id);
-        this.orders.delete(e.id);
+      if (!(refusedGone || takenGone) || this.hasHeld(e.id)) continue;
+      for (const h of [...(this.byOrder.get(e.id) ?? [])]) {
+        const r = this.payments.get(h)!;
+        if (r.until < now + HASH_KEEP) this.savePayment({ ...r, until: now + HASH_KEEP });
       }
+      this.store.delete(e.id);
+      this.orders.delete(e.id);
     }
     for (const [h, r] of [...this.payments]) {
       if (this.orders.has(r.order) || isHeld(r) || r.until > now) continue;
       this.store.deletePayment(h);
-      this.payments.delete(h);
+      this.unindex(r);
     }
   }
 }

@@ -27,6 +27,7 @@ import { MIN_PERIOD, parseStratum } from "./pricing.js";
 
 export * from "./pricing.js";
 export * from "./username.js";
+export { isBase58Address, isBech32, looksLikePoolUsername } from "./pool.js";
 
 /** The offer kind. */
 export const KIND_OFFER = 1726;

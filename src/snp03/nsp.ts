@@ -158,7 +158,9 @@ export function isGroupId(s: string): boolean {
 /**
  * Whether `s` is an endpoint url (SNP-03 §NSP): exactly `https://` ‖ host ‖ an optional `:` port. The host is a
  * lowercase LDH DNS name — labels of 1 to 63 of `a-z 0-9 -`, not starting or ending with `-`, joined by single dots,
- * at most 253 in all (A-labels only, no trailing dot) — or a bracketed IPv6 address in its RFC 5952 canonical text
+ * at most 253 in all (A-labels only, no trailing dot; an `xn--` label is checked as LDH only, its punycode not
+ * decoded); a host whose last label is all digits, or `0x` and hex digits, is an IPv4 address and must be a dotted
+ * quad (four decimal octets 0–255, no leading zero) — or a bracketed IPv6 address in its RFC 5952 canonical text
  * (lowercase hex, the longest zero run compressed, no zone, no embedded or mapped IPv4). The port is 1 to 65535 in
  * decimal, without sign or leading zero. Nothing else: no user info, path, query, fragment, escape or whitespace. The
  * grammar is checked byte for byte, never through a general URL parser (which accepts spellings it does not).
@@ -182,9 +184,24 @@ export function isEndpointUrl(s: string): boolean {
     const c = rest.indexOf(":");
     host = c < 0 ? rest : rest.slice(0, c);
     if (c >= 0) port = rest.slice(c + 1);
-    if (!isLdhName(host)) return false;
+    if (!isLdhName(host) || (endsInNumber(host) && !isDottedQuad(host))) return false;
   }
   return port === undefined || /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
+}
+
+/**
+ * The host's last label is all digits, or `0x` and hex digits: a host a WHATWG URL parser (browsers, Node) and
+ * inet_aton read as an IPv4 address in one of its shorthand forms (P3R3-PAR-03).
+ */
+function endsInNumber(h: string): boolean {
+  const l = h.slice(h.lastIndexOf(".") + 1);
+  return l.startsWith("0x") ? /^[0-9a-f]*$/.test(l.slice(2)) : /^[0-9]*$/.test(l);
+}
+
+/** Four decimal octets 0–255 joined by dots, none with a leading zero: the one IPv4 spelling every stack reads alike. */
+function isDottedQuad(h: string): boolean {
+  const parts = h.split(".");
+  return parts.length === 4 && parts.every((p) => /^(?:0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255);
 }
 
 /** A lowercase LDH DNS name of A-labels, at most 253 bytes. */

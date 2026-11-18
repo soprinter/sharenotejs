@@ -39,9 +39,9 @@ function step(rig: Rig, i: Any): Status[] {
 }
 
 describe("snp08-asks.json", () => {
-  it("has the 40 cases go-sharenote p3/integration writes: 7 rig scripts, 17 asks, 16 report requests", () => {
-    expect(CASES.length).toBe(40);
-    expect([of("rig").length, of("ask").length, of("report_request").length]).toEqual([7, 17, 16]);
+  it("has the 94 cases go-sharenote p3/integration writes: 7 rig scripts, 17 asks, 16 report requests, 54 statuses", () => {
+    expect(CASES.length).toBe(94);
+    expect([of("rig").length, of("ask").length, of("report_request").length, of("ask_status").length]).toEqual([7, 17, 16, 54]);
   });
 
   describe.each([false, true])("rig scripts (restarted: %s)", (restart) => {
@@ -81,6 +81,14 @@ describe("snp08-asks.json", () => {
 
   it.each(of("ask").map((c) => [c.case, c]))("ask: %s", (_name, c) => {
     expect(parseAsk(c.rumor).ok).toBe(c.expect.valid);
+  });
+
+  // the status as an owner's client reads it (P3R3-PAR-04): a tag without its value is malformed, never "left out"
+  it.each(of("ask_status").map((c) => [c.case, c]))("status: %s", (_name, c) => {
+    const st = parseStatus(c.rumor);
+    const out = st && asVector(st);
+    if (out && st!.rate !== undefined) out.rate = st!.rate.toString(); // a decimal string, as SNP-08 writes it
+    expect(st ? { valid: true, status: out } : { valid: false }).toEqual(c.expect);
   });
 
   it.each(of("report_request").map((c) => [c.case, c]))("report request: %s", (_name, c) => {

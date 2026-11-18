@@ -52,7 +52,7 @@ export type QuoteRefusal =
   | "over-cap"
   /** The terms price nothing and the customer set no limit: ask the user, showing the amount. */
   | "unpriced"
-  /** More than the customer's own limit (a limit of 0: any amount): ask the user. Named apart from the provider's order refusal `over-limit`. */
+  /** More than the customer's own limit (a limit of 0: every quote is): ask the user. Named apart from the provider's order refusal `over-limit`. */
   | "over-own-limit";
 
 /** What the customer checks a quote against. */

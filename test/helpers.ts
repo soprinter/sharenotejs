@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bigIntToBytes, fromHex } from "../src/bytes.js";
-import { getPublicKey } from "../src/nostr.js";
+import { bigIntToBytes, fromHex, sha256Hex, utf8ToBytes } from "../src/bytes.js";
+import { getPublicKey, signEvent } from "../src/nostr.js";
+import { descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
+import type { OrderBook, ProviderMessage } from "../src/snp06/index.js";
 
 /** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
 export const FIXTURES = join(__dirname, "fixtures", "vectors");
@@ -40,3 +42,15 @@ export const sk = (n: bigint): Uint8Array => bigIntToBytes(n, 32);
 export const pk = (n: bigint): string => getPublicKey(sk(n));
 export const pkBytes = (n: bigint): Uint8Array => fromHex(pk(n));
 export const NOW = 1731000000;
+
+/**
+ * A provider script's "paid" step (as Go's and the vectors CLI's): a new payment of the order's quoted amount (1 msat
+ * when none), hash sha256("<order>/<settled_at>/<now>"), its zap request signed by key 0x5c41 naming the order in
+ * one e, applied through OrderBook.payment — the only way an order becomes paid (P3R3-MON-03).
+ */
+export function scriptPayment(book: OrderBook, order: string, settledAt: number, now: number): { messages: ProviderMessage[]; outcome: string } {
+  const amountMsat = book.get(order)?.quote?.amountMsat ?? 1n;
+  const zr = signEvent(zapRequestTemplate({ payee: book.pubkey, amountMsat, relays: ["wss://r.example"], tags: [["e", order]], content: "", createdAt: settledAt }), sk(0x5c41n));
+  const paymentHash = sha256Hex(utf8ToBytes(`${order}/${settledAt}/${now}`));
+  return book.payment(zr, { paymentHash, amountMsat, receivedMsat: amountMsat, descriptionHash: descriptionHash(zr)!, settledAt }, now);
+}

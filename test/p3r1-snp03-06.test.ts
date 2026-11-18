@@ -126,9 +126,10 @@ describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
     expect(why(`rig/${"w".repeat(65)}`)).toBe("worker");
   });
 
-  it("rig names are ASCII A-Za-z0-9._- only: look-alikes, zero-width and dotless i refused", () => {
+  it("rig names are ASCII A-Za-z0-9_- only: look-alikes, zero-width and dotless i refused; a '.' is a pool's user.worker", () => {
     for (const s of ["rig 7", "Kelvin", "rig​7", "rıg", "ﬁ", "é".repeat(30), "rig!", "rig#1"]) expect(why(s), JSON.stringify(s)).toBe("rig-name");
-    expect(why("Rig_7.a-b")).toBe("rig");
+    expect(why("Rig_7-a_b")).toBe("rig");
+    expect(why("Rig_7.a-b")).toBe("pool-username");
   });
 
   it("key-looking text that is not a valid key is refused (key), never read as a rig or NIP-05 name", () => {

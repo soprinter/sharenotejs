@@ -150,6 +150,11 @@ export function snp08P3Outcome(c) {
       return { answer: requestAnswer(ev(c.rumor), c.now ?? 0) };
     case "ask":
       return { valid: snp08.parseAsk(ev(c.rumor)).ok };
+    case "ask_status": {
+      // The SNP-08 status as an owner's client reads it (P3R3-PAR-04): its fields, or not valid.
+      const st = snp08.parseStatus(ev(c.rumor));
+      return st ? { valid: true, status: statusOut(st) } : { valid: false };
+    }
     case "rig":
       return { steps: runRig(c.rig, c.steps) };
     case "authorize": {

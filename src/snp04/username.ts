@@ -8,6 +8,7 @@ import { isLowerHexOf, toHex } from "../bytes.js";
 import { isXOnly } from "../nostr.js";
 import { isDomain, isLightningAddress } from "../snp03/index.js";
 import { bech32Decode, fromWords } from "../types/address.js";
+import { looksLikePoolUsername } from "./pool.js";
 
 /**
  * The refusal codes of a guest connection (SNP-04 §Username, §Options), sent to a stratum client as the error of its
@@ -56,7 +57,12 @@ export type UsernameWhy =
   | "nip05-local"
   /** `ln:` not followed by a Lightning address. */
   | "ln-address"
-  /** Row 4 not 1 to 64 of `A-Z a-z 0-9 . _ -`. */
+  /**
+   * A pool's username, not Sharenote's: a `<user>.<worker>` (row 4 with a `.`) or a coin address (base58check of 25
+   * bytes, or bech32/bech32m with a valid checksum) — the miner is pointed to its npub, NIP-05 name or `ln:` address.
+   */
+  | "pool-username"
+  /** Row 4 not 1 to 64 of `A-Z a-z 0-9 _ -`. */
   | "rig-name";
 
 /** A parsed guest username. */
@@ -95,6 +101,8 @@ function parseKey(s: string): string | undefined {
 /** Unicode White_Space, listed explicitly (the property, controls U+0009–U+000D and U+0085 included; no other). */
 const SPACE = /^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]$/;
 const WORKER = /^[A-Za-z0-9._-]{1,64}$/;
+/** Row 4's alphabet: no `.` (that is a pool's user.worker). */
+const RIG_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Whether `s` looks like a key a miner meant: npub1… in any ASCII case, or 64 hex digits in any case. */
 function looksLikeKey(s: string): boolean {
@@ -106,7 +114,8 @@ function looksLikeKey(s: string): boolean {
  * in the spec's order: an npub or 64 lowercase hex that is a valid x-only key; anything else that looks like a key
  * (npub1… or 64 hex, in any case) is refused (`key`); `<local>@<domain>` whose local part, lowercased, is of
  * `a-z 0-9 - _ .` — always a NIP-05 name; a scheme `^[a-z][a-z0-9-]{0,15}:` — `ln:` with a Lightning address,
- * ASCII-lowercased, any other scheme refused; else a rig name of 1 to 64 of `A-Z a-z 0-9 . _ -`. A refusal
+ * ASCII-lowercased, any other scheme refused; a pool's username — `<user>.<worker>`, or a coin address — is refused
+ * (`pool-username`); else a rig name of 1 to 64 of `A-Z a-z 0-9 _ -`. A refusal
  * (`bad-username`) names the first rule broken.
  */
 export function checkUsername(s: string): { ok: true; username: Username } | { ok: false; why: UsernameWhy } {
@@ -140,7 +149,8 @@ export function checkUsername(s: string): { ok: true; username: Username } | { o
   }
   if (id.includes(":")) return bad("scheme");
   if (id.includes("@")) return bad("nip05-local");
-  if (utf8.encode(id).length > MAX_RIG_NAME || !WORKER.test(id)) return bad("rig-name");
+  if (looksLikePoolUsername(id)) return bad("pool-username");
+  if (utf8.encode(id).length > MAX_RIG_NAME || !RIG_NAME.test(id)) return bad("rig-name");
   return ok({ kind: "rig", name: id, worker });
 }
 

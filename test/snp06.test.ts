@@ -4,6 +4,7 @@ import { type Rumor, eventId, makeRumor } from "../src/nostr.js";
 import { mineRecord, parseZBit, weight } from "../src/snp01/index.js";
 import { parseProvider } from "../src/snp03/index.js";
 import {
+  NegativeLimitError,
   type Order,
   type ProviderMessage,
   type Terms,
@@ -42,7 +43,7 @@ import {
   statusEnd,
   StatusMergeError,
 } from "../src/snp06/index.js";
-import { NOW, SK, legacyVector, pk, pkBytes, vector } from "./helpers.js";
+import { NOW, SK, legacyVector, pk, pkBytes, scriptPayment, vector } from "./helpers.js";
 
 const Z = vector("snp06.json");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -101,7 +102,7 @@ describe("snp06 vectors", () => {
     if (i.kind === "expired") return book.expired(i.now); // the ids of the orders to look up, not messages
     let got: ProviderMessage[] = [];
     if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => BigInt(i.amount));
-    else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
+    else if (i.kind === "paid") got = scriptPayment(book, i.order, i.settled_at, i.now).messages;
     else if (i.kind === "start") got = book.start(i.order, i.now);
     else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
     else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
@@ -380,10 +381,16 @@ describe("snp06 order book", () => {
     expect(book.stop(V.order_id, "busy" as never, NOW + 6)).toEqual([]);
     expect(book.stop("00".repeat(32), "stopped", NOW + 6)).toEqual([]);
     expect(book.stop(V.order_id, "stopped", NOW + 6).map(compact)).toEqual([{ kind: KIND_STATUS, e: V.order_id, state: "failed", reason: "stopped", notes: [] }]);
-    expect(book.paid(V.order_id, NOW + 7, NOW + 7)).toEqual([]);
+    expect(scriptPayment(book, V.order_id, NOW + 7, NOW + 7)).toEqual({ messages: [], outcome: "second" });
     book.forget(NOW + 6 + KEEP - 1);
     expect(book.get(V.order_id)).toBeDefined();
-    book.forget(Math.max(NOW + 6 + KEEP, order.expiration));
+    // the payment after the stop is held: the order stays until the operator refunds it
+    const gone = Math.max(NOW + 6 + KEEP, order.expiration);
+    book.forget(gone);
+    expect(book.get(V.order_id)).toBeDefined();
+    const [h] = book.heldFor(V.order_id);
+    expect(book.refunded(h!.paymentHash, gone)).toBe("refunded");
+    book.forget(gone);
     expect(book.get(V.order_id)).toBeUndefined();
   });
 
@@ -402,6 +409,11 @@ describe("snp06 customer", () => {
     const ledger = new DeliveryLedger();
     expect(() => new Customer({ order, orderId: "x", terms: MAIN, ledger })).toThrow(TypeError);
     expect(() => new Customer({ order: { ...order, service: "31725:x:main" }, orderId: V.order_id, terms: MAIN, ledger })).toThrow(TypeError);
+  });
+
+  it("a negative auto-pay limit is refused, never read as no limit; 0 is a limit (P3R3-COR-01, P3F3-3)", () => {
+    expect(() => new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(), maxMsat: -1n })).toThrow(NegativeLimitError);
+    expect(() => new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(), maxMsat: 0n })).not.toThrow();
   });
 
   it("paid only after a quote was accepted; a failed status carries its reason", () => {
