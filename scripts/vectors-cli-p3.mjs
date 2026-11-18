@@ -5,7 +5,7 @@
 // expected value is read. See go-sharenote scripts/parity/README.md, "The P3 files".
 import { bytes, nostr, snp01, snp03, snp04, snp05, snp06 } from "../dist/index.js";
 import { snp08P3Outcome } from "./vectors-cli-snp08.mjs";
-import { answer, customerStep, decisionOut, deliveryCheck, mergedOut, message, mustOrder, mustStatus, partsOut, providerStep, quoteOut, termsOf } from "./vectors-cli.mjs";
+import { answer, customerStep, decisionOut, deliveryCheck, maxMsatOf, mergedOut, message, mustOrder, mustStatus, partsOut, providerStep, quoteOut, termsOf } from "./vectors-cli.mjs";
 
 const { fromHex } = bytes;
 const REG = undefined; // each SDK call's default registry: every algorithm this SDK knows
@@ -269,6 +269,7 @@ async function outcome(c) {
           now: c.now ?? 0,
           margin: c.margin ?? 0,
           paidBefore: Boolean(c.paid_before),
+          maxMsat: maxMsatOf(c.max_msat),
         }),
       );
     case "where_to_pay": {

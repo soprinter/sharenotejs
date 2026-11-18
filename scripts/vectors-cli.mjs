@@ -353,6 +353,11 @@ export function decisionOut(d) {
   return { action: d.action, reason: d.reason ?? null };
 }
 
+/** A quote case's `max_msat`, the customer's own limit, as the reference reads it (a signed base-10 integer); absent or unreadable: none. */
+export function maxMsatOf(s) {
+  return typeof s === "string" && /^[+-]?[0-9]+$/.test(s) ? BigInt(s) : undefined;
+}
+
 export function quoteOut(r) {
   return { pay: r.pay, reason: r.pay ? null : r.reason };
 }
@@ -466,6 +471,7 @@ async function snp06File(v) {
         now: c.now,
         margin: c.margin,
         paidBefore: c.paid_before,
+        maxMsat: maxMsatOf(c.max_msat),
       }),
     ),
   }));
@@ -1197,6 +1203,7 @@ async function extraCase(c) {
           now: c.now,
           margin: c.margin,
           paidBefore: c.paid_before,
+          maxMsat: maxMsatOf(c.max_msat),
         }),
       );
     case "order_status":

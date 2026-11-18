@@ -109,6 +109,10 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   required (`received` refuses a payment without it). Parity CLI: `check_invoice` fails the file on a non-canonical
   harness decimal or description hash (PAR-06); `plan_settles` `rest`; `check_payout` `payee` / `not_final`; new
   kind `ln_payout`.
+- P3 R1 snp06: `checkQuote` takes the customer's `maxMsat` (`Customer` config too): an unpriced quote is never paid
+  without it (`unpriced`), one above it is `over-limit`; `OrderBook.payment` is idempotent per payment hash (the
+  same hash again returns its first outcome and changes nothing, across a restart; `Entry.paidHash`,
+  `HeldPayment.paymentHash`).
 
 ### Removed
 

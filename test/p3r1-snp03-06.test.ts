@@ -272,3 +272,55 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
       expect(one(t), JSON.stringify(t)).toThrow(snp05.SettlesError);
   });
 });
+
+// ---------------------------------------------------------------------------------------------- SNP-06
+
+describe("snp06 P3 R1: the customer's limit, payments by hash", () => {
+  const quotes = vector("snp06.json").cases.filter((c: { kind: string }) => c.kind === "quote");
+  const unpriced = quotes.find((c: { case: string }) => c.case === "quote: unpriced, at the limit");
+  const check = (c: typeof unpriced, maxMsat?: bigint) => {
+    const p = snp03.parseProvider(c.announcement);
+    const o = snp06.parseOrder(c.order);
+    if (!p.ok || !o.ok) throw new Error("fixture");
+    return snp06.checkQuote({ quote: c.quote, order: o.order, orderId: c.order.id, terms: snp06.termsOf(p.value), now: c.now, margin: c.margin, paidBefore: false, ...(maxMsat === undefined ? {} : { maxMsat }) });
+  };
+
+  it("an unpriced quote is never paid without a limit; at the limit yes, one msat over no; 0 and negative are no limit", () => {
+    const amount = snp06.parseQuote(unpriced.quote)!.amountMsat;
+    expect(check(unpriced)).toEqual({ pay: false, reason: "unpriced" });
+    expect(check(unpriced, 0n)).toEqual({ pay: false, reason: "unpriced" });
+    expect(check(unpriced, -amount)).toEqual({ pay: false, reason: "unpriced" });
+    expect(check(unpriced, amount).pay).toBe(true);
+    expect(check(unpriced, amount - 1n)).toEqual({ pay: false, reason: "over-limit" });
+    expect(check(unpriced, 1n << 200n).pay).toBe(true);
+  });
+
+  it("a payment is its hash: replayed it changes nothing (also after a restart over the same store); another hash is another payment", async () => {
+    const c = vector("snp06.json").cases.find((x: { case: string }) => x.case.startsWith("payments: settled at the quote's expiration"));
+    const p = snp03.parseProvider(c.announcement);
+    if (!p.ok) throw new Error(p.reason);
+    const store = new snp06.MemoryProviderStore();
+    const cfg = { pubkey: p.value.event.pubkey, services: new Map([[p.value.d, snp06.termsOf(p.value)]]), quoteTtl: 600, store };
+    const book = new snp06.OrderBook(cfg);
+    await book.receive(c.order, c.now, () => BigInt(c.price));
+    const good = c.steps[1];
+    const settle = (h: string, amount = good.amount) => ({ paymentHash: h, amountMsat: BigInt(amount), descriptionHash: snp05.descriptionHash(good.zap_request)!, settledAt: good.settled_at });
+    const h1 = "a1".repeat(32);
+    const first = book.payment(good.zap_request, settle(h1), good.now);
+    expect(first.outcome).toBe("taken");
+    expect(first.messages).toHaveLength(1);
+    const replay = book.payment(good.zap_request, settle(h1), good.now);
+    expect(replay).toEqual({ messages: [], outcome: "taken" });
+    expect(book.get(c.order.id)!.held ?? []).toHaveLength(0);
+    const h2 = "a2".repeat(32);
+    expect(book.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
+    expect(book.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
+    expect(book.get(c.order.id)!.held).toHaveLength(1);
+    const restarted = new snp06.OrderBook(cfg);
+    expect(restarted.payment(good.zap_request, settle(h1), good.now)).toEqual({ messages: [], outcome: "taken" });
+    expect(restarted.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
+    expect(restarted.get(c.order.id)!.held).toHaveLength(1);
+    expect(restarted.payment(good.zap_request, settle("00".repeat(32)), good.now).outcome).toBe("none"); // no hash: never counts
+    expect(restarted.payment(good.zap_request, settle(h1.toUpperCase()), good.now).outcome).toBe("none"); // not lowercase hex
+  });
+});

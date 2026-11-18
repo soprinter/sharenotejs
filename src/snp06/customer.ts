@@ -44,6 +44,12 @@ export interface CustomerConfig {
   readonly ledger: DeliveryLedger;
   /** Quotes within this many seconds of their expiration are not paid; default 60. */
   readonly margin?: number;
+  /**
+   * The most the customer pays for this order's quote, in msat, set before it orders (`checkQuote`'s `maxMsat`):
+   * required to pay a provider whose terms price nothing, never above the announced cap otherwise. Absent or ≤ 0:
+   * none.
+   */
+  readonly maxMsat?: bigint;
   /** Where the order's phase is kept; absent ⇒ a fresh {@link MemoryPhases}. The ledger keeps the checked notes. */
   readonly store?: PhaseStore;
 }
@@ -129,7 +135,7 @@ export class Customer {
    */
   quote(r: UnsignedEvent, now: number): { pay: true; quote: Quote } | { pay: false; reason: QuoteRefusal } {
     const c = this.cfg;
-    const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, margin: c.margin ?? 60, paidBefore: this.current !== "placed" });
+    const res = checkQuote({ quote: r, order: c.order, orderId: c.orderId, terms: c.terms, now, margin: c.margin ?? 60, paidBefore: this.current !== "placed", ...(c.maxMsat === undefined ? {} : { maxMsat: c.maxMsat }) });
     if (res.pay) this.set("quoted");
     return res;
   }
