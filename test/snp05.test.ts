@@ -188,8 +188,13 @@ describe("snp05 zaps (snp05.json)", () => {
   });
 
   it("attack: a received payment counts only with the request's exact amount and description hash; a forged request never", () => {
-    const settled = { paymentHash: "ab".repeat(32), amountMsat: S.parseZapRequest(zr).ok ? (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat : 0n, descriptionHash: hash, settledAt: NOW };
-    expect(S.received(zr, settled).ok).toBe(true);
+    const amount = S.parseZapRequest(zr).ok ? (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat : 0n;
+    const settled = { paymentHash: "ab".repeat(32), amountMsat: amount, receivedMsat: amount, descriptionHash: hash, settledAt: NOW };
+    expect(S.received(zr, settled)).toMatchObject({ ok: true, excessMsat: 0n });
+    // P3R2-MON-05: an overpaid invoice counts at the amount, the excess returned for refund; less, or none, never
+    expect(S.received(zr, { ...settled, receivedMsat: amount + 7n })).toMatchObject({ ok: true, excessMsat: 7n });
+    for (const receivedMsat of [amount - 1n, 0n, undefined, Number(amount)])
+      expect(S.received(zr, { ...settled, receivedMsat } as unknown as S.Settled), String(receivedMsat)).toEqual({ ok: false, reason: "received amount missing or below the invoice amount" });
     expect(S.received(zr, { ...settled, amountMsat: settled.amountMsat + 1n })).toEqual({ ok: false, reason: "invoice amount is not the zap request's amount" });
     expect(S.received(zr, { ...settled, descriptionHash: "00".repeat(32) })).toEqual({ ok: false, reason: "invoice description hash is not the SHA-256 of the canonical serialization" });
     expect(S.received({ ...zr, content: "tampered" }, settled).ok).toBe(false);
@@ -198,7 +203,7 @@ describe("snp05 zaps (snp05.json)", () => {
 
   it("attack: a settled payment without its payment hash (absent, zero, short, upper case) never counts", () => {
     const amountMsat = (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat;
-    const base = { amountMsat, descriptionHash: hash, settledAt: NOW };
+    const base = { amountMsat, receivedMsat: amountMsat, descriptionHash: hash, settledAt: NOW };
     for (const paymentHash of ["", "00".repeat(32), "ab".repeat(31), "AB".repeat(32), "ab".repeat(33), "zz".repeat(32)])
       expect(S.received(zr, { ...base, paymentHash }), paymentHash).toEqual({ ok: false, reason: "a settled payment without its payment hash" });
     expect(S.received(zr, { ...base, paymentHash: `${"00".repeat(31)}01` }).ok).toBe(true);
@@ -217,7 +222,7 @@ describe("snp05 zaps (snp05.json)", () => {
     const z: S.ZapRequest = { payee: pk(SK.ALICE), amountMsat: 21_000n, relays: ["wss://r.example"], tags: [["e", "ab".repeat(32)]], content: "", createdAt: NOW };
     const e = signEvent(S.zapRequestTemplate(z), sk(SK.BOB));
     const r = S.parseZapRequest(e);
-    expect(r).toEqual({ ok: true, zap: z });
+    expect(r).toEqual({ ok: true, zap: { ...z, signer: pk(SK.BOB) } }); // the signer read, for the payout checks
   });
 
   it("property: an amount past 2^53 stays exact (bigint), never a float", () => {
@@ -250,6 +255,7 @@ describe("snp05 settles (snp05.json)", () => {
 
   it.each(cases("check_payout"))("$case", (c) => {
     const ledger: S.Ledger = {
+      issuer: () => c.issuer ?? "",
       payee: () => c.payee ?? "",
       allFinal: (s) => !(c.not_final ?? []).some((p: number) => p >= s.from && p <= s.to),
       receipt: (id) => (Object.hasOwn(c.receipts, id) ? c.receipts[id] : undefined),
@@ -258,7 +264,7 @@ describe("snp05 settles (snp05.json)", () => {
     };
     let out: { ok: boolean; spans: unknown };
     try {
-      out = { ok: true, spans: S.checkPayout({ amountMsat: BigInt(c.amount), tags: c.tags }, ledger).map((s) => [s.pot, s.from, s.to]) };
+      out = { ok: true, spans: S.checkPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, ledger).map((s) => [s.pot, s.from, s.to]) };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
       out = { ok: false, spans: null };
@@ -267,10 +273,17 @@ describe("snp05 settles (snp05.json)", () => {
   });
 
   it.each(cases("ln_payout"))("$case", (c) => {
-    const paid = (offer: string, start: number) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start));
+    const ledger: S.LnLedger = {
+      issuer: () => c.issuer ?? "",
+      owed: (offer, start) => {
+        const o = (c.ln_owed ?? []).find((x: unknown[]) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
+        return o && { end: Number(o[2]), msat: BigInt(o[3]) };
+      },
+      paid: (offer, start) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
+    };
     let out: { ok: boolean; periods: unknown };
     try {
-      out = { ok: true, periods: S.checkLnGuestPayout({ amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, paid).map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
+      out = { ok: true, periods: S.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, ledger).map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
       out = { ok: false, periods: null };
@@ -293,7 +306,12 @@ describe("snp05 settles (snp05.json)", () => {
     fc.assert(
       fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 70n }), { minLength: 1, maxLength: 80 }), (msats) => {
         const owed = msats.map((m, i) => ({ receipt: id(i + 1), period: i, msat: m }));
+        if (msats.every((m) => m === 0n)) {
+          expect(() => S.planSettles(owed)).toThrow(S.SettlesError); // nothing owed
+          return;
+        }
         const { tags: ss, rest } = S.planSettles(owed);
+        for (const t of ss) if (t.last === undefined) expect(t.msat > 0n).toBe(true); // a 0-msat period is never a single tag
         const total = msats.reduce((a, b) => a + b, 0n);
         expect(ss.length).toBeLessThanOrEqual(S.MAX_SETTLES);
         expect(rest).toEqual([]); // contiguous periods: the oldest fold into one range, nothing left

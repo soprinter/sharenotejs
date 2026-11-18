@@ -31,7 +31,8 @@ export type ZapRefusal =
   | "invoice description hash is not the SHA-256 of the canonical serialization"
   | "invoice on another network"
   | "the LNURL-pay server does not answer allowsNostr with a nostrPubkey"
-  | "a settled payment without its payment hash";
+  | "a settled payment without its payment hash"
+  | "received amount missing or below the invoice amount";
 
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
@@ -95,6 +96,11 @@ export function descriptionHash(e: Parameters<typeof canonicalZapRequest>[0]): s
 
 /** What a zap request carries for a Sharenote payment. */
 export interface ZapRequest {
+  /**
+   * The key that signed the zap request (set by {@link parseZapRequest}; ignored when building one). Any key may sign
+   * a zap request that pays an order or access; a payout's is the issuer's (SNP-05 §Settling).
+   */
+  readonly signer?: string;
   /** The payee's key (for a bare Lightning address, its server's nostrPubkey). */
   readonly payee: string;
   readonly amountMsat: bigint;
@@ -154,6 +160,7 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
   return {
     ok: true,
     zap: {
+      signer: e.pubkey,
       payee: ps[0]![1]!,
       amountMsat: BigInt(as[0]![1]!),
       relays: rs[0]!.slice(1),
@@ -214,7 +221,10 @@ export function checkInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, n
 export interface Settled {
   /** 64 lowercase hex, not all zero; anything else is a payment without its hash, which never counts. */
   readonly paymentHash: string;
+  /** The invoice's amount. */
   readonly amountMsat: bigint;
+  /** What the wallet received for it: at least `amountMsat` (a payer may overpay an invoice); less, or none, never counts. */
+  readonly receivedMsat: bigint;
   /** 64 lowercase hex. */
   readonly descriptionHash: string;
   /** Unix seconds. */
@@ -223,17 +233,20 @@ export interface Settled {
 
 /**
  * Whether a settled payment counts as received for zap request `zr` (SNP-05 §Zaps, Received): a payment hash, the
- * request validly
- * signed with exactly one amount equal to the invoice's, and the invoice's description hash the SHA-256 of its
- * canonical serialization. Returns the parsed request, or why not.
+ * request validly signed with exactly one amount equal to the invoice's, at least that much received, and the
+ * invoice's description hash the SHA-256 of its canonical serialization. A zap receipt (kind:9735) is never proof;
+ * only the payee's wallet confirms a payment. Returns the parsed request and the excess — what the payer sent above
+ * the request's amount: the payment counts at the amount, and the payee holds the excess for refund under the same
+ * payment hash — or why not.
  */
-export function received(zr: unknown, s: Settled): { ok: true; zap: ZapRequest } | { ok: false; reason: ZapRefusal } {
+export function received(zr: unknown, s: Settled): { ok: true; zap: ZapRequest; excessMsat: bigint } | { ok: false; reason: ZapRefusal } {
   if (!isPaymentHash(s.paymentHash)) return { ok: false, reason: "a settled payment without its payment hash" };
   const z = parseZapRequest(zr);
   if (!z.ok) return z;
   if (s.amountMsat !== z.zap.amountMsat) return { ok: false, reason: "invoice amount is not the zap request's amount" };
+  if (typeof s.receivedMsat !== "bigint" || s.receivedMsat < s.amountMsat) return { ok: false, reason: "received amount missing or below the invoice amount" };
   if (descriptionHash(zr as NostrEvent) !== s.descriptionHash) return { ok: false, reason: "invoice description hash is not the SHA-256 of the canonical serialization" };
-  return z;
+  return { ...z, excessMsat: s.receivedMsat - s.amountMsat };
 }
 
 /** Whether `h` is a payment hash a wallet reported: 64 lowercase hex, not all zero (the zero hash is none). */

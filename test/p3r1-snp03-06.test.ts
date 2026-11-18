@@ -201,8 +201,10 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   const id = (n: number) => n.toString(16).padStart(64, "0");
   const OFFER = "ab".repeat(32);
   const PAYEE = "cd".repeat(32);
+  const ISSUER = "e1".repeat(32);
   // periods 1..5, receipt id(k) the final part of period k unless notFinal lists it
   const ledger = (o: { paid?: number[]; notFinal?: number[]; payee?: string } = {}): snp05.Ledger => ({
+    issuer: () => ISSUER,
     payee: () => o.payee ?? PAYEE,
     allFinal: (s) => !(o.notFinal ?? []).some((p) => p >= s.from && p <= s.to),
     receipt: (r) => {
@@ -212,7 +214,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     owed: (s) => BigInt(s.to - s.from + 1) * 10n,
     paid: (s) => (o.paid ?? []).some((p) => p >= s.from && p <= s.to),
   });
-  const zap = (tags: string[][], amount: bigint) => ({ amountMsat: amount, tags });
+  const zap = (tags: string[][], amount: bigint, signer = ISSUER) => ({ signer, amountMsat: amount, tags });
 
   it("a forged or missing payee tag never pays: another key, two tags, an empty value", () => {
     const settles = ["settles", id(1), "10"];
@@ -239,36 +241,79 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     for (const last of ["", "x", "AB".repeat(32), `${id(3)}0`]) expect(() => snp05.parseSettles([["settles", id(1), "30", last]], 30n), last).toThrow(snp05.SettlesError);
   });
 
-  it("planSettles folds only a contiguous run; a gap leaves the rest for a later zap", () => {
+  it("planSettles folds the run with the most periods owed, whole; a gap never sits inside a range (P3R2-COR-01)", () => {
     const owed = (periods: number[]) => periods.map((p) => ({ receipt: id(p + 1), period: p, msat: 1n }));
     const contiguous = snp05.planSettles(owed(Array.from({ length: 30 }, (_, i) => i)));
-    expect(contiguous.tags).toHaveLength(snp05.MAX_SETTLES);
-    expect(contiguous.tags[0]).toEqual({ first: id(1), msat: 7n, last: id(7) });
+    expect(contiguous.tags).toEqual([{ first: id(1), msat: 30n, last: id(30) }]); // one range over all of them
     expect(contiguous.rest).toEqual([]);
-    // a gap after the first period: a run of one is no range, the 24 oldest one tag each, 6 left
+    // a gap after the first period: the run of 29 behind it folds, the isolated oldest follows as a single tag
     const gap = snp05.planSettles(owed([0, ...Array.from({ length: 29 }, (_, i) => i + 2)]));
-    expect(gap.tags.every((t) => t.last === undefined)).toBe(true);
-    expect(gap.tags).toHaveLength(snp05.MAX_SETTLES);
-    expect(gap.rest.map((d) => d.period)).toEqual([25, 26, 27, 28, 29, 30]);
-    // the run stops at a gap: the range never spans it
+    expect(gap.tags).toEqual([{ first: id(3), msat: 29n, last: id(31) }, { first: id(1), msat: 1n }]);
+    expect(gap.rest).toEqual([]);
+    // two runs: the longer folds, the shorter as single tags; the range never spans the gap
     const run = snp05.planSettles(owed([0, 1, 2, 4, ...Array.from({ length: 26 }, (_, i) => i + 5)]));
-    expect(run.tags[0]).toEqual({ first: id(1), msat: 3n, last: id(3) });
-    expect(run.tags.slice(1).every((t) => t.last === undefined)).toBe(true);
-    expect(run.rest.length).toBe(30 - 3 - (snp05.MAX_SETTLES - 1));
+    expect(run.tags[0]).toEqual({ first: id(5), msat: 27n, last: id(31) });
+    expect(run.tags.slice(1)).toEqual([0, 1, 2].map((p) => ({ first: id(p + 1), msat: 1n })));
+    // a tie folds the oldest run
+    const later = Array.from({ length: 30 }, (_, i) => i + 40);
+    const tie = snp05.planSettles(owed([...Array.from({ length: 30 }, (_, i) => i), ...later]));
+    expect(tie.tags[0]).toEqual({ first: id(1), msat: 30n, last: id(30) });
+    expect(tie.tags.slice(1).map((t) => t.first)).toEqual(later.slice(0, snp05.MAX_SETTLES - 1).map((p) => id(p + 1)));
+    expect(tie.rest.map((d) => d.period)).toEqual(later.slice(snp05.MAX_SETTLES - 1));
+  });
+
+  it("planSettles: a 0-msat period only joins two runs inside a range — never a single tag, a range end, or left over (P3R2-COR-03)", () => {
+    const at = (p: number, msat: bigint) => ({ receipt: id(p + 1), period: p, msat });
+    const many = Array.from({ length: 30 }, (_, i) => at(i, i === 0 || i === 29 || i === 10 ? 0n : 1n));
+    const r = snp05.planSettles(many);
+    expect(r.tags).toEqual([{ first: id(2), msat: 27n, last: id(29) }]); // trimmed to ends owed something; 10 inside
+    expect(r.rest).toEqual([]);
+    expect(snp05.planSettles([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [] });
+    expect(() => snp05.planSettles([at(0, 0n), at(1, 0n)])).toThrow(snp05.SettlesError); // nothing owed
+    expect(() => snp05.planSettles([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
+  });
+
+  it("checkPayout: a 0-msat single tag, a range end owed nothing, or a range of one period never pays (COR-03, COR-06)", () => {
+    const l = { ...ledger(), owed: (s: snp05.Span) => (s.from === s.to && (s.from === 1 || s.from === 3) ? 0n : BigInt(s.to - s.from + 1) * 10n) };
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "0"]], 0n), l)).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n), l)).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10", id(2)]], 10n), ledger())).toThrow(snp05.SettlesError);
+  });
+
+  it("checkPayout: only the issuer's zap request is a payout; a stranger's settles and blocks nothing (P3R2-AUD-04)", () => {
+    const z = (signer: string) => zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n, signer);
+    expect(snp05.checkPayout(z(ISSUER), ledger())).toHaveLength(1);
+    for (const signer of ["", PAYEE, "ab".repeat(32), ISSUER.toUpperCase()]) expect(() => snp05.checkPayout(z(signer), ledger()), signer).toThrow(snp05.PayoutSignerError);
+    expect(() => snp05.checkPayout({ amountMsat: 10n, tags: z(ISSUER).tags }, ledger())).toThrow(snp05.PayoutSignerError); // no signer read
   });
 
   it("ln: payouts — the payee is ln:<guest>, one period tag per (offer, start), never paid twice, no settles beside them", () => {
     const tags = (ps: snp05.LnPeriod[]) => [["payee", "ln:alice@example.com"], ...ps.map(snp05.lnPeriodTag)];
     const p1 = { offer: OFFER, start: 0, end: 3600, msat: 5n };
     const p2 = { offer: OFFER, start: 3600, end: 7200, msat: 7n };
-    const z = snp05.lnGuestPayout("alice@example.com", [p1, p2]);
+    const z = { ...snp05.lnGuestPayout("alice@example.com", [p1, p2]), signer: ISSUER };
     expect(z.amountMsat).toBe(12n);
-    expect(snp05.checkLnGuestPayout(z, "alice@example.com", () => false)).toEqual([p1, p2]);
-    expect(() => snp05.checkLnGuestPayout(z, "alice@example.com", (o, s) => o === OFFER && s === 3600)).toThrow(snp05.SettlesError); // replayed
-    expect(() => snp05.checkLnGuestPayout(z, "bob@example.com", () => false)).toThrow(snp05.PayeeError); // forged payee
-    expect(() => snp05.checkLnGuestPayout({ amountMsat: 10n, tags: tags([p1, { ...p1, msat: 5n }]) }, "alice@example.com", () => false)).toThrow(snp05.SettlesError); // one period twice
-    expect(() => snp05.checkLnGuestPayout({ amountMsat: 5n, tags: [...tags([p1]), ["settles", id(1), "5"]] }, "alice@example.com", () => false)).toThrow(snp05.SettlesError);
-    expect(() => snp05.checkLnGuestPayout({ amountMsat: 0n, tags: tags([{ ...p1, msat: 0n }]) }, "alice@example.com", () => false)).toThrow(snp05.SettlesError); // a zero zap
+    const owed = [p1, p2];
+    const ln = (paid: (o: string, s: number) => boolean = () => false, list = owed): snp05.LnLedger => ({
+      issuer: () => ISSUER,
+      owed: (o, s) => list.find((p) => p.offer === o && p.start === s),
+      paid,
+    });
+    const at = (amountMsat: bigint, t: string[][]) => ({ signer: ISSUER, amountMsat, tags: t });
+    expect(snp05.checkLnGuestPayout(z, "alice@example.com", ln())).toEqual([p1, p2]);
+    expect(() => snp05.checkLnGuestPayout(z, "alice@example.com", ln((o, s) => o === OFFER && s === 3600))).toThrow(snp05.SettlesError); // replayed
+    expect(() => snp05.checkLnGuestPayout(z, "bob@example.com", ln())).toThrow(snp05.PayeeError); // forged payee
+    expect(() => snp05.checkLnGuestPayout({ ...z, signer: PAYEE }, "alice@example.com", ln())).toThrow(snp05.PayoutSignerError); // a stranger's zap
+    expect(() => snp05.checkLnGuestPayout(at(10n, tags([p1, { ...p1, msat: 5n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // one period twice
+    expect(() => snp05.checkLnGuestPayout(at(5n, [...tags([p1]), ["settles", id(1), "5"]]), "alice@example.com", ln())).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkLnGuestPayout(at(0n, tags([{ ...p1, msat: 0n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // a zero zap
+    // P3R2-MON-06: exactly the owed msat and the period's own bounds
+    expect(() => snp05.checkLnGuestPayout(at(4n, tags([{ ...p1, msat: 4n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // short
+    expect(() => snp05.checkLnGuestPayout(at(6n, tags([{ ...p1, msat: 6n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // long
+    expect(() => snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, end: 3599 }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // wrong end
+    expect(() => snp05.checkLnGuestPayout(at(5n, tags([{ ...p1, start: 1, end: 3600 }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // not a period start
+    expect(() => snp05.checkLnGuestPayout(at(5n, tags([p1])), "alice@example.com", ln(undefined, [p2]))).toThrow(snp05.SettlesError); // not owed
+    expect(() => snp05.lnGuestPayout("alice@example.com", [p1, { ...p2, msat: 0n }])).toThrow(snp05.SettlesError); // 0 msat is not in form
   });
 
   it("ln: period bounds: start < end, both at most 2^53 − 1, canonical decimals", () => {
@@ -301,13 +346,13 @@ describe("snp06 P3 R1: the customer's limit, payments by hash", () => {
     return snp06.checkQuote({ quote: c.quote, order: o.order, orderId: c.order.id, terms: snp06.termsOf(p.value), now: c.now, margin: c.margin, paidBefore: false, ...(maxMsat === undefined ? {} : { maxMsat }) });
   };
 
-  it("an unpriced quote is never paid without a limit; at the limit yes, one msat over no; 0 and negative are no limit", () => {
+  it("an unpriced quote is never paid without a limit; at the limit yes, one msat over no; a limit of 0 refuses every quote (P3R2-COR-07)", () => {
     const amount = snp06.parseQuote(unpriced.quote)!.amountMsat;
     expect(check(unpriced)).toEqual({ pay: false, reason: "unpriced" });
-    expect(check(unpriced, 0n)).toEqual({ pay: false, reason: "unpriced" });
-    expect(check(unpriced, -amount)).toEqual({ pay: false, reason: "unpriced" });
+    expect(check(unpriced, 0n)).toEqual({ pay: false, reason: "over-own-limit" });
+    expect(check(unpriced, -amount)).toEqual({ pay: false, reason: "over-own-limit" });
     expect(check(unpriced, amount).pay).toBe(true);
-    expect(check(unpriced, amount - 1n)).toEqual({ pay: false, reason: "over-limit" });
+    expect(check(unpriced, amount - 1n)).toEqual({ pay: false, reason: "over-own-limit" });
     expect(check(unpriced, 1n << 200n).pay).toBe(true);
   });
 
@@ -320,23 +365,24 @@ describe("snp06 P3 R1: the customer's limit, payments by hash", () => {
     const book = new snp06.OrderBook(cfg);
     await book.receive(c.order, c.now, () => BigInt(c.price));
     const good = c.steps[1];
-    const settle = (h: string, amount = good.amount) => ({ paymentHash: h, amountMsat: BigInt(amount), descriptionHash: snp05.descriptionHash(good.zap_request)!, settledAt: good.settled_at });
+    const settle = (h: string, amount = good.amount, received = amount) => ({ paymentHash: h, amountMsat: BigInt(amount), receivedMsat: BigInt(received), descriptionHash: snp05.descriptionHash(good.zap_request)!, settledAt: good.settled_at });
     const h1 = "a1".repeat(32);
     const first = book.payment(good.zap_request, settle(h1), good.now);
     expect(first.outcome).toBe("taken");
     expect(first.messages).toHaveLength(1);
     const replay = book.payment(good.zap_request, settle(h1), good.now);
     expect(replay).toEqual({ messages: [], outcome: "taken" });
-    expect(book.get(c.order.id)!.held ?? []).toHaveLength(0);
+    expect(book.heldFor(c.order.id)).toHaveLength(0);
     const h2 = "a2".repeat(32);
     expect(book.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
     expect(book.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
-    expect(book.get(c.order.id)!.held).toHaveLength(1);
+    expect(book.heldFor(c.order.id)).toHaveLength(1);
     const restarted = new snp06.OrderBook(cfg);
     expect(restarted.payment(good.zap_request, settle(h1), good.now)).toEqual({ messages: [], outcome: "taken" });
     expect(restarted.payment(good.zap_request, settle(h2), good.now).outcome).toBe("second");
-    expect(restarted.get(c.order.id)!.held).toHaveLength(1);
+    expect(restarted.heldFor(c.order.id)).toHaveLength(1);
     expect(restarted.payment(good.zap_request, settle("00".repeat(32)), good.now).outcome).toBe("none"); // no hash: never counts
     expect(restarted.payment(good.zap_request, settle(h1.toUpperCase()), good.now).outcome).toBe("none"); // not lowercase hex
+    expect(restarted.payment(good.zap_request, settle("a3".repeat(32), good.amount, String(BigInt(good.amount) - 1n)), good.now).outcome).toBe("none"); // less received
   });
 });

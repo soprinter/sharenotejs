@@ -46,8 +46,8 @@ export interface CustomerConfig {
   readonly margin?: number;
   /**
    * The most the customer pays for this order's quote, in msat, set before it orders (`checkQuote`'s `maxMsat`):
-   * required to pay a provider whose terms price nothing, never above the announced cap otherwise. Absent or ≤ 0:
-   * none.
+   * required to pay a provider whose terms price nothing, never above the announced cap otherwise. Absent: none set;
+   * 0: a limit no quote meets.
    */
   readonly maxMsat?: bigint;
   /** Where the order's phase is kept; absent ⇒ a fresh {@link MemoryPhases}. The ledger keeps the checked notes. */

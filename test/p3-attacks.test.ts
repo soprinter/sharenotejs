@@ -355,34 +355,63 @@ describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () 
     await b.receive(c.order, c.now, () => BigInt(c.price));
     return b;
   };
-  const settle = (s: { zap_request: unknown; amount: string; settled_at: number; payment_hash?: string }) => ({
+  const settle = (s: { zap_request: unknown; amount: string; settled_at: number; payment_hash?: string; received?: string }) => ({
     paymentHash: s.payment_hash ?? "ab".repeat(32),
     amountMsat: BigInt(s.amount),
+    receivedMsat: BigInt(s.received ?? s.amount),
     descriptionHash: snp05.descriptionHash(s.zap_request as never) ?? "00".repeat(32),
     settledAt: s.settled_at,
   });
+  type Step = { zap_request: unknown; amount: string; settled_at: number; now: number; payment_hash?: string; op?: string };
 
-  it("a replayed paid zap is held, never takes the order twice; a held order is kept until refunded", async () => {
+  it("a replayed paid zap is held, never takes the order twice; a held order is kept until each payment is refunded", async () => {
     const b = await book();
-    const outcomes = c.steps.map((s: { zap_request: unknown; amount: string; settled_at: number; now: number }) => b.payment(s.zap_request, settle(s), s.now).outcome);
-    expect(outcomes).toEqual(c.expect.outcomes.map((o: [string, unknown]) => o[0]));
+    const pays = (c.steps as Step[]).filter((s) => s.op === undefined);
+    const outcomes = pays.map((s) => b.payment(s.zap_request, settle(s), s.now).outcome);
+    expect(outcomes).toEqual(c.expect.outcomes.filter((_: unknown, i: number) => c.steps[i].op === undefined).map((o: [string, unknown]) => o[0]));
     const id = c.order.id;
-    expect(b.get(id)!.held!.length).toBe(c.expect.held);
+    const held = b.heldFor(id);
+    expect(held.length).toBeGreaterThan(0);
     b.stop(id, "stopped", NOW);
     b.forget(Number.MAX_SAFE_INTEGER);
     expect(b.get(id)).toBeDefined(); // held payments keep the entry
-    b.refunded(id);
+    for (const r of held.slice(1)) expect(b.refunded(r.paymentHash, NOW)).toBe("refunded");
     b.forget(Number.MAX_SAFE_INTEGER);
+    expect(b.get(id)).toBeDefined(); // one payment still held: refunded one by one, never the order's all at once
+    expect(b.refunded(held[0]!.paymentHash, NOW)).toBe("refunded");
+    expect(b.refunded(held[0]!.paymentHash, NOW)).toBe("refunded"); // again: changes nothing
+    expect(b.refunded("cd".repeat(32), NOW)).toBe("not-held");
+    const T = 2_000_000_000; // past the order's expiration and KEEP after it ended
+    b.forget(T);
     expect(b.get(id)).toBeUndefined();
+    // P3F2-5: the hashes outlive the order: a refunded payment reported again is not held a second time
+    for (const s of pays) expect(b.payment(s.zap_request, settle(s), T + 1).outcome).not.toBe("none");
+    expect(b.held()).toEqual([]);
+    b.forget(T + snp06.HASH_KEEP - 1);
+    expect(b.paymentOf(held[0]!.paymentHash)).toBeDefined(); // kept HASH_KEEP after the order is forgotten
+    b.forget(T + snp06.HASH_KEEP);
+    expect(b.paymentOf(held[0]!.paymentHash)).toBeUndefined(); // then dropped: bounded memory
   });
 
-  it("a zap receipt alone, a request naming an unknown order or two orders, credits nothing", async () => {
+  it("a payment naming an unknown order is held whole by the provider; an overpayment's excess is held under the same hash (P3R2-MON-01, MON-05)", async () => {
+    const b = await book();
+    const s = c.steps[1];
+    const other = c.order.id.replace(/^./, (ch: string) => (ch === "0" ? "1" : "0"));
+    const zr = signEvent({ ...s.zap_request, tags: s.zap_request.tags.map((t: string[]) => (t[0] === "e" ? ["e", other] : t)) }, sk(SK.ALICE));
+    expect(b.payment(zr, settle({ ...s, zap_request: zr, payment_hash: "e1".repeat(32) }), s.now).outcome).toBe("unknown");
+    expect(b.held()).toEqual([expect.objectContaining({ order: other, outcome: "unknown", heldMsat: BigInt(s.amount) })]);
+    const over = b.payment(s.zap_request, settle({ ...s, payment_hash: "f1".repeat(32), received: String(BigInt(s.amount) + 5n) }), s.now);
+    expect(over.outcome).toBe("taken");
+    expect(b.paymentOf("f1".repeat(32))).toMatchObject({ outcome: "taken", heldMsat: 5n, refunded: false });
+    expect(b.heldFor(c.order.id).map((r) => r.heldMsat)).toEqual([5n]);
+  });
+
+  it("a zap receipt alone, a request naming two orders, or an amount off the invoice credits nothing", async () => {
     const b = await book();
     const s = c.steps[1];
     expect(b.payment({ ...s.zap_request, kind: 9735 }, settle(s), s.now).outcome).toBe("none");
-    const other = c.order.id.replace(/^./, (ch: string) => (ch === "0" ? "1" : "0"));
     expect(b.payment(s.zap_request, { ...settle(s), amountMsat: 1n }, s.now).outcome).toBe("none");
-    expect(b.get(other)).toBeUndefined();
+    expect(b.held()).toEqual([]);
   });
 });
 

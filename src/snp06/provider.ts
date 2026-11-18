@@ -16,6 +16,11 @@ import { type OrderState, type Status, isFinal, statusTemplate } from "./status.
 export const KEEP = 30 * 24 * 60 * 60;
 /** How long a provider keeps an order it refused, at most (or until its expiration, if sooner): 10 minutes, in seconds. */
 export const KEEP_REFUSED = 600;
+/**
+ * How long a provider keeps a payment hash after its last change, and after forgetting its order: the order retention
+ * ({@link KEEP}) plus 30 days, in all at least as long as a wallet reports a payment again, in seconds.
+ */
+export const HASH_KEEP = 30 * 24 * 60 * 60;
 
 /** A provider's settings. */
 export interface ProviderConfig {
@@ -108,14 +113,6 @@ export interface Entry {
   /** When the quote was issued. */
   readonly quotedAt?: number;
   readonly paid: boolean;
-  /** The payment hash of the payment that took the order: the same payment seen again changes nothing. */
-  readonly paidHash?: string;
-  /**
-   * Payments received for the order that do not take it — settled after its quote expired, a second one, or another
-   * amount — kept for the operator to refund, never silently (SNP-06 §Paying, step 5). An entry holding one is not
-   * forgotten until {@link OrderBook.refunded}.
-   */
-  readonly held?: readonly HeldPayment[];
   readonly notes: readonly string[];
   /** When it became done or failed. */
   readonly ended?: number;
@@ -128,20 +125,26 @@ export interface ProviderEntry extends Entry {
 }
 
 /**
- * Where an order book keeps its entries: everything it needs to resume — a new book over the same store answers
- * exactly as the old one would. It is synchronous; `save` is called after every change of an entry, `delete` when
- * it is forgotten.
+ * Where an order book keeps its entries and its payment records: everything it needs to resume — a new book over the
+ * same store answers exactly as the old one would. It is synchronous; `save` is called after every change of an
+ * entry, `delete` when it is forgotten; `savePayment`, `deletePayment` and `loadPayments` do the same for the payment
+ * records, which outlive their orders (SNP-06 §Paying, step 6).
  */
 export interface ProviderStore {
   /** Every entry, read once when the order book is made. */
   load(): Iterable<ProviderEntry>;
   save(e: ProviderEntry): void;
   delete(id: string): void;
+  /** Every payment record, read once when the order book is made. */
+  loadPayments(): Iterable<PaymentRecord>;
+  savePayment(r: PaymentRecord): void;
+  deletePayment(paymentHash: string): void;
 }
 
 /** An in-memory {@link ProviderStore}, the default. */
 export class MemoryProviderStore implements ProviderStore {
   private readonly entries = new Map<string, ProviderEntry>();
+  private readonly payments = new Map<string, PaymentRecord>();
   load(): ProviderEntry[] {
     return [...this.entries.values()].map(copyEntry);
   }
@@ -151,10 +154,19 @@ export class MemoryProviderStore implements ProviderStore {
   delete(id: string): void {
     this.entries.delete(id);
   }
+  loadPayments(): PaymentRecord[] {
+    return [...this.payments.values()].map((r) => ({ ...r }));
+  }
+  savePayment(r: PaymentRecord): void {
+    this.payments.set(r.paymentHash, { ...r });
+  }
+  deletePayment(paymentHash: string): void {
+    this.payments.delete(paymentHash);
+  }
 }
 
 function copyEntry<T extends Entry>(e: T): T {
-  return { ...e, notes: [...e.notes], ...(e.held ? { held: e.held.map((h) => ({ ...h })) } : {}) };
+  return { ...e, notes: [...e.notes] };
 }
 
 /** What a received payment does to the order book (SNP-06 §Paying). */
@@ -169,18 +181,37 @@ export type PaymentOutcome =
   | "second"
   /** Naming the order with an amount other than its quote's: held for refund. */
   | "amount"
-  /** Naming an order the provider does not hold: the caller holds it for refund. */
+  /** Naming an order the provider does not hold: held whole by the provider for refund. */
   | "unknown";
 
-/** A payment kept for the operator to refund: one per payment hash, so exactly that payment is refunded. */
-export interface HeldPayment {
+/**
+ * The provider's memory of one payment, by its payment hash (SNP-06 §Paying, step 6): what it did, and what of it is
+ * held for the operator to refund. A provider keeps every record it made — taken, held or refunded — while it holds
+ * the record's order and for at least {@link HASH_KEEP} after the later of the record's last change and the order
+ * being forgotten, so the same payment reported again (a wallet re-delivering it, a step-4 lookup, a reconciliation
+ * after a restart) changes nothing, even once it was refunded or its order forgotten.
+ */
+export interface PaymentRecord {
+  /** 64 lowercase hex. */
   readonly paymentHash: string;
+  /** The order the zap request named in its one `e` tag. */
+  readonly order: string;
   readonly outcome: PaymentOutcome;
+  /** The zap request's amount: what the invoice was for. */
   readonly amountMsat: bigint;
+  /** What is held for refund: all received for a payment that took no order, the excess above the quote for one that took it (0n: nothing). */
+  readonly heldMsat: bigint;
+  /** The operator refunded `heldMsat` ({@link OrderBook.refunded}). */
+  readonly refunded: boolean;
   readonly settledAt: number;
   /** The event id of the zap request it paid. */
   readonly zapRequest: string;
+  /** The earliest time the record may be forgotten, once its order is forgotten and nothing of it is held unrefunded. */
+  readonly until: number;
 }
+
+/** Whether a record holds money not yet refunded. */
+export const isHeld = (r: PaymentRecord): boolean => r.heldMsat > 0n && !r.refunded;
 
 type Held = { -readonly [K in keyof ProviderEntry]: ProviderEntry[K] } & { notes: string[] };
 
@@ -219,6 +250,7 @@ export class PriceError extends Error {
  */
 export class OrderBook {
   private readonly orders = new Map<string, Held>();
+  private readonly payments = new Map<string, PaymentRecord>();
   private readonly services: ReadonlyMap<string, Terms>;
   private readonly store: ProviderStore;
   private arrivals = 0;
@@ -233,6 +265,12 @@ export class OrderBook {
       this.orders.set(e.id, copyEntry(e) as Held);
       this.arrivals = Math.max(this.arrivals, e.arrival);
     }
+    for (const r of this.store.loadPayments()) this.payments.set(r.paymentHash, { ...r });
+  }
+
+  private savePayment(r: PaymentRecord): void {
+    this.store.savePayment({ ...r });
+    this.payments.set(r.paymentHash, r);
   }
 
   private save(e: Held): void {
@@ -357,16 +395,16 @@ export class OrderBook {
 
   /**
    * Applies, at `now`, a payment the provider's own wallet confirmed settled for zap request `zr` (SNP-06 §Paying,
-   * steps 3 and 5): it counts only when SNP-05 `received` holds and the request names one order in exactly one `e`. A
-   * payment of the quote's amount settled at or before the quote's expiration takes the order — even when matched
-   * after it — and queues it. A payment settled later, a second one, or one of another amount is held on the order
-   * for refund, never silently kept; one naming an order the provider does not hold is `unknown`, for the caller to
-   * hold. A zap receipt alone credits nothing.
+   * steps 3, 5 and 6): it counts only when SNP-05 `received` holds and the request names one order in exactly one
+   * `e`. A payment of the quote's amount settled at or before the quote's expiration takes the order — even when
+   * matched after it — and queues it; anything received above the quote is held for refund. A payment settled later,
+   * a second one, one of another amount, or one naming an order the provider does not hold is held whole for refund,
+   * never silently kept. A zap receipt alone credits nothing.
    *
-   * A payment is its payment hash: the same hash matched again — a wallet re-delivering a notification, a lookup
-   * after a restart — returns the outcome it got the first time and changes nothing (no message, no second held
-   * entry); a payment with another hash is another payment, even for the same zap request. The hashes are kept on the
-   * entry (`paidHash`, `held[].paymentHash`), so this holds across a restart.
+   * A payment is its payment hash: it is looked up among the provider's payment records before the order is, so the
+   * same hash matched again returns the outcome it got the first time and changes nothing (no message, nothing held
+   * twice) — after a restart, after it was refunded, and after its order was forgotten; a payment with another hash
+   * is another payment, even for the same zap request.
    */
   payment(zr: unknown, s: Settled, now: number): { messages: ProviderMessage[]; outcome: PaymentOutcome } {
     const z = received(zr, s);
@@ -375,29 +413,54 @@ export class OrderBook {
     const es = z.zap.tags.filter((t) => t[0] === "e");
     const orderId = es.length === 1 ? (es[0]![1] ?? "") : "";
     if (orderId === "") return none;
-    const e = this.orders.get(orderId);
-    if (!e) return { messages: [], outcome: "unknown" };
-    if (e.paidHash === s.paymentHash) return { messages: [], outcome: "taken" };
-    const seen = e.held?.find((h) => h.paymentHash === s.paymentHash);
-    if (seen) return { messages: [], outcome: seen.outcome };
+    const known = this.payments.get(s.paymentHash);
+    if (known) return { messages: [], outcome: known.outcome };
+    const base = { paymentHash: s.paymentHash, order: orderId, amountMsat: z.zap.amountMsat, refunded: false, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id, until: now + HASH_KEEP };
     const hold = (outcome: PaymentOutcome) => {
-      e.held = [...(e.held ?? []), { paymentHash: s.paymentHash, outcome, amountMsat: z.zap.amountMsat, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id }];
-      this.save(e);
+      this.savePayment({ ...base, outcome, heldMsat: z.zap.amountMsat + z.excessMsat });
       return { messages: [], outcome };
     };
+    const e = this.orders.get(orderId);
+    if (!e) return hold("unknown");
     if (!quoted(e)) return hold("second");
     if (z.zap.amountMsat !== e.quote!.amountMsat) return hold("amount");
     if (s.settledAt > e.quote!.expiration) return hold("late");
-    e.paidHash = s.paymentHash;
+    this.savePayment({ ...base, outcome: "taken", heldMsat: z.excessMsat });
     return { messages: this.paid(orderId, s.settledAt, now), outcome: "taken" };
   }
 
-  /** Clears the payments held on an order once its operator refunded them; the order may then be forgotten. */
-  refunded(id: string): void {
-    const e = this.orders.get(id);
-    if (!e?.held?.length) return;
-    delete e.held;
-    this.save(e);
+  /**
+   * Records, at `now`, that the operator refunded the payment with payment hash `paymentHash` — one payment, never
+   * every payment of an order (SNP-06 §Paying, step 6): a payment held after the operator listed the others stays
+   * held. The record is kept ({@link HASH_KEEP} from now), so the same payment reported again is not held a second
+   * time. Refunding a payment already refunded changes nothing (`refunded`); one the provider holds nothing for is
+   * `not-held`.
+   */
+  refunded(paymentHash: string, now: number): "refunded" | "not-held" {
+    const r = this.payments.get(paymentHash);
+    if (r?.refunded) return "refunded";
+    if (!r || !isHeld(r)) return "not-held";
+    this.savePayment({ ...r, refunded: true, until: Math.max(r.until, now + HASH_KEEP) });
+    return "refunded";
+  }
+
+  /** The payments held for refund and not yet refunded, oldest settled first (then by hash): what the operator refunds, each by its hash. */
+  held(): PaymentRecord[] {
+    return [...this.payments.values()]
+      .filter(isHeld)
+      .sort((a, b) => a.settledAt - b.settledAt || (a.paymentHash < b.paymentHash ? -1 : a.paymentHash > b.paymentHash ? 1 : 0))
+      .map((r) => ({ ...r }));
+  }
+
+  /** The payments held for an order and not yet refunded ({@link held}, of that order). */
+  heldFor(order: string): PaymentRecord[] {
+    return this.held().filter((r) => r.order === order);
+  }
+
+  /** The provider's record of a payment hash. */
+  paymentOf(paymentHash: string): PaymentRecord | undefined {
+    const r = this.payments.get(paymentHash);
+    return r && { ...r };
   }
 
   /** A queued order starts being mined: `mining`. */
@@ -435,16 +498,27 @@ export class OrderBook {
 
   /**
    * Forgets every refused order once its expiration has come or {@link KEEP_REFUSED} passed since its refusal,
-   * whichever is first, and every taken order once its expiration has come and it ended at least {@link KEEP} ago.
+   * whichever is first, and every taken order once its expiration has come and it ended at least {@link KEEP} ago;
+   * never one with a payment held for it and not refunded. The payment records of a forgotten order are kept
+   * {@link HASH_KEEP} longer; a record whose order is gone, with nothing held unrefunded, is dropped once its `until`
+   * has come.
    */
   forget(now: number): void {
-    for (const [id, e] of this.orders) {
+    const held = new Set<string>();
+    for (const r of this.payments.values()) if (isHeld(r)) held.add(r.order);
+    for (const e of [...this.orders.values()].sort((a, b) => a.arrival - b.arrival)) {
       const refusedGone = !e.taken && Math.min(e.expiration, e.ended! + KEEP_REFUSED) <= now;
       const takenGone = e.taken && e.expiration <= now && e.state !== undefined && isFinal(e.state) && e.ended! + KEEP <= now;
-      if ((refusedGone || takenGone) && !(e.held && e.held.length > 0)) {
-        this.orders.delete(id);
-        this.store.delete(id);
+      if ((refusedGone || takenGone) && !held.has(e.id)) {
+        for (const r of [...this.payments.values()]) if (r.order === e.id && r.until < now + HASH_KEEP) this.savePayment({ ...r, until: now + HASH_KEEP });
+        this.store.delete(e.id);
+        this.orders.delete(e.id);
       }
+    }
+    for (const [h, r] of [...this.payments]) {
+      if (this.orders.has(r.order) || isHeld(r) || r.until > now) continue;
+      this.store.deletePayment(h);
+      this.payments.delete(h);
     }
   }
 }

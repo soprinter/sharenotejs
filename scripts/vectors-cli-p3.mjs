@@ -244,6 +244,7 @@ async function outcome(c) {
     case "check_payout": {
       const receipts = c.receipts ?? {};
       const ledger = {
+        issuer: () => c.issuer ?? "",
         payee: () => c.payee ?? "",
         allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
         receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
@@ -251,7 +252,7 @@ async function outcome(c) {
         paid: (s) => (c.paid ?? []).some((p) => !s.pot && p >= s.from && p <= s.to),
       };
       try {
-        const spans = snp05.checkPayout({ amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
+        const spans = snp05.checkPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, ledger);
         return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]) };
       } catch (e) {
         if (e instanceof snp05.SettlesError) return { ok: false, spans: null };
@@ -259,9 +260,18 @@ async function outcome(c) {
       }
     }
     case "ln_payout": {
-      const paid = (offer, start) => (c.ln_paid ?? []).some((p) => p.length === 2 && p[0] === offer && String(p[1]) === String(start));
+      // ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed; ln_paid the (offer, start)
+      // already paid by the issuer's zaps
+      const ledger = {
+        issuer: () => c.issuer ?? "",
+        owed: (offer, start) => {
+          const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
+          return o && { end: Number(o[2]), msat: big(String(o[3])) };
+        },
+        paid: (offer, start) => (c.ln_paid ?? []).some((p) => p.length === 2 && p[0] === offer && String(p[1]) === String(start)),
+      };
       try {
-        const ps = snp05.checkLnGuestPayout({ amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", paid);
+        const ps = snp05.checkLnGuestPayout({ signer: c.signer ?? "", amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", ledger);
         return { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
       } catch (e) {
         if (e instanceof snp05.SettlesError) return { ok: false, periods: null };
@@ -308,26 +318,46 @@ async function outcome(c) {
       return to ? { address: to.address, relays: [...to.relays] } : { address: null, relays: null };
     }
     case "payment_script": {
+      // steps: a payment the wallet confirms (no op; received absent: the amount); "refund" the operator refunding
+      // payment_hash; "forget" the provider forgetting what it may at now (["forget", whether the order is still
+      // held]); "unpaid" the order's lookup finding no payment at now (["unpaid", the state sent or null])
       const p = mustProvider(c.announcement);
       const book = new snp06.OrderBook({ pubkey: p.event.pubkey, services: new Map([[p.d, snp06.termsOf(p)]]), quoteTtl: 600 });
       const price = big(c.price);
       await book.receive(ev(c.order), c.now ?? 0, () => price);
+      // a payment hash as the wallet reported it: 32 bytes of hex (either case), else none (the zero hash)
+      const hashOf = (h) => (typeof h === "string" && /^(?:[0-9a-fA-F]{2}){32}$/.test(h) ? h.toLowerCase() : "0".repeat(64));
       const outcomes = [];
       for (const s of c.steps ?? []) {
+        if (s.op === "refund") {
+          outcomes.push([book.refunded(hashOf(s.payment_hash), s.now ?? 0), null]);
+          continue;
+        }
+        if (s.op === "unpaid") {
+          const m = book.unpaid(c.order.id, s.now ?? 0)[0];
+          outcomes.push(["unpaid", m && m.type === "status" ? m.status.state : null]);
+          continue;
+        }
+        if (s.op === "forget") {
+          book.forget(s.now ?? 0);
+          outcomes.push(["forget", book.get(c.order.id) !== undefined]);
+          continue;
+        }
+        if (s.op !== undefined && s.op !== "") throw new Error(`payment step op ${JSON.stringify(s.op)}`);
         const zr = ev(s.zap_request);
         let hash = "0".repeat(64);
         if (s.description_hash !== null && s.description_hash !== undefined) {
           if (!bytes.isLowerHexOf(s.description_hash, 32)) throw new Error("hash");
           hash = s.description_hash;
         } else hash = snp05.descriptionHash(zr) ?? hash;
-        // the payment hash as the wallet reported it: 32 bytes of hex (either case), else none (the zero hash)
-        const ph = typeof s.payment_hash === "string" && /^(?:[0-9a-fA-F]{2}){32}$/.test(s.payment_hash) ? s.payment_hash.toLowerCase() : "0".repeat(64);
-        const r = book.payment(zr, { paymentHash: ph, amountMsat: big(s.amount), descriptionHash: hash, settledAt: s.settled_at ?? 0 }, s.now ?? 0);
+        const amount = big(s.amount);
+        const receivedMsat = s.received !== undefined && s.received !== "" ? big(s.received) : amount;
+        const r = book.payment(zr, { paymentHash: hashOf(s.payment_hash), amountMsat: amount, receivedMsat, descriptionHash: hash, settledAt: s.settled_at ?? 0 }, s.now ?? 0);
         const m = r.messages[0];
         outcomes.push([r.outcome, m && m.type === "status" ? m.status.state : null]);
       }
       const e = book.get(c.order.id);
-      return { outcomes, held: e?.held?.length ?? 0, paid: e?.paid ?? false };
+      return { outcomes, held: book.heldFor(c.order.id).length, held_msat: book.held().map((r) => [r.paymentHash, r.heldMsat.toString()]), paid: e?.paid ?? false };
     }
     case "cost": {
       const cap = snp06.orderCap(termsOf(ev(c.announcement)), mustOrder(ev(c.order)));
