@@ -36,6 +36,9 @@ Events from a relay or any other wire are read from their text with `nostr.readE
 exact keys once, integer literals, strict UTF-8, at most 65 536 values) before any typed reader sees them: a lenient
 decoder (`JSON.parse`, which keeps the last of two keys) can read one text as another event than the other SDKs.
 `verifyEvent` refuses objects no strict text gives (a key outside the seven, kind past 65535, a lone surrogate).
+A gift wrap's seal and rumor are read with `nostr.readPlaintext`, which also refuses U+FFFD in any string: a remote
+signer may already have replaced bad bytes. NSP call auth headers are read with `snp07.readAuthHeader`, never a
+lenient NIP-98 parser, and an NSP takes only the canonical protobuf of a submission (`snp07.readSubmission`).
 
 ## Examples
 

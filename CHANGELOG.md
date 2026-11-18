@@ -199,6 +199,39 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     payment's excess overpaid.
   - SNP-08: a status tag without its value (`d`, `e`, `state`, `g`, `z`, `queue`, `rate`, `reason`, `progress` short
     of two) is malformed; vector kind `ask_status`.
+- P3 R4 (parity with go-sharenote p3/integration d8fb722 and snps 7dd5cda: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included):
+  - SNP-01 (P3F4-10, P3F4O-4): `nostr.readPlaintext` reads a seal or rumor plaintext — `readEvent`, then U+FFFD in
+    content or any tag element (raw, `\ufffd` in either case, an unpaired surrogate escape) is `malformed`, before
+    the created_at bound; `snp08.unwrap` / `unwrapWith` read both layers with it, so a NIP-46 signer that already
+    replaced bad bytes drops the same wraps as the local key. `nostr.hasReplacement`. Vector kind `plaintext_read`.
+  - SNP-03/04 (P3F4-6, P3F4O-1/2): `snp03.isDomain` refuses a last label of all digits or `0x` + hex (dotted quads,
+    IPv4 shorthand) for NIP-05 names, `ln:` addresses, `lightning_address` and provider zap addresses; `bad-username`
+    why `nip05-root` for a bare domain (ASCII-lowercased DNS name whose part before the first `.` is no coin
+    address), before `pool-username` (`snp04.NIP05_ROOT_HELP`); `isBech32` is ASCII only, before any case mapping.
+  - SNP-05 (P3F4-7): `snp05.paidMsat` / `lnPaidMsat` — what an accepted payout adds to `<paid>`, a range once;
+    vector field `paid_msat`.
+  - SNP-07 (P3F4-1…5, 8, 9; P3F4S7-1…7):
+    - `readAuthHeader`: `Nostr ` (case-sensitive), at most 16 KiB (`MAX_AUTH_HEADER`), canonical padded base64,
+      then the strict event reader — anything else is no event (auth-invalid, bad-sig); vector input `header`.
+    - Canonical submissions: `readSubmission` (step 1: size, then byte for byte the canonical protobuf — fields in
+      order and once, minimal varints, no unknown field at any depth, bytes no parser reads included),
+      `submissionBytes`, `isCanonicalSubmission`, `decodeCanonicalSubmission`, `SubmissionFormError`;
+      `submissionDigest` hashes the canonical bytes (throws on unknown fields); `ownCheck` of a message with
+      unknown fields is `block-malformed`; reports re-run only on canonical bytes (`rerun`, once per report;
+      `disproves`).
+    - Report claims carry the receipt's `state` and `delivered`; `claimCounts`: withheld counts only over a pending,
+      not-delivered answer; `ReportCounter.notLanded`, a block upgraded to an accusation by any later counting
+      claim, whatever the order.
+    - A claim tag has exactly 3 elements; `parent.chain` must be `template.chain`; list caps before any entry
+      (`aux`, `receipt.body.chains` ≤ `MAX_REPORT_CHAINS` 255, `template.aux` ≤ `MAX_AUX_ENTRIES`, branches ≤
+      `MAX_REPORT_BRANCH` 32; `fromProtoJson` takes `limits`); every claim's chain checked before any backing.
+    - `credit`: refusals in the order `cap-range` (new; a cap outside 31–400 d), `received`, `duplicate`,
+      `payment-horizon`; hashes kept 400 d; every stored integer (grace_used, zaps, paid_until, next.from, payment
+      records) and input outside uint64 is `overflow`, never a throw (P3R4-MON-03).
+    - Error codes: `time-roll`, `delta-parent`, `cap-range` added; `version-field`, `adjust-mismatch`,
+      `adjust-delta` dropped; `ERROR_CODES` pinned to SNP-07 §Error codes by a test.
+    - `parseFeatures` doc: the first 32 raw elements (P3R4-EXT-06).
 
 ### Removed
 
