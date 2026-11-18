@@ -1,13 +1,11 @@
-// A BOLT 11 writer for the tests only (the SDK reads invoices, it never writes one): every field and the signature
-// under the test's control, so each refusal of readBolt11 can be built on its own.
-import { secp256k1 } from "@noble/curves/secp256k1.js";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { wordsToBytes } from "../src/bech32.js";
-import { bigIntToBytes, fromHex } from "../src/bytes.js";
+// A bolt11 writer for the tests only (the SDK reads invoices, it never writes one): every field under the test's
+// control, so each rule of SNP-05's grammar (readBolt11, P3F10-2) can be built on its own. The signature is 104 words
+// of the test's choice: no reader reads it.
 
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-const N = secp256k1.CURVE.n;
+/** The bech32m checksum constant (BIP-350): a checksum under it does not read. */
+export const BECH32M = 0x2bc830a3;
 
 function polymod(values: number[]): number {
   let chk = 1;
@@ -37,84 +35,54 @@ export function toWords(b: Uint8Array): number[] {
   return out;
 }
 
-/** bech32 of words under hrp. */
-export function encodeWords(hrp: string, words: number[]): string {
+/** bech32 (or, with `constant`, bech32m) of words under hrp. */
+export function encodeWords(hrp: string, words: number[], constant = 1): string {
   const ex: number[] = [];
   for (let i = 0; i < hrp.length; i++) ex.push(hrp.charCodeAt(i) >> 5);
   ex.push(0);
   for (let i = 0; i < hrp.length; i++) ex.push(hrp.charCodeAt(i) & 31);
-  const chk = polymod([...ex, ...words, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const chk = (polymod([...ex, ...words, 0, 0, 0, 0, 0, 0]) ^ constant) >>> 0;
   let out = `${hrp}1`;
   for (const v of words) out += CHARSET[v];
   for (let i = 0; i < 6; i++) out += CHARSET[(chk >>> (5 * (5 - i))) & 31];
   return out;
 }
 
-/** One tagged field: its letter and its data words. */
+/** One tagged field: its type character and its data words. */
 export type Field = [letter: string, words: number[]];
 
 /** A field of bytes (p, s, h, n, d, …). */
 export const bytesField = (letter: string, b: Uint8Array): Field => [letter, toWords(b)];
-/** A field of a number, its minimal big-endian words (x, c, 9). */
-export const numField = (letter: string, n: number): Field => {
-  const w: number[] = [];
-  for (let v = n; v > 0; v = Math.floor(v / 32)) w.unshift(v % 32);
-  return [letter, w];
-};
-
-export const NODE_SK = bigIntToBytes(0x40de5n, 32);
-export const NODE_PUB = secp256k1.getPublicKey(NODE_SK, true);
 
 export interface InvoiceOptions {
   /** The hrp after "ln", the amount included; default `bc` and the amount in pico-btc. */
   readonly hrp?: string;
   readonly amountMsat?: bigint;
   readonly paymentHash: string;
-  /** The `h` field (hex); absent when `description` is given instead. */
+  /** An `h` field (hex); a `d` field when `description` is given instead. */
   readonly descriptionHash?: string;
   readonly description?: string;
-  /** Put the node's key in an `n` field. */
-  readonly withPayee?: boolean;
-  /** The fields after the default ones (p, s, h|d, [n]); or `fields` replaces them all. */
+  /** The fields after the default ones (p, s, h|d); or `fields` replaces them all. */
   readonly extra?: Field[];
   readonly fields?: Field[];
-  /** The signature as a high S (its recovery parity flipped, so it still recovers the same key). */
-  readonly highS?: boolean;
-  /** A recovery byte to write in place of the right one. */
-  readonly recovery?: number;
-  /** Sign with this key instead of the node's. */
-  readonly signer?: Uint8Array;
+  /** Words after the fields, before the signature (none by default). */
+  readonly tail?: number[];
+  /** The checksum constant: 1 (bech32, the default) or {@link BECH32M}. */
+  readonly constant?: number;
 }
 
-/** A signed BOLT 11 invoice. */
+/** A bolt11 invoice. */
 export function invoice(o: InvoiceOptions): string {
   const hrp = `ln${o.hrp ?? `bc${o.amountMsat === undefined ? "" : `${o.amountMsat * 10n}p`}`}`;
   const fields: Field[] = o.fields ?? [
-    bytesField("p", fromHex(o.paymentHash)),
+    bytesField("p", Buffer.from(o.paymentHash, "hex")),
     bytesField("s", new Uint8Array(32).fill(0x5e)),
-    o.description !== undefined ? bytesField("d", new TextEncoder().encode(o.description)) : bytesField("h", fromHex(o.descriptionHash ?? "00".repeat(32))),
-    ...(o.withPayee ? [bytesField("n", NODE_PUB)] : []),
+    o.description !== undefined ? bytesField("d", new TextEncoder().encode(o.description)) : bytesField("h", Buffer.from(o.descriptionHash ?? "00".repeat(32), "hex")),
     ...(o.extra ?? []),
   ];
   const ts = 1700000000;
   const data: number[] = [];
   for (let i = 6; i >= 0; i--) data.push(Math.floor(ts / 32 ** i) % 32);
   for (const [letter, w] of fields) data.push(CHARSET.indexOf(letter), w.length >> 5, w.length & 31, ...w);
-  const hrpBytes = new TextEncoder().encode(hrp);
-  const pre = wordsToBytes(data, true)!;
-  const msg = new Uint8Array(hrpBytes.length + pre.length);
-  msg.set(hrpBytes);
-  msg.set(pre, hrpBytes.length);
-  const sig = secp256k1.sign(sha256(msg), o.signer ?? NODE_SK, { lowS: true, prehash: false });
-  let s = sig.s;
-  let rec = sig.recovery!;
-  if (o.highS) {
-    s = N - s;
-    rec ^= 1;
-  }
-  const sig65 = new Uint8Array(65);
-  sig65.set(bigIntToBytes(sig.r, 32));
-  sig65.set(bigIntToBytes(s, 32), 32);
-  sig65[64] = o.recovery ?? rec;
-  return encodeWords(hrp, [...data, ...toWords(sig65)]);
+  return encodeWords(hrp, [...data, ...(o.tail ?? []), ...Array<number>(104).fill(7)], o.constant ?? 1);
 }
