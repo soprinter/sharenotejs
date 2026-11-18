@@ -134,6 +134,21 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   without it (`unpriced`), one above it is `over-limit`; `OrderBook.payment` is idempotent per payment hash (the
   same hash again returns its first outcome and changes nothing, across a restart; `Entry.paidHash`,
   `HeldPayment.paymentHash`).
+- P3 R1 snp01 (PAR-01/02): `serializeEvent` writes SNP-01 §Event ids — short escapes, other controls `\u00XX`
+  lowercase, everything else verbatim — and reads an unpaired surrogate as U+FFFD; `eventId` hashes it;
+  `verifyEvent` never throws. Parity CLI: kind `event_id` (`snp01-events.json`).
+- P3 R1 types (EXT-05/06/10/11/14/15, COR-01): the z-chain is `Network.ANY` (`UNSPECIFIED` is unknown and refused);
+  every chain has `headerFormat` `HeaderFormat.BITCOIN80` (anything else refused); chains may share P2PKH versions
+  and segwit prefixes; `ERROR_CODES` / `errorCode`; `chainRecord` / `registryRecords` give each record as the
+  protojson of its `Chain` message (P2SH versions included). Parity CLI: `types.json` with its `registry` section.
+- P3 R1 descriptors (EXT-04): `descriptors()` gives this SDK's descriptors of types.v1 (`TYPES_V1`), snp03.v1
+  (`SNP03_V1`, the protojson reader's table checked against it) and snp07.v1 (derived from the codec's tables) in
+  the layout of `descriptors.json`, which they equal. Parity CLI: `descriptors.json`; `extra.json` and the Go CLI's
+  output over it are test fixtures (`test/fixtures/parity`).
+- P3 R1 snp08 (UX-05/13, PAR-03): a `balance` tag names its offer (`[offer, unit, chain, earned, paid, unpaid,
+  flag…]`, one per offer, unit and chain; a malformed offer id makes the report invalid); flags `no-pay-address`,
+  `cap-reached`, `below-min` (`held` gone); the rig refuses an ask created after 2^53 − 1 with `created-at-range`,
+  naming its rumor.
 
 ### Removed
 
