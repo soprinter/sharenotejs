@@ -7,9 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharenote `p3/types` a35ab07,
-`p3/snp03-05` 46165e9, `p3/snp07` 88d1375, `p3/snp08` c8acd30): `types.json` and `testdata/vectors-p3/*.json`
-(copied into `test/fixtures/vectors-p3` with a MANIFEST), `snp07.json`, `snp08-reports.json` and `extra.json`, byte
-for byte through the parity CLI. **Breaking** (R-0: nothing is kept for old clients).
+`p3/snp03-05` 46165e9, `p3/snp07` 88d1375, `p3/snp08` c8acd30): every file of snps `vectors/` (INT-2: the P3 files
+under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
+CLI. **Breaking** (R-0: nothing is kept for old clients).
 
 ### Added
 
@@ -55,6 +55,14 @@ for byte through the parity CLI. **Breaking** (R-0: nothing is kept for old clie
 
 ### Changed
 
+- Vector fixtures (INT-2): `test/fixtures/vectors` is exactly snps' 12-file `vectors/` set — `snp04`–`snp06` and
+  `snp08` are the P3 files (were `vectors-p3/snp04-pricing`, `snp05-zaps`, `snp06-zap`, `snp08-reports`), plus
+  `snp03-nsp`, `snp08-asks`, `types` and snps' P3 `snp03`; `test/fixtures/vectors-p3` is gone. The sync test checks
+  the 12 names and compares with snps at `$SNPS_REF`, now `HEAD` by default (the branch checked out there). The rig,
+  ask-edge, report-request and bound replays read `snp08-asks.json`; the pre-P3 section tests of snp04/05/06/08 are
+  retired (their cases are the P3 files' cases); the NSP announcement of `snp03.json` is valid now. The pre-P3
+  SNP-06 file stays frozen in `test/fixtures/legacy` for `snp06.test.ts`'s inputs, as go-sharenote's
+  `internal/vectors/legacy`.
 - `snp07` is rewritten for the SNP-07 v1 Template Service (plan-nspd P3.7, parity with go-sharenote `snp07`; all 288
   cases of `snp07.json` byte-identical through the parity CLI): the `sharenote.snp07.v1` messages (`pb.*`) on a
   schema-driven protobuf codec that decodes as protobuf-go and writes the canonical encoding (every field in number

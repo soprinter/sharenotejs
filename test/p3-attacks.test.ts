@@ -10,9 +10,9 @@ import * as snp06 from "../src/snp06/index.js";
 import { MAX_DEPTH, ProtoJsonError, canonicalJson, parseStrictJson, strictDecode } from "../src/snp03/protojson.js";
 import { parseUsername } from "../src/snp04/index.js";
 import * as T from "../src/types/index.js";
-import { NOW, SK, p3Vector, sk } from "./helpers.js";
+import { NOW, SK, vector, sk } from "./helpers.js";
 
-const BASE: string = p3Vector("snp03-nsp.json").cases[0].event.content;
+const BASE: string = vector("snp03-nsp.json").cases[0].event.content;
 const sign = (content: string, tags?: string[][]) => {
   const t = tags ? { kind: snp03.KIND_NSP, created_at: NOW, tags, content } : snp03.nspContentTemplate("main", content, NOW);
   return signEvent(t, sk(SK.SERVICE));
@@ -292,7 +292,7 @@ describe("types: amounts", () => {
 });
 
 describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () => {
-  const c = p3Vector("snp06-zap.json").cases.find((x: { case: string }) => x.case.startsWith("payments: settled at the quote's expiration"));
+  const c = vector("snp06.json").cases.find((x: { case: string }) => x.case.startsWith("payments: settled at the quote's expiration"));
   const book = async () => {
     const p = snp03.parseProvider(c.announcement);
     if (!p.ok) throw new Error(p.reason);

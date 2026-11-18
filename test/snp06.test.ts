@@ -42,13 +42,13 @@ import {
   statusEnd,
   StatusMergeError,
 } from "../src/snp06/index.js";
-import { NOW, SK, p3Vector, pk, pkBytes, vector } from "./helpers.js";
+import { NOW, SK, legacyVector, pk, pkBytes, vector } from "./helpers.js";
 
-const Z = p3Vector("snp06-zap.json");
+const Z = vector("snp06.json");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const zcases = (kind: string): any[] => Z.cases.filter((c: { kind: string }) => c.kind === kind);
 
-const V = vector("snp06.json");
+const V = legacyVector("snp06.json"); // the frozen pre-P3 file (helpers.ts LEGACY)
 const terms = (ev: unknown): Terms => {
   const r = parseProvider(ev);
   if (!r.ok) throw new Error(r.reason);
@@ -88,7 +88,7 @@ describe("snp06 vectors", () => {
   });
 
   // The snps copy's provider and customer scripts and quotes predate SNP-06's zap payment (an invoice per quote): their
-  // current form is snp06-zap.json's, read here through the API.
+  // current form is snp06.json's, read here through the API.
   const ps = zcases("provider_script")[0];
   const psServices = new Map(ps.announcements.map((a: unknown) => {
     const r = parseProvider(a);

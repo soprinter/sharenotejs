@@ -33,10 +33,10 @@ import {
   CODE_BAD_USERNAME,
   CODE_BAD_OPTION,
 } from "../src/snp04/index.js";
-import { NOW, SK, p3Vector, pk, pkBytes, sk } from "./helpers.js";
+import { NOW, SK, vector, pk, pkBytes, sk } from "./helpers.js";
 
-// The snps copy's offers predate the pricing tag; their cases, ported to ["pricing", "pot"], are in snp04-pricing.json.
-const P = p3Vector("snp04-pricing.json");
+// The snps copy's offers predate the pricing tag; their cases, ported to ["pricing", "pot"], are in snp04.json.
+const P = vector("snp04.json");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const cases = (kind: string): any[] => P.cases.filter((c: { kind: string }) => c.kind === kind);
 const valid = (e: unknown): OfferEvent => {
@@ -52,7 +52,7 @@ const targetOffer = valid(answering.find((c) => c.case === "answer: on a target,
 const viaCase = answering.find((c) => c.case === "answer: through a via event, note 1");
 const viaOffer = valid(viaCase.offer);
 
-describe("snp04 (snp04-pricing.json) through the API", () => {
+describe("snp04 (snp04.json) through the API", () => {
   it.each(cases("offer"))("$case", (c) => {
     const r = validateOffer(c.event);
     if (!r.ok) {

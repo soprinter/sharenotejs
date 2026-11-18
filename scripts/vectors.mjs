@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Keep test/fixtures/vectors in step with the snps repository's vectors/*.json on its main branch.
+// Keep test/fixtures/vectors in step with the snps repository's vectors/*.json at the commit checked out there.
 //
 //   node scripts/vectors.mjs check [snps-dir]   # fail unless every fixture equals the snps copy
 //   node scripts/vectors.mjs sync  [snps-dir]   # copy the snps files in and rewrite MANIFEST
 //
 // snps-dir defaults to $SNPS_DIR, then ../snps. The files are read from the committed ref $SNPS_REF (default
-// "main") with git, so edits in progress in the snps working tree never leak in. MANIFEST records the SHA-256 of
+// "HEAD") with git, so edits in progress in the snps working tree never leak in. MANIFEST records the SHA-256 of
 // each fixture, so the test suite proves the fixtures untouched even where snps is not checked out.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = join(root, "test", "fixtures", "vectors");
 const [mode = "check", arg] = process.argv.slice(2);
 const snps = resolve(arg ?? process.env.SNPS_DIR ?? join(root, "..", "snps"));
-const ref = process.env.SNPS_REF ?? "main";
+const ref = process.env.SNPS_REF ?? "HEAD";
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const git = (...args) => execFileSync("git", ["-C", snps, ...args], { maxBuffer: 1 << 26 });
 

@@ -1,6 +1,6 @@
 // SNP-05 through the TypeScript API: pot receipts and their audit, per_note parts and the period audit, zaps
 // (canonical serialization, invoice and received checks), settles and payout checks — each P3 case of
-// snp05-zaps.json read with the library (the parity CLI test reads them through the CLI), plus attack and property
+// snp05.json read with the library (the parity CLI test reads them through the CLI), plus attack and property
 // cases.
 import fc from "fast-check";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -8,9 +8,9 @@ import { fromHex, toHex } from "../src/bytes.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
 import { type OfferEvent, contributions, validateOffer } from "../src/snp04/index.js";
 import * as S from "../src/snp05/index.js";
-import { NOW, SK, p3Vector, pk, sk } from "./helpers.js";
+import { NOW, SK, vector, pk, sk } from "./helpers.js";
 
-const P = p3Vector("snp05-zaps.json");
+const P = vector("snp05.json");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const cases = (kind: string): any[] => P.cases.filter((c: { kind: string }) => c.kind === kind);
 const mustOffer = (e: unknown): OfferEvent => {
@@ -31,7 +31,7 @@ const full: NostrEvent = base.receipt;
 const records = potFound(base.found).map((f) => f.record);
 const resign = (tags: string[][], content = "", key: bigint = SK.ISSUER, kind = S.KIND_RECEIPT) => signEvent({ kind, created_at: NOW, tags, content }, sk(key));
 
-describe("snp05 pot receipts (snp05-zaps.json)", () => {
+describe("snp05 pot receipts (snp05.json)", () => {
   it.each(cases("receipt"))("$case", (c) => {
     expect(!S.parseReceipt(c.receipt, mustOffer(c.offer)).ok).toBe(c.expect.malformed);
   });
@@ -117,7 +117,7 @@ describe("snp05 pot receipts (snp05-zaps.json)", () => {
   });
 });
 
-describe("snp05 per_note parts (snp05-zaps.json)", () => {
+describe("snp05 per_note parts (snp05.json)", () => {
   it.each(cases("part"))("$case", (c) => {
     expect(!S.parseReceipt(c.receipt, mustOffer(c.offer)).ok).toBe(c.expect.malformed);
   });
@@ -156,7 +156,7 @@ describe("snp05 per_note parts (snp05-zaps.json)", () => {
   });
 });
 
-describe("snp05 zaps (snp05-zaps.json)", () => {
+describe("snp05 zaps (snp05.json)", () => {
   it.each(cases("canonical"))("canonical: $case", (c) => {
     const s = S.canonicalZapRequest(c.event);
     expect(s ?? null).toBe(c.expect.serialization);
@@ -224,7 +224,7 @@ describe("snp05 zaps (snp05-zaps.json)", () => {
   });
 });
 
-describe("snp05 settles (snp05-zaps.json)", () => {
+describe("snp05 settles (snp05.json)", () => {
   it.each(cases("plan_settles"))("$case", (c) => {
     let tags: string[][] | null;
     try {

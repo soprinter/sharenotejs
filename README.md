@@ -71,12 +71,13 @@ const r = await snp09.checkPayment({ notes, prices, origin, epochs: clock.accept
 
 ```bash
 npm test               # vitest: vectors, unit, property and fuzz tests
-npm run vectors:check  # fixtures equal snps main's vectors/*.json (needs ../snps or SNPS_DIR)
+npm run vectors:check  # fixtures equal snps' committed vectors/*.json (needs ../snps or SNPS_DIR; SNPS_REF, default HEAD)
 npm run build          # tsup: dist/ (ESM, CJS, .d.ts)
 ```
 
-`test/fixtures/vectors` are byte copies of the snps vectors on `main`; `MANIFEST` holds their SHA-256 and
-`npm run vectors:sync` refreshes them.
+`test/fixtures/vectors` is exactly the snps `vectors/` set (12 files, `types.json` among them), byte for byte;
+`MANIFEST` holds their SHA-256 and `npm run vectors:sync` refreshes them. `test/fixtures/legacy/snp06.json` is snps'
+pre-P3 SNP-06 file, frozen (never synced): unit tests of `snp06.test.ts` take their inputs from it.
 
 ## Cross-SDK parity
 

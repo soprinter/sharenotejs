@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FIXTURES, p3Vector, vector } from "./helpers.js";
+import { FIXTURES, vector } from "./helpers.js";
 
 const CLI = join(__dirname, "..", "scripts", "vectors-cli.mjs");
 
@@ -35,6 +35,10 @@ function canonical(v: unknown): string {
       .join(",")}}`;
   return JSON.stringify(v);
 }
+
+/** The case named name of a P3 vector file. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const byCase = (file: string, name: string): any => vector(file).cases.find((c: { case: string }) => c.case === name);
 
 /** The newest modification time of the files under dir, in ms. */
 function newest(dir: string): number {
@@ -72,42 +76,15 @@ describe("parity CLI over the vectors", () => {
   it("snp03: every announcement is valid, at its address", () => {
     const got = outcomes("snp03.json");
     const want = vector("snp03.json").addresses;
-    for (const k of ["provider", "pay", "pay_lightning"]) expect(got[k], k).toMatchObject({ valid: true, address: want[k] });
-    expect(got.nsp).toEqual({ valid: false, address: null, usable: null }); // predates NspTerms content
+    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(got[k], k).toMatchObject({ valid: true, address: want[k] });
     const v = vector("snp03.json");
-    const nsp = (c: { announcement: { kind: number } }, valid: boolean) => (c.announcement.kind === 31725 ? false : valid);
     v.withdrawal.forEach((c: { case: string; withdrawn: boolean; expired: boolean }, i: number) =>
       expect(got.withdrawal[i], c.case).toEqual({ case: c.case, withdrawn: c.withdrawn, expired: c.expired, live: !c.withdrawn && !c.expired }));
-    v.expiration_edges.forEach((c: { case: string; valid: boolean; announcement: { kind: number } }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: nsp(c, c.valid) }));
-    expect(got.tag_edges).toEqual(v.tag_edges.map((c: { case: string; valid: boolean; announcement: { kind: number } }) => ({ case: c.case, valid: nsp(c, c.valid) })));
+    v.expiration_edges.forEach((c: { case: string; valid: boolean; announcement: { kind: number } }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: c.valid }));
+    expect(got.tag_edges).toEqual(v.tag_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
   });
 
-  // The snps copies of SNP-04/05/06 predate the pricing tag and SNP-06's zap payment: their sections are null, as
-  // the reference prints them; their cases, ported, are in the P3 files (p3-vectors.test.ts).
-  it("snp04: the file's offer predates the pricing tag", () => {
-    const got = outcomes("snp04.json");
-    expect(got.offer).toEqual({ valid: false, rule: "method with pricing only, one or more" });
-    for (const k of ["invalid_offers", "offer_edges", "notes", "not_answering", "duplicate", "contributions", "split", "on_target", "via_events"]) expect(got[k], k).toBeNull();
-  });
-
-  it("snp05: the file's offer predates the pricing tag", () => {
-    expect(outcomes("snp05.json")).toEqual({ offer_valid: false, receipts: null, cutoffs: null, malformed: null, equivocation: null, equivocation_pairs: null });
-  });
-
-  it("snp06: delivery checks, decisions, statuses; the invoice-era scripts null", () => {
-    const got = outcomes("snp06.json");
-    const want = vector("snp06.json");
-    want.rejected.forEach((r: { case: string; check: number }, i: number) => expect(got.rejected[i].check, r.case).toBe(r.check));
-    expect(got.order.cost).toBe(want.cost.amount);
-    expect(got.delivered.every((d: { passes: boolean }) => d.passes)).toBe(true);
-    expect("provider_invoices" in got).toBe(false);
-    want.decisions.forEach((c: { case: string; expect: { action: string; reason: string | null } }, i: number) => expect(got.decisions[i], c.case).toEqual({ case: c.case, ...c.expect }));
-    expect(got.provider_script).toBeNull();
-    expect(got.quotes).toBeNull();
-    expect(got.customer_script).toBeNull();
-    expect(got.status_merge).toEqual(want.status_merge.map((c: { case: string; expect: unknown }) => ({ case: c.case, merged: c.expect })));
-    expect(got.status_split).toEqual(want.status_split.map((c: { case: string; expect: unknown }) => ({ case: c.case, parts: c.expect })));
-  });
+  // snp03-nsp, snp04, snp05, snp06, snp08 and snp08-asks are in the P3 layout: p3-vectors.test.ts checks every case.
 
   it("snp07: every case of every section equals its expect", () => {
     const got = outcomes("snp07.json");
@@ -122,29 +99,6 @@ describe("parity CLI over the vectors", () => {
         n++;
       });
     expect(n).toBe(288);
-  });
-
-  it("snp08: every step's statuses", () => {
-    const got = outcomes("snp08.json");
-    const want = vector("snp08.json");
-    want.steps.forEach((s: { case: string; expect: unknown[] }, i: number) => expect(got.steps[i].statuses, s.case).toEqual(s.expect));
-    expect(got.ask_edges).toEqual(want.ask_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
-    expect(got.report_requests).toEqual(want.report_requests.map((c: { case: string; expect: string }) => ({ case: c.case, answer: c.expect })));
-    // R-0: a report with the old mining tag is not valid now (vectors-p3/snp08-reports.json ports them)
-    const legacy = (c: { rumor: { tags: string[][] } }) => c.rumor.tags.some((t) => t[0] === "mining");
-    expect(got.reports).toEqual(want.reports.map((c: { case: string; valid: boolean; rumor: { tags: string[][] } }) => ({ case: c.case, valid: legacy(c) ? false : c.valid })));
-  });
-
-  it("snp08-reports (P3): every case's outcome is exactly its expect", () => {
-    const path = join(FIXTURES, "..", "vectors-p3", "snp08-reports.json");
-    const r = cli(path);
-    expect(r.stderr).toBe("");
-    expect(r.status).toBe(0);
-    const got = JSON.parse(r.stdout);
-    expect(r.stdout).toBe(`${canonical(got)}\n`);
-    const want = JSON.parse(readFileSync(path, "utf8")).cases;
-    expect(got.cases.length).toBe(want.length);
-    want.forEach((c: { case: string; kind: string; expect: Record<string, unknown> }, i: number) => expect(got.cases[i], c.case).toEqual({ case: c.case, kind: c.kind, ...c.expect }));
   });
 
   it("snp09: payments and the header", () => {
@@ -182,7 +136,7 @@ describe("parity CLI over the vectors", () => {
   });
 
   it("an extra.json of each kind", () => {
-    const z = p3Vector("snp05-zaps.json").cases;
+    const z = vector("snp05.json").cases;
     const pot = z.find((c: { kind: string }) => c.kind === "pot_audit");
     const twoE = z.find((c: { case: string }) => c.case === "pot receipt: two e tags");
     const dir = mkdtempSync(join(tmpdir(), "vectors-cli-"));
@@ -201,12 +155,12 @@ describe("parity CLI over the vectors", () => {
           { case: "no schedule", kind: "epochs", e0: -1, period: 1, steps: [{ now: 0 }] },
           { case: "no price", kind: "mcp_error", json: '{"code": 503, "message": "Service Unavailable"}' },
           { case: "503.0", kind: "mcp_error", json: '{"code": 503.0, "message": "Service Unavailable"}' },
-          { case: "offer", kind: "offer", event: vector("snp04.json").offer },
-          { case: "offer closes 2^53", kind: "offer", event: vector("snp04.json").offer_edges.find((c: { case: string }) => c.case === "closes 2^53").offer },
-          { case: "ask -0", kind: "ask", rumor: vector("snp08.json").ask_edges.find((c: { case: string }) => c.case === "priority -0").rumor },
-          { case: "ask", kind: "ask", rumor: vector("snp08.json").ask_edges[0].rumor },
+          { case: "offer", kind: "offer", event: byCase("snp04.json", "offer: pot with a reward and lightning").event },
+          { case: "offer closes 2^53", kind: "offer", event: byCase("snp04.json", "offer: closes 2^53").event },
+          { case: "ask -0", kind: "ask", rumor: byCase("snp08-asks.json", "ask: priority -0").rumor },
+          { case: "ask", kind: "ask", rumor: byCase("snp08-asks.json", "ask: priority 0").rumor },
           { case: "report", kind: "report", rumor: { kind: 1730, pubkey: "a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102", created_at: 1000, tags: [["e", "e".repeat(64)], ["state", "mining", "999"], ["work", "usual"], ["workers", "0"], ["queue", "0"]], content: "" } },
-          { case: "report mining (R-0)", kind: "report", rumor: vector("snp08.json").reports[0].rumor },
+          { case: "report mining (R-0)", kind: "report", rumor: byCase("snp08.json", "report: the mining tag of an earlier draft, no state").rumor },
           { case: "receipt", kind: "receipt", offer: pot.offer, receipt: pot.receipt },
           { case: "receipt two e", kind: "receipt", offer: pot.offer, receipt: twoE.receipt },
           { case: "pot offer", kind: "offer", event: pot.offer },
@@ -254,7 +208,7 @@ describe("parity CLI over the vectors", () => {
       { case: "no schedule", kind: "epochs", valid: false, steps: [] },
       { case: "no price", kind: "mcp_error", no_price: true, price_header: null, error: null },
       { case: "503.0", kind: "mcp_error", no_price: false, price_header: null, error: null },
-      { case: "offer", kind: "offer", valid: false }, // predates the pricing tag
+      { case: "offer", kind: "offer", valid: true },
       { case: "offer closes 2^53", kind: "offer", valid: false },
       { case: "ask -0", kind: "ask", valid: false },
       { case: "ask", kind: "ask", valid: true },
@@ -266,6 +220,20 @@ describe("parity CLI over the vectors", () => {
       { case: "caller proof 0", kind: "caller_proof", ok: true },
       { case: "caller proof 7", kind: "caller_proof", ok: false },
     ]);
+  });
+
+  it("has outcomes for every vector file but types.json, which it refuses (types-vectors.test.ts checks it)", () => {
+    for (const n of readdirSync(FIXTURES).filter((f) => f.endsWith(".json"))) {
+      const r = cli(join(FIXTURES, n));
+      if (n === "types.json") {
+        expect(r.status, n).toBe(1);
+        expect(r.stdout, n).toBe("");
+        expect(r.stderr, n).toContain("no outcomes defined for types.json");
+      } else {
+        expect(r.stderr, n).toBe("");
+        expect(r.status, n).toBe(0);
+      }
+    }
   });
 
   it("refuses a file it has no outcomes for, and wrong usage", () => {

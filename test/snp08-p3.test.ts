@@ -1,8 +1,8 @@
 // SNP-08 P3 (plan-nspd P3.7 part C): scoped reports (owner / guest), state and work (R-0: no mining tag),
 // per-worker tags, balances with units and flags, found states, the extension rule, the 256-worker cap, parts; the
 // rig's side (authorize, interval, subscriptions, rigReport); the kind:1732 found event with its AuxPoW check. Parity
-// with go-sharenote p3/snp08 through test/fixtures/vectors-p3/snp08-reports.json (a byte copy of its
-// testdata/vectors-p3 file).
+// with go-sharenote p3/snp08 through test/fixtures/vectors/snp08.json (snps vectors/, a byte copy of its
+// testdata/vectors-p3/snp08-reports.json).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import fc from "fast-check";
@@ -38,7 +38,7 @@ import { NOW, SK, pk, sk } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Case = any;
-const P3 = JSON.parse(readFileSync(join(__dirname, "fixtures", "vectors-p3", "snp08-reports.json"), "utf8")) as { cases: Case[] };
+const P3 = JSON.parse(readFileSync(join(__dirname, "fixtures", "vectors", "snp08.json"), "utf8")) as { cases: Case[] };
 const byKind = (k: string): Case[] => P3.cases.filter((c) => c.kind === k);
 const named = (name: string): Case => {
   const c = P3.cases.find((x) => x.case === name);
@@ -86,7 +86,7 @@ const guest = (extra: string[][] = []) => ({
   tags: [["e", E], ["state", "mining", String(NOW)], ["rate", "scrypt-aux", "3"], ["workers", "1"], ["worker", "w1", "scrypt-aux", "3", String(NOW)], ...extra],
 });
 
-describe("snp08-reports.json: every case's exact outcome", () => {
+describe("snp08.json: every case's exact outcome", () => {
   it("has the cases go-sharenote p3/snp08 writes (171: auxpow cap and report_split included)", () => {
     expect(P3.cases.length).toBe(171);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);

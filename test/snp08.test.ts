@@ -25,82 +25,18 @@ import {
 } from "../src/snp08/index.js";
 import { NOW, SK, pk, sk, vector } from "./helpers.js";
 
-const V = vector("snp08.json");
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+// The rig scripts, ask edges and report requests are replayed from snp08-asks.json (snp08-asks.test.ts), the reports
+// from snp08.json (snp08-p3.test.ts); the bound cases below are snp08-asks.json's rig scripts.
+const RIGS = (vector("snp08-asks.json").cases as Any[]).filter((c) => c.kind === "rig");
+const rigCase = (prefix: string) => RIGS.filter((c) => c.case.startsWith(prefix));
 const A = pk(SK.ALICE);
 const B = pk(SK.BOB);
 const M = pk(SK.MALLORY);
 const D = (c: string) => c.repeat(64);
 const BIND = "cd".repeat(32);
 const rumor = (who: string, created: number, tags: string[][]): UnsignedEvent => ({ pubkey: who, created_at: created, kind: KIND_ASK, tags, content: "" });
-
-describe("snp08 vectors", () => {
-  it("replays the scripted rig: each step gives its statuses; a final state never changes", () => {
-    const cfg = V.rig;
-    const rig = new Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue });
-    const final = new Map<string, string>();
-    for (const s of V.steps) {
-      const i = s.input;
-      let got: Status[];
-      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
-      else if (i.kind === "tick") got = rig.tick(i.now);
-      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
-      else if (i.kind === "forget") {
-        rig.forget(i.now);
-        got = [];
-      } else got = rig.stop(i.owner, i.d, i.now);
-      // the vectors write progress as [notes, Z-bit]
-      const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
-      expect(got.map(asVector), s.case).toEqual(s.expect);
-      for (const st of got) expect(parseStatus(statusTemplate(st, NOW)), s.case).toEqual(st);
-      for (const st of got) {
-        if (st.state === "refused") continue;
-        if (final.has(st.d!)) expect(st.state, s.case).toBe(final.get(st.d!));
-        if (["done", "expired", "failed"].includes(st.state)) final.set(st.d!, st.state);
-      }
-    }
-  });
-});
-
-describe("snp08 vectors: numbers and reports", () => {
-  it("replays the scripted rig restarted from its store after every step", () => {
-    const cfg = V.rig;
-    const store = new MemoryRigStore();
-    const make = () => new Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, maxQueue: cfg.max_queue, store });
-    const asVector = (st: Status) => (st.progress ? { ...st, progress: [st.progress.notes, formatZBit(st.progress.zbit)] } : st);
-    for (const s of V.steps) {
-      const rig = make();
-      const i = s.input;
-      let got: Status[];
-      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
-      else if (i.kind === "tick") got = rig.tick(i.now);
-      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
-      else if (i.kind === "forget") {
-        rig.forget(i.now);
-        got = [];
-      } else got = rig.stop(i.owner, i.d, i.now);
-      expect(got.map(asVector), s.case).toEqual(s.expect);
-      const again = make();
-      expect(again.entries(), s.case).toEqual(rig.entries());
-      expect(again.running?.d, s.case).toBe(rig.running?.d);
-    }
-  });
-
-  it.each<{ case: string; rumor: UnsignedEvent; valid: boolean }>(V.ask_edges)("ask edge: $case → $valid", (c) => {
-    expect(parseAsk(c.rumor).ok).toBe(c.valid);
-  });
-
-  it.each<{ case: string; rumor: UnsignedEvent; now: number; expect: string }>(V.report_requests)("report request: $case → $expect", (c) => {
-    const q = parseReportRequest(c.rumor);
-    expect(q === undefined ? "invalid" : q.expiration <= c.now ? "expired" : "valid").toBe(c.expect);
-  });
-
-  // R-0: the snps file's reports predate the state and work tags; one with the old mining tag is not valid now
-  // (test/fixtures/vectors-p3/snp08-reports.json ports them); any other case keeps its outcome.
-  it.each<{ case: string; rumor: UnsignedEvent; valid: boolean }>(V.reports)("report: $case → $valid", (c) => {
-    const legacy = c.rumor.tags.some((t) => t[0] === "mining");
-    expect(parseReport(c.rumor, "owner").ok).toBe(legacy ? false : c.valid);
-  });
-});
 
 describe("snp08 ask rumors", () => {
   const base = [["d", D("a")], ["expiration", String(NOW + 60)], ["b", BIND]];
@@ -567,13 +503,14 @@ describe("snp08 gift wraps", () => {
 // R3-A-15: a rig with no queue bound set (absent, or 0) takes every ask; one with a bound refuses past it with
 // queue-full (SNP-08 §Queue), as go and py.
 describe("R3-A-15 queue bounds", () => {
-  it("replays queue_bounds; absent and 0 are no bound", () => {
-    expect(V.queue_bounds.length).toBe(2);
-    for (const c of V.queue_bounds) {
+  it("replays the queue bound rig scripts; absent and 0 are no bound", () => {
+    const cases = rigCase("queue bound: ");
+    expect(cases.length).toBe(2);
+    for (const c of cases) {
       const rig = new Rig({ owners: c.rig.owners, algorithms: c.rig.algorithms, defaultZ: c.rig.default_z, ...(c.rig.max_queue != null ? { maxQueue: c.rig.max_queue } : {}) });
-      for (const s of c.steps) expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(s.expect);
+      c.steps.forEach((s: Any, n: number) => expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(c.expect.steps[n].statuses));
     }
-    const u = V.queue_bounds[0];
+    const u = cases.find((c) => c.rig.max_queue == null);
     for (const maxQueue of [undefined, 0]) {
       const rig = new Rig({ owners: u.rig.owners, algorithms: u.rig.algorithms, defaultZ: u.rig.default_z, ...(maxQueue !== undefined ? { maxQueue } : {}) });
       for (const s of u.steps) for (const st of rig.ask(s.input.rumor, s.input.now)) expect(st.state, `${maxQueue}: ${s.case}`).not.toBe("refused");
@@ -584,13 +521,14 @@ describe("R3-A-15 queue bounds", () => {
 // R4-A-07: a rig with no expiration bound set (absent, 0 or less) accepts any expiration; one with a bound refuses past
 // it with over-limit (SNP-08 §Expiration), as go and py.
 describe("R4-A-07 expiration bounds", () => {
-  it("replays ahead_bounds; absent, 0 and -1 are no bound", () => {
-    expect(V.ahead_bounds.length).toBe(3);
-    for (const c of V.ahead_bounds) {
+  it("replays the expiration bound rig scripts; absent, 0 and -1 are no bound", () => {
+    const cases = rigCase("expiration bound: ");
+    expect(cases.length).toBe(3);
+    for (const c of cases) {
       const rig = new Rig({ owners: c.rig.owners, algorithms: c.rig.algorithms, defaultZ: c.rig.default_z, ...(c.rig.max_ahead != null ? { maxAhead: c.rig.max_ahead } : {}) });
-      for (const s of c.steps) expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(s.expect);
+      c.steps.forEach((s: Any, n: number) => expect(rig.ask(s.input.rumor, s.input.now), `${c.case}: ${s.case}`).toEqual(c.expect.steps[n].statuses));
     }
-    const u = V.ahead_bounds[0];
+    const u = cases.find((c) => c.rig.max_ahead == null);
     for (const maxAhead of [undefined, 0, -1]) {
       const rig = new Rig({ owners: u.rig.owners, algorithms: u.rig.algorithms, defaultZ: u.rig.default_z, ...(maxAhead !== undefined ? { maxAhead } : {}) });
       for (const s of u.steps) for (const st of rig.ask(s.input.rumor, s.input.now)) expect(st.state, `${maxAhead}: ${s.case}`).not.toBe("refused");

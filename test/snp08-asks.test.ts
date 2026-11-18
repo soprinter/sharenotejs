@@ -1,13 +1,13 @@
-// SNP-08 ask side as a P3 file (decision INT-2): every case of test/fixtures/vectors-p3/snp08-asks.json (a byte copy
-// of go-sharenote testdata/vectors-p3, its SHA-256 in MANIFEST) read through the package source, not the CLI glue —
-// the rig scripts also on a rig restarted from its store before every step. The CLI side is p3-vectors.test.ts.
+// SNP-08 ask side as a P3 file (decision INT-2): every case of test/fixtures/vectors/snp08-asks.json (a byte copy of
+// snps vectors/, its SHA-256 in MANIFEST) read through the package source, not the CLI glue — the rig scripts also on
+// a rig restarted from its store before every step; a final state never changes. The CLI side is p3-vectors.test.ts.
 import { formatZBit } from "../src/snp01/index.js";
 import { type Status, MemoryRigStore, Rig, parseAsk, parseStatus, readReportRequest, statusTemplate } from "../src/snp08/index.js";
-import { NOW, p3Vector } from "./helpers.js";
+import { NOW, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
-const CASES = p3Vector("snp08-asks.json").cases as Any[];
+const CASES = vector("snp08-asks.json").cases as Any[];
 const of = (k: string) => CASES.filter((c) => c.kind === k);
 
 /** A status as the vectors write it: progress as [notes, Z-bit]. */
@@ -54,12 +54,23 @@ describe("snp08-asks.json", () => {
           store,
         });
       let rig = make();
+      const final = new Map<string, string>();
       expect(c.steps.map((s: Any) => s.case)).toEqual(c.expect.steps.map((s: Any) => s.case));
       c.steps.forEach((s: Any, n: number) => {
         if (restart) rig = make();
         const got = step(rig, s.input);
         expect(got.map(asVector), s.case).toEqual(c.expect.steps[n].statuses);
         for (const st of got) expect(parseStatus(statusTemplate(st, NOW)), s.case).toEqual(st);
+        for (const st of got) {
+          if (st.state === "refused") continue;
+          if (final.has(st.d!)) expect(st.state, s.case).toBe(final.get(st.d!));
+          if (["done", "expired", "failed"].includes(st.state)) final.set(st.d!, st.state);
+        }
+        if (restart) {
+          const again = make();
+          expect(again.entries(), s.case).toEqual(rig.entries());
+          expect(again.running?.d, s.case).toBe(rig.running?.d);
+        }
       });
     });
   });

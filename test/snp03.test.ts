@@ -37,7 +37,7 @@ import {
   providersFilter,
   selectPayAnnouncement,
 } from "../src/snp03/index.js";
-import { NOW, SK, p3Vector, pk, sk, vector } from "./helpers.js";
+import { NOW, SK, vector, pk, sk } from "./helpers.js";
 
 const V = vector("snp03.json");
 const GENESIS = "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2";
@@ -49,8 +49,7 @@ describe("snp03 vectors", () => {
     const prov = parseProvider(V.provider);
     expect(prov).toMatchObject({ ok: true, value: { d: "main", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
     expect(prov.ok && prov.value.prices).toEqual([{ amount: 1n, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } }]);
-    // this snps copy's NSP announcement predates NspTerms content (SNP-03 §NSP): not valid now (R-0)
-    expect(parseNsp(V.nsp)).toEqual({ ok: false, reason: "content" });
+    expect(parseNsp(V.nsp)).toMatchObject({ ok: true, value: { d: "main" } });
     expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
     expect(parsePay(V.pay_lightning)).toMatchObject({ ok: true, value: { d: "lightning" } });
     for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(address(V[k]), k).toBe(V.addresses[k]);
@@ -60,7 +59,7 @@ describe("snp03 vectors", () => {
   it.each<{ case: string; announcement: NostrEvent; valid: boolean }>(V.tag_edges)("tag edge: $case → $valid", (c) => {
     const a = c.announcement;
     const r = a.kind === 31724 ? parseProvider(a) : a.kind === 31725 ? parseNsp(a) : parsePay(a);
-    expect(r.ok).toBe(a.kind === KIND_NSP ? false : c.valid); // the file's NSP cases predate NspTerms
+    expect(r.ok).toBe(c.valid);
   });
 
   it("horizon: read from the announcement, absent when not announced", () => {
@@ -76,7 +75,7 @@ describe("snp03 vectors", () => {
     for (const c of V.provider_url as { case: string; announcement: NostrEvent; valid: boolean }[]) {
       const e = c.announcement;
       const r = e.kind === KIND_PROVIDER ? parseProvider(e) : e.kind === KIND_NSP ? parseNsp(e) : parsePay(e);
-      expect(r.ok, c.case).toBe(e.kind === KIND_NSP ? false : c.valid);
+      expect(r.ok, c.case).toBe(c.valid);
       if (!c.valid && c.announcement.tags.some((t) => t[0] === "url")) expect(r, c.case).toEqual({ ok: false, reason: "url" });
     }
   });
@@ -238,8 +237,7 @@ describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
   });
 
   it("parses an announcement by its kind", () => {
-    for (const k of ["provider", "pay", "pay_lightning"]) expect(parseAnnouncement(V[k]).ok, k).toBe(true);
-    expect(parseAnnouncement(V.nsp)).toEqual({ ok: false, reason: "content" });
+    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(parseAnnouncement(V[k]).ok, k).toBe(true);
     expect(parseAnnouncement({ ...V.pay, kind: 1 })).toEqual({ ok: false, reason: "kind" });
     expect(isVersion(V.pay, V.addresses.pay)).toBe(true);
     expect(isVersion({ ...V.pay, content: "altered" }, V.addresses.pay)).toBe(false);
@@ -277,9 +275,8 @@ describe("snp03 withdrawal and expiration", () => {
   it("each expiration edge: valid or not", () => {
     for (const c of V.expiration_edges) {
       const r = byKind(c.announcement);
-      const legacyNsp = c.announcement.kind === KIND_NSP; // predates NspTerms: a valid expiration leaves its content refused
-      expect(r.ok, c.case).toBe(legacyNsp ? false : c.valid);
-      if (!r.ok) expect(r.reason, c.case).toBe(legacyNsp && c.valid ? "content" : "expiration");
+      expect(r.ok, c.case).toBe(c.valid);
+      if (!r.ok) expect(r.reason, c.case).toBe("expiration");
       expect(announcementExpiration(c.announcement).ok, c.case).toBe(c.valid);
     }
   });
@@ -325,7 +322,7 @@ describe("snp03 withdrawal and expiration", () => {
   });
 
   it("templates write expiration, parsers read it, isExpired from that second", () => {
-    const terms = p3Vector("snp03-nsp.json").cases[0].event.content as string;
+    const terms = vector("snp03-nsp.json").cases[0].event.content as string;
     const e = signEvent(nspContentTemplate("main", terms, NOW, NOW + 1000), sk(SK.SERVICE));
     expect(e.tags.at(-1)).toEqual(["expiration", String(NOW + 1000)]);
     const back = parseNsp(e);
