@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed (breaking — R-0, v0 replaced)
 
-- `snp07` is rewritten for the SNP-07 v1 Template Service (plan-nspd P3.7, parity with go-sharenote `snp07`; all 275
+- `snp07` is rewritten for the SNP-07 v1 Template Service (plan-nspd P3.7, parity with go-sharenote `snp07`; all 288
   cases of `snp07.json` byte-identical through the parity CLI): the `sharenote.snp07.v1` messages (`pb.*`) on a
   schema-driven protobuf codec that decodes as protobuf-go and writes the canonical encoding (every field in number
   order at every depth, D7-1; `canonical` refuses unknown fields); delivery (`Stream`, `Encoder`); client checks 1–7
@@ -19,11 +19,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `credit`, `fold`, `accessZapTags`/`accessZapTarget`, `verifyAdjustment`, `checkAdjustment`, `isFold`, `entryHash`,
   `StateDigest`), all on `bigint`; refusals (`Refusal` with its google.rpc.Status both ways, `classOf`, `downgrade`,
   `parseFeatures`), negotiation reactions, NIP-98 call auth over the exact request bytes (`verifyAuth`, `SeenIds`).
+  Money math never wraps: `credit` refuses a now + cap, paid_until, grace, held msat or credit_seq past 2^64 − 1
+  with error `overflow` (account unchanged); `orderFit` reads a cap of 0 or outside 31…400 days as `cap-unknown`.
   Errors carry the stable names shared with the Go and Python SDKs (`errName`). The v0 API (`checkTemplate`,
   `buildJob`, `parseBlock`, `checkSubmission`, …) is gone.
 - `snp02.buildAuxTree` caps the tree at `MAX_AUX_HEIGHT` = 8 (N-14) and refuses inseparable ids with a
   `CollisionError` naming both; `heightFor`, `compactTarget`, `isBlock` added (plan-nspd §17).
-- Parity CLI: `snp07.json` is computed per section as go-sharenote's `snp07test.Run`; the `extra.json` kind
+- Parity CLI: `snp07.json` is computed per section as go-sharenote's `snp07test.Run` (`order_fit` and `credits`
+  integers but `min_hours` as decimal strings, zap records keyed `settled_at`/`seconds`); the `extra.json` kind
   `submissions` (v0) is gone.
 
 ## [5.6.0] - 2026-11-16

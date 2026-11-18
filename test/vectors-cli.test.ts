@@ -136,7 +136,7 @@ describe("parity CLI over the vectors", () => {
         expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
         n++;
       });
-    expect(n).toBe(275);
+    expect(n).toBe(288);
   });
 
   it("snp08: every step's statuses", () => {

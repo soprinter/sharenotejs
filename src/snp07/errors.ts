@@ -60,6 +60,7 @@ const MESSAGES = {
   "adjust-signer": "adjustment signed by a key that is neither an operator key nor the announcer",
   "access-zap": "an access zap request has exactly one p (the announcer), e and group",
   unmappable: "the payment names no hourly version of the group",
+  overflow: "a time or amount of the credit passes 2^64 - 1",
   report: "block report not valid",
   // jobs and blocks (no vector name in the reference table: reported as "other")
   "time-roll": "header time outside the template's rolling range (time to time + 600 s)",

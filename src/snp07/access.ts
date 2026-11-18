@@ -61,17 +61,17 @@ export interface Fit {
  * The order-fit rule (U-2): with paid = max(0, max(paid_until, expected) − now) and asked = msat × 3600 / price, a
  * client pays only when paid + asked ≤ cap − 60 s (exactly, on integers); else it offers ⌊(cap − paid − 60) / 3600⌋
  * hours when that is at least min_hours, else renewal from max(paid_until, expected) − cap + min_hours × 3600 + 60.
- * When ⌊(cap − 60) / 3600⌋ < min_hours nothing ever fits.
+ * When ⌊(cap − 60) / 3600⌋ < min_hours nothing ever fits; a cap of 0 or outside 31…400 days is unknown (do not pay).
  */
 export function orderFit(o: Order): Fit {
   for (const k of ["now", "capSeconds", "paidUntil", "expected", "priceMsat", "minHours", "msat"] as const) u64(k, o[k]);
   if (o.minHours > 0xffffffffn) throw new RangeError("snp07: min_hours is a uint32");
   const none = { paid: 0n, hours: 0n, renewFrom: 0n };
-  if (o.capSeconds === 0n) return { kind: "cap-unknown", ...none };
+  if (o.capSeconds < MIN_CAP_SECONDS || o.capSeconds > MAX_CAP_SECONDS) return { kind: "cap-unknown", ...none }; // 0, or outside 31…400 days
   const base = max(o.paidUntil, o.expected);
   const paid = base > o.now ? base - o.now : 0n;
   const room = o.capSeconds >= CLOCK_MARGIN + paid ? o.capSeconds - CLOCK_MARGIN - paid : 0n;
-  if (o.capSeconds < CLOCK_MARGIN || o.priceMsat === 0n || o.minHours === 0n || (o.capSeconds - CLOCK_MARGIN) / 3600n < o.minHours) return { kind: "cannot-be-bought", ...none, paid };
+  if (o.priceMsat === 0n || o.minHours === 0n || (o.capSeconds - CLOCK_MARGIN) / 3600n < o.minHours) return { kind: "cannot-be-bought", ...none, paid };
   if (o.capSeconds >= CLOCK_MARGIN + paid && o.msat * 3600n <= room * o.priceMsat) return { kind: "pay", ...none, paid };
   const h = room / 3600n;
   if (h >= o.minHours) return { kind: "offer", paid, hours: h, renewFrom: 0n };
@@ -186,7 +186,7 @@ export interface CreditOutcome {
   readonly uncreditedMsat: bigint;
   readonly held?: Held;
   readonly account: Account;
-  /** `unmappable` when the payment names no hourly version of the group. */
+  /** `unmappable` when the payment names no hourly version of the group; `overflow` when a value would pass 2^64 − 1. */
   readonly error?: Snp07Error;
 }
 
@@ -204,6 +204,9 @@ export interface CreditOutcome {
  * 4. Entitlement: e = last ⇒ extend from max(paid_until, now); e older ⇒ version-superseded; e newer and lapsed ⇒
  *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
  * 5. A held part is listed when worth at least one hour at e's price.
+ *
+ * Money math never wraps (B-12): a credit whose now + cap, paid_until, grace seconds, held msat or credit_seq would
+ * pass 2^64 − 1 is refused with error `overflow`, the account returned unchanged, the payment left to the operator.
  */
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
   for (const [k, v] of [
@@ -215,6 +218,7 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
     ["creditSeq", acc0.creditSeq],
   ] as const)
     u64(k, v);
+  const overflow = (): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error("overflow") });
   let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
   let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed } };
   const e = book.versions.find((v) => v.id === p.version);
@@ -268,7 +272,9 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
   let start = now;
   if (ent && ent.paidUntil > now) start = ent.paidUntil;
   if (move === "replace") start = now;
-  const capLimit = now + capSeconds > start ? now + capSeconds - start : 0n;
+  const horizon = now + capSeconds;
+  if (horizon > U64) return overflow();
+  const capLimit = horizon > start ? horizon - start : 0n;
   let limit = capLimit;
   let reason: number = HeldReason.OVER_CAP;
   if (grace) {
@@ -293,6 +299,7 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
     seconds = limit;
     const rest = total - limit * e.priceMsat;
     const heldMsat = rest / 3600n;
+    if (heldMsat > U64) return overflow();
     acc = { ...acc, carry: rest % 3600n };
     held = {
       reason,
@@ -305,24 +312,29 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
     if (limit === 0n) return { credited: false, seconds: 0n, uncreditedMsat: 0n, held, account: acc };
     uncredited = heldMsat;
   }
-  if (grace) acc = { ...acc, graceUsed: { ...acc.graceUsed, [grace.id]: (acc.graceUsed[grace.id] ?? 0n) + seconds } };
+  if (grace) {
+    const used = (acc.graceUsed[grace.id] ?? 0n) + seconds;
+    if (used > U64) return overflow();
+    acc = { ...acc, graceUsed: { ...acc.graceUsed, [grace.id]: used } };
+  }
 
-  // 4. Entitlement.
+  // 4. Entitlement: every new paid_until is at most now + cap (the cap limit), checked anyway.
+  const until = start + seconds;
+  const seq = acc.creditSeq + 1n;
+  if (until > U64 || seq > U64) return overflow();
   switch (move) {
     case "create":
-      ent = { announcement: e.id, paidUntil: now + seconds };
+    case "replace":
+      ent = { announcement: e.id, paidUntil: until };
       break;
     case "extend":
-      ent = { ...ent!, paidUntil: start + seconds };
-      break;
-    case "replace":
-      ent = { announcement: e.id, paidUntil: now + seconds };
+      ent = { ...ent!, paidUntil: until };
       break;
     case "setNext":
-      ent = { announcement: ent!.announcement, paidUntil: ent!.paidUntil + seconds, next: { announcement: e.id, from: ent!.paidUntil } };
+      ent = { announcement: ent!.announcement, paidUntil: until, next: { announcement: e.id, from: ent!.paidUntil } };
       break;
   }
-  acc = { ...acc, entitlement: ent, creditSeq: acc.creditSeq + 1n, zaps: [...acc.zaps, { settledAt: p.settledAt, seconds }] };
+  acc = { ...acc, entitlement: ent, creditSeq: seq, zaps: [...acc.zaps, { settledAt: p.settledAt, seconds }] };
   return { credited: true, seconds, uncreditedMsat: uncredited, held, account: acc };
 }
 

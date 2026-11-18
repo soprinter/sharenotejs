@@ -511,6 +511,8 @@ const num = (b) => {
   if (!Number.isSafeInteger(n)) throw new Error(`integer ${b} past 2^53`);
   return n;
 };
+/** A uint64 of order_fit and credits: a canonical decimal string. */
+const dec = (b) => BigInt(b).toString();
 const nullable = (s) => (s === "" || s === undefined ? null : s);
 const ALGORITHM = "scrypt-aux";
 
@@ -689,8 +691,7 @@ function account07(j) {
       : undefined,
     creditSeq: BigInt(j.credit_seq),
     carry: BigInt(j.carry),
-    // the reference's ZapRecord has no json tags: its keys are the Go field names
-    zaps: (j.zaps ?? []).map((z) => ({ settledAt: BigInt(z.SettledAt), seconds: BigInt(z.Seconds) })),
+    zaps: (j.zaps ?? []).map((z) => ({ settledAt: BigInt(z.settled_at), seconds: BigInt(z.seconds) })),
     graceUsed: Object.fromEntries(Object.entries(j.grace_used ?? {}).map(([k, v]) => [k, BigInt(v)])),
   };
 }
@@ -698,11 +699,11 @@ function account07(j) {
 function account07Json(a) {
   const e = a.entitlement;
   return {
-    entitlement: e ? { announcement: e.announcement, paid_until: num(e.paidUntil), next: e.next ? { announcement: e.next.announcement, from: num(e.next.from) } : null } : null,
-    credit_seq: num(a.creditSeq),
-    carry: num(a.carry),
-    zaps: a.zaps.map((z) => ({ SettledAt: num(z.settledAt), Seconds: num(z.seconds) })),
-    grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, num(v)])),
+    entitlement: e ? { announcement: e.announcement, paid_until: dec(e.paidUntil), next: e.next ? { announcement: e.next.announcement, from: dec(e.next.from) } : null } : null,
+    credit_seq: dec(a.creditSeq),
+    carry: dec(a.carry),
+    zaps: a.zaps.map((z) => ({ settled_at: dec(z.settledAt), seconds: dec(z.seconds) })),
+    grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, dec(v)])),
   };
 }
 
@@ -873,7 +874,7 @@ const SNP07_SECTIONS = {
       minHours: BigInt(i.min_hours),
       msat: BigInt(i.msat),
     });
-    return { kind: f.kind, paid: num(f.paid), hours: num(f.hours), renew_from: num(f.renewFrom) };
+    return { kind: f.kind, paid: dec(f.paid), hours: dec(f.hours), renew_from: dec(f.renewFrom) };
   },
   credits(i) {
     const pairs = i.auto_acceptable ?? [];
@@ -889,10 +890,10 @@ const SNP07_SECTIONS = {
       const h = r.held;
       return {
         credited: r.credited,
-        seconds: num(r.seconds),
-        uncredited_msat: num(r.uncreditedMsat),
+        seconds: dec(r.seconds),
+        uncredited_msat: dec(r.uncreditedMsat),
         error: snp07.errName(r.error),
-        held: h ? { reason: HELD_NAMES[h.reason], msat: num(h.msat), superseded_by: h.supersededBy ? h.supersededBy.id : null, cap_seconds: num(h.capSeconds), listed: h.listed, whole: h.whole } : null,
+        held: h ? { reason: HELD_NAMES[h.reason], msat: dec(h.msat), superseded_by: h.supersededBy ? h.supersededBy.id : null, cap_seconds: dec(h.capSeconds), listed: h.listed, whole: h.whole } : null,
         account: account07Json(r.account),
       };
     });

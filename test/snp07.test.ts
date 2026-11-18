@@ -166,7 +166,7 @@ describe("snp07 vectors through the source", () => {
     for (const c of V.order_fit) {
       const i = c.input;
       const f = snp07.orderFit({ now: BigInt(i.now), capSeconds: BigInt(i.cap_seconds), paidUntil: BigInt(i.paid_until), expected: BigInt(i.expected), priceMsat: BigInt(i.price_msat), minHours: BigInt(i.min_hours), msat: BigInt(i.msat) });
-      expect({ kind: f.kind, paid: Number(f.paid), hours: Number(f.hours), renew_from: Number(f.renewFrom) }, c.case).toEqual(c.expect);
+      expect({ kind: f.kind, paid: String(f.paid), hours: String(f.hours), renew_from: String(f.renewFrom) }, c.case).toEqual(c.expect);
     }
     for (const c of V.refusals) {
       const r = new snp07.Refusal(c.input.code, "x", { ...(c.input.metadata ?? {}) });
@@ -772,6 +772,25 @@ describe("snp07 access: properties", () => {
         expect(toHex(a.bytes())).toBe("00".repeat(32));
       }),
     );
+  });
+
+  it("money math never wraps: now + cap, paid_until, credit_seq past 2^64 − 1 are refused `overflow`, the account unchanged", () => {
+    const U64 = (1n << 64n) - 1n;
+    const v = book.versions[0]!;
+    const pay = (msat: bigint) => ({ hash: new Uint8Array(32), msat, settledAt: 200n, version: v.id });
+    const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
+    const horizon = snp07.credit(acc, pay(50_000n), book, U64 - 10n, 31n * 86400n);
+    expect([horizon.credited, snp07.errName(horizon.error), horizon.account]).toEqual([false, "overflow", acc]);
+    const seq = snp07.credit({ ...acc, creditSeq: U64 }, pay(50_000n), book, 200n, 31n * 86400n);
+    expect([seq.credited, snp07.errName(seq.error), seq.account.creditSeq]).toEqual([false, "overflow", U64]);
+    const ok = snp07.credit({ ...acc, creditSeq: U64 - 1n }, pay(50_000n), book, 200n, 31n * 86400n);
+    expect([ok.credited, ok.account.creditSeq]).toEqual([true, U64]);
+  });
+
+  it("order fit: a cap of 0 or outside 31…400 days is cap-unknown (never paid), the bounds themselves are known", () => {
+    const o = { now: 0n, paidUntil: 0n, expected: 0n, priceMsat: 50_000n, minHours: 24n, msat: 1_200_000n };
+    for (const cap of [0n, snp07.MIN_CAP_SECONDS - 1n, snp07.MAX_CAP_SECONDS + 1n, (1n << 64n) - 1n]) expect(snp07.orderFit({ ...o, capSeconds: cap }).kind, String(cap)).toBe("cap-unknown");
+    for (const cap of [snp07.MIN_CAP_SECONDS, snp07.MAX_CAP_SECONDS]) expect(snp07.orderFit({ ...o, capSeconds: cap }).kind).toBe("pay");
   });
 
   it("adjustment credit_seq refuses overflow; the fold window is now + 60 s inclusive", () => {
