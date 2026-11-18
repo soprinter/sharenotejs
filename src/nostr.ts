@@ -33,9 +33,23 @@ export interface NostrEvent extends Rumor {
   sig: string;
 }
 
-/** The NIP-01 event id: SHA-256 of `[0, pubkey, created_at, kind, tags, content]`, lowercase hex. */
+/** A string as SNP-01 §Event ids reads it: UTF-8 text, each unpaired surrogate replaced by U+FFFD. */
+const wellFormed = (s: string): string => s.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, "\ufffd");
+
+/**
+ * The NIP-01 serialization of an event, `[0,<pubkey>,<created_at>,<kind>,<tags>,<content>]` as SNP-01 §Event ids
+ * writes it: no whitespace, `"` `\\` and the five short escapes, every other character below U+0020 as `\u00XX`
+ * (lowercase hex), every other character verbatim (U+007F, U+2028, U+2029, HTML characters, non-ASCII text); an
+ * unpaired surrogate is read as U+FFFD, so it never makes the serialization fail.
+ */
+export function serializeEvent(e: UnsignedEvent): string {
+  const tags = e.tags.map((t) => t.map(wellFormed));
+  return JSON.stringify([0, wellFormed(e.pubkey), e.created_at, e.kind, tags, wellFormed(e.content)]);
+}
+
+/** The NIP-01 event id: SHA-256 of {@link serializeEvent}, lowercase hex. */
 export function eventId(e: UnsignedEvent): string {
-  return sha256Hex(JSON.stringify([0, e.pubkey, e.created_at, e.kind, e.tags, e.content]));
+  return sha256Hex(serializeEvent(e));
 }
 
 /** The x-only public key of a 32-byte secret key, lowercase hex. */
@@ -90,11 +104,12 @@ export function rumorSize(r: Rumor): number {
 
 /** Whether `e` is a well-shaped signed event whose id is its NIP-01 hash and whose signature verifies. */
 export function verifyEvent(e: unknown): e is NostrEvent {
-  if (!isEventShape(e)) return false;
-  const ev = e as NostrEvent;
-  if (typeof ev.sig !== "string" || !isLowerHexOf(ev.sig, 64) || !isLowerHexOf(ev.id, 32)) return false;
-  if (!isXOnlyHex(ev.pubkey) || ev.id !== eventId(ev)) return false;
+  // SNP-01 §Event ids: verifying never raises; a mismatched id or signature makes the event invalid
   try {
+    if (!isEventShape(e)) return false;
+    const ev = e as NostrEvent;
+    if (typeof ev.sig !== "string" || !isLowerHexOf(ev.sig, 64) || !isLowerHexOf(ev.id, 32)) return false;
+    if (!isXOnlyHex(ev.pubkey) || ev.id !== eventId(ev)) return false;
     return schnorr.verify(fromHex(ev.sig), fromHex(ev.id), fromHex(ev.pubkey));
   } catch {
     return false;

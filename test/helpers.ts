@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { bigIntToBytes, fromHex } from "../src/bytes.js";
 import { getPublicKey } from "../src/nostr.js";
 
-/** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 12 files), SHA-256s in MANIFEST. */
+/** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
 export const FIXTURES = join(__dirname, "fixtures", "vectors");
 
 /** A vector file from test/fixtures/vectors. */

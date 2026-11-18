@@ -88,6 +88,13 @@ const potFound = (c) => (c.found ?? []).map((f) => (f.shown === null || f.shown 
 
 async function outcome(c) {
   switch (c.kind) {
+    // ------------------------------------------------------------ SNP-01
+    case "event_id": {
+      // the event as JSON.parse reads its text (an unpaired surrogate escape stays one, and the serialization reads
+      // it as U+FFFD), its NIP-01 serialization and id, and whether it verifies (never an exception)
+      const e = ev(JSON.parse(c.event_json));
+      return { id: nostr.eventId(e), serialized: nostr.serializeEvent(e), valid: nostr.verifyEvent(e) };
+    }
     // ------------------------------------------------------------ SNP-03
     case "nsp": {
       const n = snp03.parseNsp(ev(c.event));
