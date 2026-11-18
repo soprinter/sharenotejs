@@ -387,3 +387,4 @@ export function equivocates(a: Receipt, b: Receipt, offer: OfferEvent): boolean 
 export * from "./parts.js";
 export * from "./zap.js";
 export * from "./settles.js";
+export * from "./zapreceipt.js";

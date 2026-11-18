@@ -492,6 +492,7 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
   const id = (n: number) => n.toString(16).padStart(64, "0");
   const ledger = (owed: Record<number, bigint>): S.Ledger => ({
     issuer: () => ISSUER,
+    serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
     payee: () => PAYEE,
     allFinal: () => true,
     receipt: (r) => {

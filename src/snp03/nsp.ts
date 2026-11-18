@@ -404,7 +404,7 @@ export const UNUSABLE_TEXT: Readonly<Record<Unusable, string>> = {
   payment: "hourly without a known payment method that pays the price's unit",
   "no-endpoint": "no usable endpoint",
   "group-id-taken": "id taken by another address of the announcer",
-  "receipt-key-shared": "the version lists one receipt key at two endpoint urls",
+  "receipt-key-shared": "the version lists one receipt key at two endpoint urls, or two at one url",
 };
 
 /** A group as a reader uses it: the parent, the aux chains it is offered, the endpoints it may try, the hourly price. */
@@ -534,20 +534,26 @@ export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: Usable
 }
 
 /**
- * Whether no `receipt_pubkey` of version `n` is listed at two endpoint urls (SNP-03 §Usable groups, P3F8-5). A "same
- * server" receipt is matched by key alone (SNP-07 §Receipts), so a key two servers share would let one server's late
- * receipt stand as the other's. Only 32-byte keys are compared, at every endpoint of every group (a skipped endpoint
- * included); one url listed with the same key in several groups is one server.
+ * Whether version `n` pairs each endpoint url with one `receipt_pubkey`, in both directions (SNP-03 §Usable groups,
+ * P3F8-5, P3R9-AUD-04): no 32-byte key at two endpoint urls, and no url with two 32-byte keys. A "same server" receipt
+ * is matched by key alone (SNP-07 §Receipts), so a key two servers share would let one server's late receipt stand as
+ * the other's; and a url names one server, signing with one key. Only 32-byte keys are compared, at every endpoint of
+ * every group that decodes (a skipped endpoint included; a malformed group lists no endpoint, P3F9-8); one url listed
+ * with the same key in several groups is one server.
  */
 function receiptKeysDistinct(n: Nsp): boolean {
   const urlOf = new Map<string, string>();
+  const keyOf = new Map<string, string>();
   for (const g of n.groups) {
     for (const e of g.terms?.endpoints ?? []) {
       if (e.receiptPubkey.length !== 32) continue;
       const k = toHex(e.receiptPubkey);
-      const had = urlOf.get(k);
-      if (had !== undefined && had !== e.url) return false;
+      const hadUrl = urlOf.get(k);
+      if (hadUrl !== undefined && hadUrl !== e.url) return false;
+      const hadKey = keyOf.get(e.url);
+      if (hadKey !== undefined && hadKey !== k) return false;
       urlOf.set(k, e.url);
+      keyOf.set(e.url, k);
     }
   }
   return true;

@@ -10,7 +10,7 @@ import * as snp03 from "../src/snp03/index.js";
 import { fetchHops, type RequestFn } from "../src/snp03/payerhops.js";
 import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
-import { LNURL_SERVER, NOW, SK, paidZap, sk, vector } from "./helpers.js";
+import { type DueAt, LNURL_SERVER, NOW, SK, paidZap, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -25,6 +25,7 @@ const PAYEE = "cd".repeat(32);
 // id(k) is the final part of period k (1..100) of offer "o"; id(500) the pot receipt of offer "o"
 const ledger: S.Ledger = {
   issuer: () => ISSUER,
+  serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
   payee: () => PAYEE,
   allFinal: () => true,
   receipt: (r) => {
@@ -146,7 +147,7 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
   });
 
   it("ln: guests follow the same receipt rule", () => {
-    const ln: S.LnLedger = { issuer: () => ISSUER, owed: (o, s) => (o === "0f".repeat(32) && s === 0 ? { end: 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === "0f".repeat(32) && s === 0 ? { end: 10, msat: 5n } : undefined) };
     const zz = { ...S.lnGuestPayout("g@ex.com", [{ offer: "0f".repeat(32), start: 0, end: 10, msat: 5n }]), id: id(77), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
     const vs = S.judgeLnPayouts([pay(zz, 1, 2n ** 53n), pay(zz, 2, 5, { paymentHash: hash(3) }), pay(zz, 3, 6), pay(zz, 4, 1, { receiptPubkey: PAYEE })], "g@ex.com", ln);
     expect(vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : null, v.paidMsat])).toEqual([
@@ -161,9 +162,9 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
 // ---------------------------------------------------------------------------------------------- SNP-05 the issuer's books (P3F8-1)
 
 describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", () => {
-  const due = (...ps: number[]): S.Owed[] => ps.map((p) => ({ receipt: id(p), period: p, msat: 10n }));
+  const due = (...ps: number[]): DueAt[] => ps.map((p) => ({ receipt: id(p), period: p, msat: 10n }));
   const sent = (z: S.PayoutZap, n: number, state: S.SentState, settledAt?: number | bigint): S.Sent => ({ zap: z, paymentHash: hash(n), state, ...(settledAt === undefined ? {} : { settledAt }) });
-  const plan = (d: S.Owed[], s: S.Sent[]) => {
+  const plan = (d: DueAt[], s: S.Sent[]) => {
     try {
       const p = S.planSettles(d, s, ledger);
       return { tags: p.tags.map(S.settlesTag), rest: p.rest.map((x) => x.period) };
@@ -212,7 +213,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     expect(plan(due(5, 6, 7), [sent(request(1, [["settles", id(7), "30", id(5)]]), 1, "pending")])).toEqual({ tags: [5, 6, 7].map(single), rest: [] });
     expect(plan(due(5), [sent({ ...request(1, [single(5)]), signer: PAYEE }, 1, "pending")])).toEqual({ tags: [single(5)], rest: [] });
     // the pot
-    expect(plan([{ receipt: id(500), period: 0, msat: 70n }], [sent(request(1, [["settles", id(500), "70"]]), 1, "pending")])).toBe("settles"); // nothing open
+    expect(plan([{ receipt: id(500), period: 0, msat: 70n }], [sent(request(1, [["settles", id(500), "70"]]), 1, "pending")])).toEqual({ tags: [], rest: [] }); // nothing open: no error (P3F9-5)
   });
 
   it("zap receipts never enter the books: a back-dated receipt of a failed request changes nothing", () => {
@@ -228,10 +229,10 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     for (const h of ["", hash(1).toUpperCase(), "AB".repeat(32), "ab".repeat(31)]) expect(plan(due(1), [{ zap: z, paymentHash: h, state: "pending" }]), h).toBe("sent");
     expect(plan(due(1), [{ zap: z, paymentHash: hash(1), state: "done" as never }])).toBe("sent");
     for (const at of [2 ** 53, 2n ** 53n, 1.5, -1]) expect(plan(due(1), [sent(z, 1, "settled", at)]), String(at)).toBe("sent");
-    expect(plan(due(1), [sent(z, 1, "settled", Number.MAX_SAFE_INTEGER)])).toBe("settles"); // in range: settles 1, nothing open
-    expect(plan(due(1), [sent(z, 1, "pending", 2n ** 60n)])).toBe("settles"); // a settle time only counts when settled
+    expect(plan(due(1), [sent(z, 1, "settled", Number.MAX_SAFE_INTEGER)])).toEqual({ tags: [], rest: [] }); // in range: settles 1, nothing open
+    expect(plan(due(1), [sent(z, 1, "pending", 2n ** 60n)])).toEqual({ tags: [], rest: [] }); // a settle time only counts when settled
     expect(plan(due(1), [{ zap: undefined as never, paymentHash: hash(1), state: "pending" }])).toBe("sent");
-    expect(new S.SentError("x")).toBeInstanceOf(S.SettlesError);
+    expect(new S.SentError("x")).not.toBeInstanceOf(S.SettlesError); // a sibling, as Go ErrSent is not ErrSettles (P3R9-UX-L03)
   });
 
   it("ErrSettles: a due receipt that is not a held final part (or pot) at its period, or due of two offers", () => {
@@ -245,7 +246,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
   it("planLnPeriods: the 24 oldest open, pending and already-paid out, a short payment and a failed one owed again", () => {
     const O = "0f".repeat(32);
     const periods = Array.from({ length: 30 }, (_, i) => ({ offer: O, start: i * 10, end: i * 10 + 10, msat: 5n }));
-    const ln: S.LnLedger = { issuer: () => ISSUER, owed: (o, s) => periods.find((p) => p.offer === o && p.start === s) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => periods.find((p) => p.offer === o && p.start === s) };
     const zap = (ps: S.LnPeriod[]) => ({ ...S.lnGuestPayout("g@ex.com", ps), id: id(1), createdAt: 1, signer: ISSUER });
     const starts = (r: { periods: S.LnPeriod[]; rest: S.LnPeriod[] }) => [r.periods.map((p) => p.start), r.rest.map((p) => p.start)];
     const s = (ps: S.LnPeriod[], n: number, state: S.SentState, at?: number) => sent(zap(ps), n, state, at);
@@ -261,7 +262,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     expect(() => S.planLnPeriods(periods, [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 1, "pending")], "g@ex.com", ln)).toThrow(S.SentError);
     expect(() => S.planLnPeriods([{ ...periods[0]!, msat: 6n }], [], "g@ex.com", ln)).toThrow(S.SettlesError); // not the guest's pay
     expect(() => S.planLnPeriods([periods[1]!, periods[0]!], [], "g@ex.com", ln)).toThrow(S.SettlesError); // not ascending
-    expect(() => S.planLnPeriods([periods[0]!], [s([periods[0]!], 1, "pending")], "g@ex.com", ln)).toThrow(S.SettlesError); // nothing open
+    expect(starts(S.planLnPeriods([periods[0]!], [s([periods[0]!], 1, "pending")], "g@ex.com", ln))).toEqual([[], []]); // nothing open: no error (P3F9-5)
     // another guest's pending payment names nothing for this guest
     const other = { ...S.lnGuestPayout("h@ex.com", [periods[0]!]), id: id(1), createdAt: 1, signer: ISSUER };
     expect(starts(S.planLnPeriods([periods[0]!], [sent(other, 1, "pending")], "g@ex.com", ln))).toEqual([[0], []]);
@@ -301,8 +302,8 @@ describe("SNP-03: one receipt_pubkey per endpoint url within a version (P3F8-5)"
     expect(why(none, "scrypt-main")).toBe("receipt-key-shared");
   });
 
-  it("one url listed with one key in two groups is one server; one url with two keys is not refused; a 16-byte key is never compared", () => {
-    expect(snp03.usableGroups(nsp((o) => (o.groups[1].endpoints[0].receipt_pubkey = K(9))))).toEqual(["scrypt-main", "other"]); // nsp1 with keys 01… and 09…
+  it("one url listed with one key in two groups is one server; one url with two keys makes no group usable (P3R9-AUD-04); a 16-byte key is never compared", () => {
+    expect(snp03.usableGroups(nsp((o) => (o.groups[1].endpoints[0].receipt_pubkey = K(9))))).toEqual([]); // nsp1 with keys 01… and 09…
     const short = nsp((o) => {
       o.groups[1].endpoints.push({ url: "https://x.example.com", receipt_pubkey: K(5, 16) }, { url: "https://y.example.com", receipt_pubkey: K(5, 16) });
     });
@@ -313,7 +314,7 @@ describe("SNP-03: one receipt_pubkey per endpoint url within a version (P3F8-5)"
 
   it("the code and text are listed last, as SNP-03's table (Go WhyReceiptKeyShared)", () => {
     expect(Object.keys(snp03.UNUSABLE_TEXT).at(-1)).toBe("receipt-key-shared");
-    expect(snp03.UNUSABLE_TEXT["receipt-key-shared"]).toBe("the version lists one receipt key at two endpoint urls");
+    expect(snp03.UNUSABLE_TEXT["receipt-key-shared"]).toBe("the version lists one receipt key at two endpoint urls, or two at one url");
   });
 });
 

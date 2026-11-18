@@ -199,6 +199,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   const id = (n: number) => n.toString(16).padStart(64, "0");
   const ledger = (owed: Record<number, bigint>): S.Ledger => ({
     issuer: () => issuer,
+    serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
     payee: () => payee,
     allFinal: () => true,
     receipt: (r) => {
@@ -223,7 +224,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   });
 
   it("ln: the period tags' msat, each once", () => {
-    const l: S.LnLedger = { issuer: () => issuer, owed: (_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined) };
+    const l: S.LnLedger = { issuer: () => issuer, serverKey: () => true, owed: (_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined) };
     const off = "ab".repeat(32);
     const z = { ...S.lnGuestPayout("g@example.com", [{ offer: off, start: 1, end: 2, msat: 5n }, { offer: off, start: 2, end: 3, msat: 7n }]), signer: issuer, id: id(1), createdAt: 1 };
     expect(S.judgeLnPayouts(paidZaps([z]), "g@example.com", l)[0]!.paidMsat).toBe(12n);

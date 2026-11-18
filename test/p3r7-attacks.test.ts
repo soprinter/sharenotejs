@@ -183,6 +183,7 @@ describe("payouts in payment order, keyed by (offer, period), O(n log n) (P3F7-4
   // offer "o": id(k) the final part of period k (1..20000); offer "p": id(100000 + k) of its period k
   const ledger: S.Ledger = {
     issuer: () => ISSUER,
+    serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
     payee: () => PAYEE,
     allFinal: () => true,
     receipt: (r) => {

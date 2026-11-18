@@ -34,6 +34,7 @@ function enc(v) {
     if (!Number.isSafeInteger(v)) throw new TypeError(`not an integer: ${v}`);
     return String(v);
   }
+  if (typeof v === "bigint") return v.toString(); // an exact integer past 2^53 − 1 (a zap receipt's created_at)
   if (typeof v === "string") return JSON.stringify(v).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   if (Array.isArray(v)) return `[${v.map(enc).join(",")}]`;
   if (typeof v === "object") {

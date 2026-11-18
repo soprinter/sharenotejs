@@ -64,11 +64,21 @@ const payoutZap = (z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer
 /** A plan case's sent payments (P3F8-1): the issuer's own wallet's. */
 const sentOf = (c) => (c.sent ?? []).map((s) => ({ zap: payoutZap(s), paymentHash: s.payment_hash ?? "", state: s.state ?? "", settledAt: s.settled_at ?? 0 }));
 
+/**
+ * A receipt's created_at for the output: a number past 2^53 − 1 as the exact bigint it is. One the JSON reader rounded
+ * never reaches here: the receipt's id is over the written value, so a rounded one does not read.
+ */
+const exact = (n) => (typeof n === "number" && !Number.isSafeInteger(n) ? BigInt(n) : n);
+
+/** The case's server_keys (P3F9-1): the nostrPubkeys of the LNURL-pay servers the payee's payouts are paid at. */
+const serverKeyOf = (c) => (k) => (c.server_keys ?? []).includes(k);
+
 /** A plan case's ledger (the fields of judge_payouts). */
 function payoutLedger(c) {
   const receipts = c.receipts ?? {};
   return {
     issuer: () => c.issuer ?? "",
+    serverKey: serverKeyOf(c),
     payee: () => c.payee ?? "",
     allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
     receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
@@ -80,6 +90,7 @@ function payoutLedger(c) {
 function lnLedger(c) {
   return {
     issuer: () => c.issuer ?? "",
+    serverKey: serverKeyOf(c),
     owed: (offer, start) => {
       const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
       return o && { end: Number(o[2]), msat: big(String(o[3])) };
@@ -92,6 +103,16 @@ function harnessNumber(name, v) {
   const s = String(v);
   if (!/^[0-9]+$/.test(s) || BigInt(s) > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`${name}: not a number: ${JSON.stringify(v)}`);
   return Number(s);
+}
+
+/**
+ * A planner's refusal of its input (P3F9-5): {"error": "sent"} for books that are not a wallet's, {"error": "settles"}
+ * for a due list that is not the ledger's. Nothing owed is no error.
+ */
+function planError(e) {
+  if (e instanceof snp05.SentError) return { error: "sent" };
+  if (e instanceof snp05.SettlesError) return { error: "settles" };
+  throw e;
 }
 
 /** The verdict's "receipt" outcome (P3F8-2): null when the payment's receipt counts, else why it does not. */
@@ -285,9 +306,21 @@ async function outcome(c) {
       const server = { minSendable, maxSendable, allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey ?? "" };
       const amount = c.invoice.amount === null || c.invoice.amount === undefined ? undefined : harnessDecimal("invoice amount", c.invoice.amount);
       if (!bytes.isLowerHexOf(c.invoice.description_hash, 32)) throw new Error("description_hash: not 64 lowercase hex");
-      const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", ...(amount === undefined ? {} : { amountMsat: amount }) };
-      const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "");
+      const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", paymentHash: c.invoice.payment_hash ?? "", ...(amount === undefined ? {} : { amountMsat: amount }) };
+      const tried = new Set(c.tried ?? []); // P3F9-2: the payment hashes the payer already paid or tried
+      const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "", (h) => tried.has(h));
       return { pay: err === undefined, error: err ?? null };
+    }
+    case "zap_receipt": {
+      // P3F9-1: a kind:9735 read as a reader of payouts reads it; paid is the payment in the form of a judge_payouts
+      // zaps entry.
+      const r = snp05.readZapReceipt(ev(c.receipt));
+      if (!r.ok) return { paid: null, error: r.reason };
+      const z = r.paid.zap;
+      return {
+        paid: { id: z.id, created_at: z.createdAt, signer: z.signer, p: z.payee, amount: z.amountMsat.toString(), tags: z.tags, payment_hash: r.paid.paymentHash, receipt_id: r.paid.receiptId, receipt_pubkey: r.paid.receiptPubkey, receipt_created_at: exact(r.paid.receiptCreatedAt) },
+        error: null,
+      };
     }
     case "part":
     case "receipt":
@@ -304,15 +337,15 @@ async function outcome(c) {
     }
     case "plan_settles": {
       try {
+        // P3F9-4: a due period is its receipt and index; what it pays is the ledger's (period_owed, pot_owed).
         const p = snp05.planSettles(
-          (c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })),
+          (c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period })),
           sentOf(c),
           payoutLedger(c),
         );
         return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period) };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { tags: null, rest: null };
-        throw e;
+        return planError(e);
       }
     }
     case "plan_ln_periods": {
@@ -325,8 +358,7 @@ async function outcome(c) {
         const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c));
         return { periods: list(p.periods), rest: list(p.rest) };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { periods: null, rest: null };
-        throw e;
+        return planError(e);
       }
     }
     case "judge_payouts": {

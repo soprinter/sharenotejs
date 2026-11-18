@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bigIntToBytes, fromHex, sha256Hex, utf8ToBytes } from "../src/bytes.js";
 import { getPublicKey, signEvent } from "../src/nostr.js";
-import { type Ledger, type Owed, type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
+import { type Due, type Ledger, type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
 import type { OrderBook, ProviderMessage } from "../src/snp06/index.js";
 
 /** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
@@ -72,14 +72,18 @@ export function scriptPayment(book: OrderBook, order: string, settledAt: number,
   return book.payment(zr, { paymentHash, amountMsat, receivedMsat: amountMsat, descriptionHash: descriptionHash(zr)!, settledAt }, now);
 }
 
+/** A due period with the msat a test ledger owes for it ({@link dueLedger}; the planner reads the ledger's, P3F9-4). */
+export type DueAt = Due & { readonly msat: bigint };
+
 /**
  * A ledger holding `due` as final parts of one offer (receipt id → its period), owing each period its msat: the books
  * of an issuer that sent nothing, for {@link planSettles} over a due list alone (P3F8-1).
  */
-export function dueLedger(due: readonly Owed[], offer = "0f".repeat(32)): Ledger {
+export function dueLedger(due: readonly DueAt[], offer = "0f".repeat(32)): Ledger {
   const byId = new Map(due.map((d) => [d.receipt, d]));
   return {
     issuer: () => "",
+    serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
     payee: () => "",
     receipt: (id) => {
       const d = byId.get(id);

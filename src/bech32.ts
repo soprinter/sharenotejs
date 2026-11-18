@@ -27,11 +27,10 @@ function hrpExpand(hrp: string): number[] {
 
 /**
  * Reads `s` — ASCII, not mixed case, a human-readable part of 1 or more characters 33–126 before the last `1`, at
- * least 6 data characters after it and a bech32 (not bech32m) checksum — as its lowercase hrp and its data regrouped
- * from 5-bit groups into bytes (the padding at most 4 zero bits). `maxLen` bounds the length of `s`. `undefined` for
- * anything else.
+ * least 6 data characters after it and a bech32 (not bech32m) checksum — as its lowercase hrp and its data 5-bit words
+ * without the checksum. `maxLen` bounds the length of `s`. `undefined` for anything else.
  */
-export function bech32Decode(s: string, maxLen: number): { hrp: string; data: Uint8Array } | undefined {
+export function bech32Words(s: string, maxLen: number): { hrp: string; words: number[] } | undefined {
   if (s.length > maxLen || !/^[\x00-\x7f]*$/.test(s)) return undefined;
   if (s.toLowerCase() !== s && s.toUpperCase() !== s) return undefined;
   s = s.toLowerCase();
@@ -49,10 +48,18 @@ export function bech32Decode(s: string, maxLen: number): { hrp: string; data: Ui
   }
   const hrp = s.slice(0, pos);
   if (polymod([...hrpExpand(hrp), ...d]) !== 1) return undefined;
+  return { hrp, words: d.slice(0, -6) };
+}
+
+/**
+ * 5-bit words regrouped into bytes. Unpadded (the default): the leftover at most 4 bits, all zero, else `undefined`;
+ * `pad`: the leftover bits zero-filled into a last byte.
+ */
+export function wordsToBytes(words: readonly number[], pad = false): Uint8Array | undefined {
   const out: number[] = [];
   let acc = 0;
   let bits = 0;
-  for (const v of d.slice(0, -6)) {
+  for (const v of words) {
     acc = (acc << 5) | v;
     bits += 5;
     if (bits >= 8) {
@@ -61,8 +68,21 @@ export function bech32Decode(s: string, maxLen: number): { hrp: string; data: Ui
       acc &= (1 << bits) - 1;
     }
   }
-  if (bits >= 5 || acc !== 0) return undefined;
-  return { hrp, data: Uint8Array.from(out) };
+  if (pad) {
+    if (bits > 0) out.push((acc << (8 - bits)) & 0xff);
+  } else if (bits >= 5 || acc !== 0) return undefined;
+  return Uint8Array.from(out);
+}
+
+/**
+ * Reads `s` as {@link bech32Words} does, its data regrouped from 5-bit groups into bytes (the padding at most 4 zero
+ * bits). `undefined` for anything else.
+ */
+export function bech32Decode(s: string, maxLen: number): { hrp: string; data: Uint8Array } | undefined {
+  const r = bech32Words(s, maxLen);
+  if (!r) return undefined;
+  const data = wordsToBytes(r.words);
+  return data && { hrp: r.hrp, data };
 }
 
 /** Writes `data` as lowercase bech32 (not bech32m) under `hrp`, zero-padded: the inverse of {@link bech32Decode}. */

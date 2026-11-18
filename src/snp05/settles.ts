@@ -63,17 +63,25 @@ export function parseSettles(tags: readonly Tag[], amount: bigint): Settles[] {
   return out;
 }
 
-/** One settlement a payee is owed: a pot receipt, or a period (by index) whose final part is `receipt`. */
-export interface Owed {
+/**
+ * One settlement a payee is owed: a pot receipt, or a period (by index) whose final part is `receipt`. What it pays is
+ * the ledger's ({@link Ledger} `owed`), never the caller's (P3F9-4): a planned tag always carries what its judges
+ * compare it with.
+ */
+export interface Due {
   readonly receipt: string;
   readonly period: number;
+}
+
+/** A {@link Due} with the msat the ledger says the payee is owed for it. */
+interface OwedDue extends Due {
   readonly msat: bigint;
 }
 
 /**
  * The settles tags of one payout zap over `owed` — the payee's periods of one offer the issuer may pay, oldest first,
  * ascending — and the owed periods left for a later zap (`rest`) (SNP-05 §Settling). {@link planSettles} gives it the
- * periods its wallet-judged books leave open. A
+ * periods its wallet-judged books leave open, each at the ledger's msat; nothing owed something plans no tag. A
  * period with nothing owed to the payee (0 msat) may be listed to join two runs; it is only ever named inside a range,
  * never by a single tag or as a range end, and never left over. With at most {@link MAX_SETTLES} periods owed
  * something, one tag each and nothing left. Past that, one range folds a contiguous run (periods k, k+1, …: a range
@@ -81,15 +89,12 @@ export interface Owed {
  * oldest on a tie, trimmed to ends owed something — so one zap carries as much as one zap can and a payout never
  * stalls on the same isolated periods. The other periods owed something follow one tag each, oldest first, up to
  * {@link MAX_SETTLES} tags in all; the rest are left. A run of fewer than two periods owed something is no range: then
- * the {@link MAX_SETTLES} oldest get one tag each. Throws when nothing is owed, an msat is below 0, or the periods are
- * not ascending.
+ * the {@link MAX_SETTLES} oldest get one tag each.
  */
-function planOwed(owed: readonly Owed[]): { tags: Settles[]; rest: Owed[] } {
-  for (let i = 1; i < owed.length; i++) if (owed[i]!.period <= owed[i - 1]!.period) throw new SettlesError("owed periods not in ascending order");
-  for (const d of owed) if (typeof d.msat !== "bigint" || d.msat < 0n) throw new SettlesError(`period ${d.period}: no msat, or below 0`);
+function planOwed(owed: readonly OwedDue[]): { tags: Settles[]; rest: Due[] } {
   const some = owed.flatMap((d, i) => (d.msat > 0n ? [i] : []));
-  if (some.length === 0) throw new SettlesError("nothing owed");
-  const single = (d: Owed): Settles => ({ first: d.receipt, msat: d.msat });
+  if (some.length === 0) return { tags: [], rest: [] };
+  const single = (d: OwedDue): Settles => ({ first: d.receipt, msat: d.msat });
   if (some.length <= MAX_SETTLES) return { tags: some.map((i) => single(owed[i]!)), rest: [] };
   // the best run: [a, b] indices into owed, both owed something, contiguous periods between, most owed inside
   let bestA = -1;
@@ -112,7 +117,7 @@ function planOwed(owed: readonly Owed[]): { tags: Settles[]; rest: Owed[] } {
     start = end + 1;
   }
   const tags: Settles[] = [];
-  const rest: Owed[] = [];
+  const rest: Due[] = [];
   let left = MAX_SETTLES;
   if (bestN > 0) {
     tags.push({ first: owed[bestA]!.receipt, msat: owed.slice(bestA, bestB + 1).reduce((s, d) => s + d.msat, 0n), last: owed[bestB]!.receipt });
@@ -123,7 +128,7 @@ function planOwed(owed: readonly Owed[]): { tags: Settles[]; rest: Owed[] } {
     if (left > 0) {
       tags.push(single(owed[i]!));
       left--;
-    } else rest.push(owed[i]!);
+    } else rest.push({ receipt: owed[i]!.receipt, period: owed[i]!.period });
   }
   return { tags, rest };
 }
@@ -151,6 +156,13 @@ export interface Span {
 export interface Ledger {
   /** The key of the receipts' issuer: only a zap request it signed is a payout. */
   issuer(): string;
+  /**
+   * Whether `key` is the `nostrPubkey` of an LNURL-pay server the payee's payouts are paid at (P3F9-1): what the
+   * payee's Lightning address answered (LUD-06, the destination of its lightning Pay announcement), never a key taken
+   * from a zap or a receipt. A set, not one key: a reader that met the payee's addresses over time holds each one's key
+   * (after an address change, receipts under both count).
+   */
+  serverKey(key: string): boolean;
   /** The identity the ledger is kept for: the one a payout's `payee` tag must name. */
   payee(): string;
   /**
@@ -250,7 +262,9 @@ export interface PayoutVerdict {
 /**
  * One payment of a payout zap as a reader holds it (SNP-05 §Settling, P3F7-4, P3F8-2): the zap request, and the zap
  * receipt (kind:9735) published for that payment — the receipt whose `description` tag is the zap request — with its
- * id, its signer, its `created_at` and the payment hash of its bolt11 (the caller reads the bolt11). The receipt's
+ * id, its signer, its `created_at` and the payment hash of its bolt11, read from the receipt event by
+ * {@link readZapReceipt} (P3F9-1), which checks its signature, its one description and its one bolt11 — a `PaidZap`
+ * built from the event's fields by hand checks none of this. The receipt's
  * `created_at` and id place the payment in the judging order ({@link paidBefore}). The payee holds the payments its
  * wallet received, each with the receipt whose bolt11 carries that payment hash; anyone else the receipts it holds, as
  * claims. A payment whose receipt the reader has not seen yet is not judged (P3F7O-2). An issuer judges its own payouts
@@ -262,7 +276,7 @@ export interface PaidZap {
   readonly paymentHash: string;
   /** The zap receipt's event id, lowercase hex. */
   readonly receiptId: string;
-  /** The zap receipt's signer: the LNURL server's `nostrPubkey`, the zap request's `p`. */
+  /** The zap receipt's signer: counts only as a key the ledger's `serverKey` names that is also the zap request's `p`. */
   readonly receiptPubkey: string;
   /**
    * The zap receipt's `created_at`, Unix seconds: a safe integer to count (P3F8-2). A value past 2^53 − 1 — a
@@ -272,15 +286,21 @@ export interface PaidZap {
   readonly receiptCreatedAt: number | bigint;
 }
 
-/** Why a zap receipt does not count, in the order checked (SNP-05 §Settling, P3F8-2). */
-export type ReceiptReason = "created-at-range" | "payment-hash" | "receipt-signer" | "receipt-duplicate";
+/**
+ * Why a zap receipt does not count, in the order checked (SNP-05 §Settling, P3F8-2, P3F9-1); `receipt-invalid` is
+ * {@link readZapReceipt}'s only refusal, of an event that does not read as a zap receipt at all.
+ */
+export type ReceiptReason = "receipt-invalid" | "created-at-range" | "payment-hash" | "receipt-signer" | "receipt-duplicate";
 
 /**
- * A payment whose zap receipt does not count (SNP-05 §Settling, P3F8-2): the payment is not judged, settles nothing
- * and blocks nothing. `reason`, checked in this order: `created-at-range` (its `created_at` above 2^53 − 1 — no SNP
- * number, so no two SDKs could order it alike), `payment-hash` (its bolt11's payment hash not 64 lowercase hex),
- * `receipt-signer` (not signed by the LNURL server's `nostrPubkey`, the zap request's `p`), `receipt-duplicate`
- * (another counting receipt of the same payment hash comes first in (created_at, id)).
+ * A payment whose zap receipt does not count (SNP-05 §Settling, P3F8-2, P3F9-1): the payment is not judged, settles
+ * nothing and blocks nothing. `reason`, checked in this order: `created-at-range` (its `created_at` above 2^53 − 1 —
+ * no SNP number, so no two SDKs could order it alike), `payment-hash` (its bolt11's payment hash not 64 lowercase hex;
+ * only a hand-built {@link PaidZap} has one), `receipt-signer` (not signed by a key the ledger's `serverKey` names, or
+ * the zap request's `p` is not that key — the key is the ledger's, never the `p` alone, which the request's signer
+ * chooses); then a zap request the issuer did not sign is refused at zap level ({@link PayoutSignerError}) and never
+ * takes its payment hash's one receipt; then `receipt-duplicate` (another counting receipt of an issuer-signed zap
+ * request with the same payment hash comes first in (created_at, id)).
  */
 export class ReceiptError extends Error {
   constructor(readonly reason: ReceiptReason) {
@@ -294,11 +314,21 @@ function receiptOutOfRange(c: number | bigint): boolean {
   return typeof c === "bigint" ? c < 0n || c > BigInt(MAX_NUMBER) : !Number.isSafeInteger(c) || c < 0;
 }
 
-/** The reason `pz`'s receipt does not count on its own (`receipt-duplicate` is decided over all of them). */
-function receiptReason(pz: PaidZap): ReceiptReason | undefined {
-  if (receiptOutOfRange(pz.receiptCreatedAt)) return "created-at-range";
-  if (!isLowerHexOf(pz.paymentHash, 32)) return "payment-hash";
-  if (!pz.receiptPubkey || pz.receiptPubkey !== pz.zap.payee) return "receipt-signer";
+/** What the receipt rule reads of a ledger: the issuer and the payee's LNURL server keys. */
+interface Readers {
+  issuer(): string;
+  serverKey(key: string): boolean;
+}
+
+/**
+ * Why `pz` is not judged on its own: a {@link ReceiptError}, or a {@link PayoutSignerError} for a zap request the
+ * issuer did not sign (`receipt-duplicate` is decided over the others).
+ */
+function receiptError(pz: PaidZap, l: Readers): ReceiptError | PayoutSignerError | undefined {
+  if (receiptOutOfRange(pz.receiptCreatedAt)) return new ReceiptError("created-at-range");
+  if (typeof pz.paymentHash !== "string" || !isLowerHexOf(pz.paymentHash, 32)) return new ReceiptError("payment-hash");
+  if (!pz.zap || !pz.receiptPubkey || pz.receiptPubkey !== pz.zap.payee || !l.serverKey(pz.receiptPubkey)) return new ReceiptError("receipt-signer");
+  if (!pz.zap.signer || pz.zap.signer !== l.issuer()) return new PayoutSignerError();
   return undefined;
 }
 
@@ -316,19 +346,20 @@ export function paidBefore(a: PaidZap, b: PaidZap): boolean {
 }
 
 /**
- * The payments in the order a reader's verdicts come back (P3F8-2), each with the reason its receipt does not count
- * (`undefined`: it is judged): every payment whose receipt `created_at` is at most 2^53 − 1 in the judging order
+ * The payments in the order a reader's verdicts come back (P3F8-2), each with the reason it is not judged
+ * (`undefined`: it is): every payment whose receipt `created_at` is at most 2^53 − 1 in the judging order
  * ({@link paidBefore}; equal keys — one receipt held twice — keep their input order), then the others by receipt id.
- * Of the receipts that count on their own, only the first of each payment hash counts.
+ * Of the issuer-signed payments whose receipts count on their own, only the first of each payment hash counts (P3F9-1:
+ * a stranger's zap request never takes a payout's hash).
  */
-function readerOrder(paid: readonly PaidZap[]): { pz: PaidZap; why: ReceiptReason | undefined }[] {
+function readerOrder(paid: readonly PaidZap[], l: Readers): { pz: PaidZap; why: ReceiptError | PayoutSignerError | undefined }[] {
   const inRange = paid.filter((p) => !receiptOutOfRange(p.receiptCreatedAt)).sort((a, b) => (paidBefore(a, b) ? -1 : paidBefore(b, a) ? 1 : 0)); // stable
   const out = paid.filter((p) => receiptOutOfRange(p.receiptCreatedAt)).sort((a, b) => (a.receiptId < b.receiptId ? -1 : a.receiptId > b.receiptId ? 1 : 0));
   const seen = new Set<string>();
   return [...inRange, ...out].map((pz) => {
-    let why = receiptReason(pz);
+    let why = receiptError(pz, l);
     if (why === undefined) {
-      if (seen.has(pz.paymentHash)) why = "receipt-duplicate";
+      if (seen.has(pz.paymentHash)) why = new ReceiptError("receipt-duplicate");
       seen.add(pz.paymentHash);
     }
     return { pz, why };
@@ -379,10 +410,12 @@ class Settled {
  * and the receipts the ledger holds (SNP-05 §Settling, P3F6-4). The payments are judged in the payment order
  * ({@link paidBefore}, P3F7-4), never in the order they arrived, and the verdicts come back in that order; a reader
  * that learns a payment or a receipt judges again, so every reader holding the same payments and receipts gives the
- * same verdicts and the same `<paid>`. A payment counts only through its zap receipt (P3F8-2): `created_at` at most
- * 2^53 − 1 (else `created-at-range`, and its verdict comes after the others, by receipt id), a payment hash
- * (`payment-hash`), signed by the zap request's `p` (`receipt-signer`), and the first receipt of its payment hash in
- * (created_at, id) (`receipt-duplicate`); a payment whose receipt does not count is not judged ({@link ReceiptError}).
+ * same verdicts and the same `<paid>`. A payment counts only through its zap receipt (P3F8-2, P3F9-1), read by
+ * {@link readZapReceipt}: `created_at` at most 2^53 − 1 (else `created-at-range`, and its verdict comes after the
+ * others, by receipt id), a payment hash (`payment-hash`), signed by a key the ledger's `serverKey` names that is also
+ * the zap request's `p` (`receipt-signer`), its zap request signed by the issuer (else {@link PayoutSignerError},
+ * before any receipt competes for its hash), and the first such receipt of its payment hash in (created_at, id)
+ * (`receipt-duplicate`); a payment whose receipt does not count is not judged ({@link ReceiptError}).
  * Give it the payments that count: for the payee, the ones its wallet received, each with the receipt whose bolt11
  * carries its payment hash; for anyone else, the zap receipts it holds as claims. The issuer does not judge its own
  * books with it ({@link planSettles}, P3F8-1).
@@ -406,8 +439,8 @@ class Settled {
  */
 export function judgePayouts(payments: readonly PaidZap[], l: Ledger): PayoutVerdict[] {
   const done = new Settled();
-  return readerOrder(payments).map(({ pz, why }) => {
-    if (why) return { paid: pz, error: new ReceiptError(why), spans: [], refused: [], paidMsat: 0n };
+  return readerOrder(payments, l).map(({ pz, why }) => {
+    if (why) return { paid: pz, error: why, spans: [], refused: [], paidMsat: 0n };
     const { gifts: _, ...v } = judgeOne(pz.zap, l, done);
     return { paid: pz, ...v };
   });
@@ -419,7 +452,11 @@ interface Judged {
   readonly spans: readonly Span[];
   readonly refused: readonly TagRefusal[];
   readonly paidMsat: bigint;
-  /** The spans the tags refused `already-paid` name: their msat reached the payee, and the issuer never pays them again (P3F8-1). */
+  /**
+   * The spans the tags refused `already-paid` name, each such tag's msat what the payee is owed for them: that msat
+   * reached the payee, and the issuer never pays them again (P3F8-1, P3R9-COR-03). A tag refused `already-paid` at
+   * another msat is no gift: its periods reopen.
+   */
   readonly gifts: readonly Span[];
 }
 
@@ -497,7 +534,7 @@ function judgePayout(z: PayoutZap, l: Ledger, done: Settled): { spans: Span[]; r
     else if (!h.pot && !h.final) reason = "not-final";
     else if (done.has(sp)) reason = "already-paid";
     else if (l.owed(sp) !== t.msat) reason = "amount";
-    if (reason === "already-paid") out.gifts.push(sp);
+    if (reason === "already-paid" && l.owed(sp) === t.msat) out.gifts.push(sp);
     if (reason) out.refused.push({ index: i, reason });
     else out.spans.push(sp);
   });
@@ -514,8 +551,8 @@ function judgePayout(z: PayoutZap, l: Ledger, done: Settled): { spans: Span[]; r
 
 /**
  * A range tag's tag-level verdict: the spans it settles, or the reason it settles nothing (with the spans it names
- * when that reason is `already-paid`) — in SNP-05's order: unknown, not-final (an end, then a period inside),
- * range-end, already-paid, amount.
+ * when that reason is `already-paid` and its msat is what they owe: a gift, P3R9-COR-03) — in SNP-05's order: unknown,
+ * not-final (an end, then a period inside), range-end, already-paid, amount.
  */
 function checkRange(l: Ledger, done: Settled, offer: string, first: ReceiptRef | undefined, last: ReceiptRef | undefined, singles: ReadonlySet<number>, msat: bigint): { spans: Span[]; reason?: TagReason } {
   const no = (reason: TagReason, spans: Span[] = []) => ({ spans, reason });
@@ -531,10 +568,12 @@ function checkRange(l: Ledger, done: Settled, offer: string, first: ReceiptRef |
   }
   if (from <= last.period) cut.push({ offer, pot: false, from, to: last.period });
   let owed = 0n;
+  let paid = false;
   for (const sp of cut) {
-    if (done.has(sp)) return no("already-paid", cut);
+    paid ||= done.has(sp);
     owed += l.owed(sp);
   }
+  if (paid) return no("already-paid", owed === msat ? cut : []);
   return owed === msat ? { spans: cut } : no("amount");
 }
 
@@ -605,6 +644,11 @@ export interface LnLedger {
   /** The offers' issuer: only a zap request it signed is a payout. */
   issuer(): string;
   /**
+   * Whether `key` is the `nostrPubkey` of the LNURL-pay server the guest's Lightning address answered (P3F9-1), never
+   * a key taken from a zap or a receipt.
+   */
+  serverKey(key: string): boolean;
+  /**
    * For the issuer's offer and a period starting at `start`, the period's end (the offer's period grid) and the
    * guest's pay for it; `undefined` when the offer is not the issuer's or `start` is not one of its periods' starts.
    */
@@ -628,7 +672,7 @@ export interface LnPayoutVerdict {
 /**
  * Judges every payment of a payout zap a reader holds for an `ln:` guest, as one pure function of the payments and the
  * ledger (SNP-05 §Settling, P3F6-4): a payment counts only through its zap receipt, as for {@link judgePayouts}
- * (P3F8-2); the others in the payment order ({@link paidBefore}, P3F7-4), the verdicts in that order. Zap level — any
+ * (P3F8-2, P3F9-1: signed by the guest's Lightning-address server key, the ledger's); the others in the payment order ({@link paidBefore}, P3F7-4), the verdicts in that order. Zap level — any
  * failure is the verdict's `error`: its zap request signed by the offers' issuer, its `payee` tag `ln:<guest>`, its
  * period tags in form for its amount, all of one offer ({@link parseLnPeriods}, P3F5-5). Tag level, each period tag on
  * its own, the first reason that applies: `unknown` when it is not one of the issuer's periods by its exact bounds (a
@@ -637,8 +681,8 @@ export interface LnPayoutVerdict {
  */
 export function judgeLnPayouts(payments: readonly PaidZap[], guest: string, l: LnLedger): LnPayoutVerdict[] {
   const paid = new Set<string>(); // offer:start settled by a good tag
-  return readerOrder(payments).map(({ pz, why }) => {
-    if (why) return { paid: pz, error: new ReceiptError(why), periods: [], refused: [], paidMsat: 0n };
+  return readerOrder(payments, l).map(({ pz, why }) => {
+    if (why) return { paid: pz, error: why, periods: [], refused: [], paidMsat: 0n };
     return { paid: pz, ...judgeLnOne(pz.zap, guest, l, paid) };
   });
 }
@@ -679,36 +723,40 @@ function judgeLnOne(z: PayoutZap, guest: string, l: LnLedger, paid: Set<string>)
 // ---------------------------------------------------------------------------------------------- the issuer's books
 
 /**
- * What the issuer's own wallet shows of a payout payment it made (SNP-05 §Settling, P3F8-1): `pending` — its outcome
- * not seen (in flight, or not yet reconciled with the wallet after a crash): every period its zap request names is
- * treated as paid until the wallet shows the outcome; `settled` — the wallet saw it settle: it is judged, in the
- * wallet's settlement order; `failed` — the wallet saw it fail: it names nothing paid, whatever zap receipt later
- * names it.
+ * What the issuer's own wallet shows of a payout payment it made (SNP-05 §Settling, P3F8-1, P3F9-3): `pending` — its
+ * outcome not seen: in flight, not yet reconciled with the wallet after a crash, or a pay call that returned an error
+ * or timed out (a held HTLC can still settle after the payer gave up on it); every period its zap request names is
+ * treated as paid until the wallet, asked again by payment hash, shows it settled or failed; `settled` — the wallet
+ * saw it settle: it is judged, in the wallet's settlement order; `failed` — final: the wallet reports that payment hash
+ * failed with no part of it in flight. It names nothing paid, whatever zap receipt later names it. A pay error or a
+ * timeout is never `failed`: it stays `pending` until the wallet shows the outcome.
  */
 export type SentState = "pending" | "settled" | "failed";
 
 /**
  * One payment of a payout zap that the issuer's own wallet made (SNP-05 §Settling, P3F8-1): the zap request it paid,
  * the payment hash (64 lowercase hex, one `Sent` per hash), what the wallet shows of it, and for a settled one
- * `settledAt`, which orders the wallet's settlements (its settle time, a safe integer: at most 2^53 − 1; equal times by
- * the lower payment hash). Zap receipts never enter the issuer's books: a receipt is the payee's server's claim, and
+ * `settledAt`, which orders the wallet's settlements (its settle time, a safe integer: at most 2^53 − 1 — 0 is a time
+ * like any other, never "unknown"; equal times by the lower payment hash). Zap receipts never enter the issuer's books: a receipt is the payee's server's claim, and
  * that server chooses its `created_at`.
  */
 export interface Sent {
   readonly zap: PayoutZap;
   readonly paymentHash: string;
   readonly state: SentState;
-  /** For a `settled` payment: the wallet's settle time (ignored otherwise). */
+  /** For a `settled` payment: the wallet's settle time, required (MON-02, AUD-03: a {@link SentError} without it; ignored otherwise). */
   readonly settledAt?: number | bigint;
 }
 
 /**
  * A list of the issuer's payments that is not a wallet's (Go `ErrSent`): a payment without a zap request, a payment
- * hash that is not 64 lowercase hex or listed twice, an unknown state, or a settle time above 2^53 − 1.
+ * hash that is not 64 lowercase hex or listed twice, an unknown state, or a settled payment without a settle time or
+ * with one above 2^53 − 1. A sibling of {@link SettlesError}, never a kind of it (P3R9-UX-L03, as Go's `ErrSent` is
+ * not `ErrSettles`): corrupt wallet books are not a refused plan.
  */
-export class SentError extends SettlesError {
+export class SentError extends Error {
   constructor(message: string) {
-    super(`sent payments: ${message}`);
+    super(`snp05: sent payments: ${message}`);
     this.name = "SentError";
   }
 }
@@ -724,7 +772,8 @@ function walletOrder(sent: readonly Sent[]): Sent[] {
     if (s.state !== "pending" && s.state !== "settled" && s.state !== "failed") throw new SentError(`payment ${i}: unknown state ${JSON.stringify(s.state)}`);
     seen.add(s.paymentHash);
     if (s.state !== "settled") return;
-    const at = s.settledAt ?? 0;
+    const at = s.settledAt;
+    if (at === undefined || at === null) throw new SentError(`payment ${i}: settled without a settle time`);
     if (receiptOutOfRange(at)) throw new SentError(`payment ${i}: settle time above 2^53 - 1`);
     settled.push({ s, at: Number(at) });
   });
@@ -767,7 +816,11 @@ function paidOf(spans: readonly Span[]): Settled {
   const byOffer = new Map<string, Span[]>();
   for (const sp of spans) {
     if (sp.pot) s.add(sp);
-    else byOffer.set(sp.offer, [...(byOffer.get(sp.offer) ?? []), sp]);
+    else {
+      const xs = byOffer.get(sp.offer);
+      if (xs) xs.push(sp); // in place (P3R9-LAT-01): planning stays O(n log n) in the payee's paid history
+      else byOffer.set(sp.offer, [sp]);
+    }
   }
   for (const xs of byOffer.values()) {
     xs.sort((a, b) => a.from - b.from);
@@ -785,7 +838,9 @@ function paidOf(spans: readonly Span[]): Settled {
 /**
  * The settles tags of the issuer's next payout zap to the ledger's payee, and the periods left for a later zap
  * (`rest`) (SNP-05 §Settling, P3F8-1). `due` is what the issuer owes the payee under one offer: the pot receipt, or the
- * periods whose final part is published (each a final part the ledger holds), ascending. `sent` is every payout
+ * periods whose final part is published (each a final part the ledger holds), ascending; each pays what the ledger
+ * says the payee is owed for it ({@link Ledger} `owed`, P3F9-4: the amount the judges compare the tag with), a pot a
+ * positive msat (a pot in a unit not settled by zap is refused). `sent` is every payout
  * payment to the payee its own wallet made — the issuer's books are its own wallet, never zap receipts. The periods the
  * issuer must treat as paid are left out of `due` before planning:
  *   - those the settled payments' good tags settle, judged as {@link judgePayouts} judges them but in the wallet's
@@ -801,11 +856,13 @@ function paidOf(spans: readonly Span[]): Settled {
  * {@link MAX_SETTLES} owed something, one tag each; past that one range folds the contiguous run with the most periods
  * owed something, the oldest on a tie, trimmed to ends owed something, and the other periods follow one tag each,
  * oldest first, up to {@link MAX_SETTLES} tags in all, the rest left. A period owing nothing (0 msat) is only ever
- * named inside the range and never left. Throws {@link SentError} for books that are not a wallet's, and
- * {@link SettlesError} for a due receipt that is not a held pot receipt or final part of its period, due receipts of
- * two offers, periods not ascending, or nothing open owed something.
+ * named inside the range and never left. Nothing open owed something is no error (P3F9-5): no tags, nothing left — a
+ * paid-up payee. A throw is always the caller's input: {@link SentError} for books that are not a wallet's, and
+ * {@link SettlesError} for a due list that is not the ledger's — a due receipt that is not a held pot receipt or final
+ * part of its period, due receipts of two offers, periods not ascending, a ledger amount below 0, or a pot owing no
+ * msat (P3F9P-9).
  */
-export function planSettles(due: readonly Owed[], sent: readonly Sent[], l: Ledger): { tags: Settles[]; rest: Owed[] } {
+export function planSettles(due: readonly Due[], sent: readonly Sent[], l: Ledger): { tags: Settles[]; rest: Due[] } {
   const order = walletOrder(sent);
   const done = new Settled();
   const blocked: Span[] = [];
@@ -815,16 +872,20 @@ export function planSettles(due: readonly Owed[], sent: readonly Sent[], l: Ledg
   }
   for (const s of sent) if (s.state === "pending") blocked.push(...named(s.zap, l));
   const paid = paidOf(blocked);
-  const open: Owed[] = [];
+  const open: OwedDue[] = [];
   let offer = "";
-  for (const d of due) {
+  due.forEach((d, i) => {
     const r = l.receipt(d.receipt);
     if (!r || (!r.pot && (!r.final || r.period !== d.period))) throw new SettlesError(`due ${d.receipt} is not a held pot receipt or final part of period ${d.period}`);
     if (offer !== "" && r.offer !== offer) throw new SettlesError("due receipts of two offers");
+    if (i > 0 && !(d.period > due[i - 1]!.period)) throw new SettlesError("due periods not in ascending order");
     offer = r.offer;
     const sp: Span = r.pot ? { offer: r.offer, pot: true, from: 0, to: 0 } : { offer: r.offer, pot: false, from: d.period, to: d.period };
-    if (!paid.has(sp)) open.push(d);
-  }
+    const msat = l.owed(sp);
+    if (typeof msat !== "bigint" || msat < 0n) throw new SettlesError(`due ${d.receipt}: the ledger owes no msat for it`);
+    if (r.pot && msat === 0n) throw new SettlesError(`due pot ${d.receipt}: not settled by zap (no msat)`);
+    if (!paid.has(sp)) open.push({ receipt: d.receipt, period: d.period, msat });
+  });
   return planOwed(open);
 }
 
@@ -835,9 +896,10 @@ export function planSettles(due: readonly Owed[], sent: readonly Sent[], l: Ledg
  * wallet made. Left out of `due`: the periods the settled payments' good tags pay, judged as {@link judgeLnPayouts}
  * judges them but in the wallet's settlement order, and every period a pending payment's zap request names; a period
  * tag refused for its amount or bounds names nothing paid and its period is owed again; a failed payment names
- * nothing. Of the open periods, the {@link MAX_SETTLES} oldest go in the zap and the rest wait. Throws
- * {@link SentError} for books that are not a wallet's, and {@link SettlesError} for a due period that is not one of the
- * issuer's at the guest's pay, due periods not of one offer ascending, or nothing open.
+ * nothing. Of the open periods, the {@link MAX_SETTLES} oldest go in the zap and the rest wait. Nothing open is no
+ * error (P3F9-5): no periods, nothing left. Throws {@link SentError} for books that are not a wallet's, and
+ * {@link SettlesError} for a due period that is not one of the issuer's at the guest's pay, or due periods not of one
+ * offer ascending.
  */
 export function planLnPeriods(due: readonly LnPeriod[], sent: readonly Sent[], guest: string, l: LnLedger): { periods: LnPeriod[]; rest: LnPeriod[] } {
   const order = walletOrder(sent);
@@ -859,6 +921,5 @@ export function planLnPeriods(due: readonly LnPeriod[], sent: readonly Sent[], g
     if (i > 0 && (d.offer !== due[0]!.offer || d.start <= due[i - 1]!.start)) throw new SettlesError("due periods not of one offer, ascending");
     if (!paid.has(lnKey(d.offer, d.start))) open.push({ offer: d.offer, start: d.start, end: d.end, msat: d.msat });
   });
-  if (open.length === 0) throw new SettlesError("nothing owed");
   return { periods: open.slice(0, MAX_SETTLES), rest: open.slice(MAX_SETTLES) };
 }

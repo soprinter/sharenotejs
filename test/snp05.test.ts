@@ -175,8 +175,8 @@ describe("snp05 zaps (snp05.json)", () => {
 
   it.each(cases("check_invoice"))("$case", (c) => {
     const server = { minSendable: BigInt(c.server.min_sendable || 0), maxSendable: BigInt(c.server.max_sendable || 0), allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey };
-    const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network, ...(c.invoice.amount === null ? {} : { amountMsat: BigInt(c.invoice.amount) }) };
-    const err = S.checkInvoice(c.zap_request, server, inv, c.network);
+    const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network, paymentHash: c.invoice.payment_hash ?? "", ...(c.invoice.amount === null ? {} : { amountMsat: BigInt(c.invoice.amount) }) };
+    const err = S.checkInvoice(c.zap_request, server, inv, c.network, (h) => (c.tried ?? []).includes(h));
     expect({ pay: err === undefined, error: err ?? null }).toEqual(c.expect);
   });
 
@@ -244,8 +244,10 @@ describe("snp05 zaps (snp05.json)", () => {
 describe("snp05 settles (snp05.json)", () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type Case = any;
+  const serverKey = (c: Case) => (k: string) => (c.server_keys ?? []).includes(k);
   const ledgerOf = (c: Case): S.Ledger => ({
     issuer: () => c.issuer ?? "",
+    serverKey: serverKey(c),
     payee: () => c.payee ?? "",
     allFinal: (s) => !(c.not_final ?? []).some((p: number) => p >= s.from && p <= s.to),
     receipt: (id) => (Object.hasOwn(c.receipts ?? {}, id) ? c.receipts[id] : undefined),
@@ -253,6 +255,7 @@ describe("snp05 settles (snp05.json)", () => {
   });
   const lnLedgerOf = (c: Case): S.LnLedger => ({
     issuer: () => c.issuer ?? "",
+    serverKey: serverKey(c),
     owed: (offer, start) => {
       const o = (c.ln_owed ?? []).find((x: unknown[]) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
       return o && { end: Number(o[2]), msat: BigInt(o[3]) };
@@ -274,32 +277,43 @@ describe("snp05 settles (snp05.json)", () => {
     }));
   const receiptOf = (v: { error?: Error }) => (v.error instanceof S.ReceiptError ? v.error.reason : null);
 
+  // a planner's refusal of its input (P3F9-5): books not a wallet's, or a due list not the ledger's; nothing owed is no error
+  const planError = (e: unknown) => {
+    if (e instanceof S.SentError) return { error: "sent" };
+    if (e instanceof S.SettlesError) return { error: "settles" };
+    throw e;
+  };
+
   it.each(cases("plan_settles"))("$case", (c) => {
-    let tags: string[][] | null;
-    let rest: number[] | null;
+    let out: unknown;
     try {
-      const p = S.planSettles(c.owed.map((d: { receipt: string; period: number; msat: string }) => ({ ...d, msat: BigInt(d.msat) })), sentOf(c), ledgerOf(c));
-      tags = p.tags.map(S.settlesTag);
-      rest = p.rest.map((d) => d.period);
+      const p = S.planSettles(c.owed, sentOf(c), ledgerOf(c));
+      out = { tags: p.tags.map(S.settlesTag), rest: p.rest.map((d) => d.period) };
     } catch (e) {
-      if (!(e instanceof S.SettlesError)) throw e;
-      tags = null;
-      rest = null;
+      out = planError(e);
     }
-    expect({ tags, rest }).toEqual(c.expect);
+    expect(out).toEqual(c.expect);
   });
 
   it.each(cases("plan_ln_periods"))("$case", (c) => {
     const due = c.ln_due.map((d: string[]) => ({ offer: d[0], start: Number(d[1]), end: Number(d[2]), msat: BigInt(d[3]!) }));
     const list = (xs: S.LnPeriod[]) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
-    let out: { periods: unknown; rest: unknown };
+    let out: unknown;
     try {
       const p = S.planLnPeriods(due, sentOf(c), c.guest, lnLedgerOf(c));
       out = { periods: list(p.periods), rest: list(p.rest) };
     } catch (e) {
-      if (!(e instanceof S.SettlesError)) throw e;
-      out = { periods: null, rest: null };
+      out = planError(e);
     }
+    expect(out).toEqual(c.expect);
+  });
+
+  it.each(cases("zap_receipt"))("$case", (c) => {
+    const r = S.readZapReceipt(c.receipt);
+    const z = r.ok ? r.paid.zap : undefined;
+    const out = r.ok
+      ? { paid: { id: z!.id, created_at: z!.createdAt, signer: z!.signer, p: z!.payee, amount: z!.amountMsat.toString(), tags: z!.tags, payment_hash: r.paid.paymentHash, receipt_id: r.paid.receiptId, receipt_pubkey: r.paid.receiptPubkey, receipt_created_at: r.paid.receiptCreatedAt }, error: null }
+      : { paid: null, error: r.reason };
     expect(out).toEqual(c.expect);
   });
 

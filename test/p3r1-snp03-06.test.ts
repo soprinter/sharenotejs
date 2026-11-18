@@ -6,10 +6,10 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp04 from "../src/snp04/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
-import { NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
+import { type DueAt, NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
 
 /** planSettles over a due list alone: an issuer whose wallet sent nothing (P3F8-1). */
-const planDue = (due: snp05.Owed[]) => snp05.planSettles(due, [], dueLedger(due));
+const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due));
 
 // ---------------------------------------------------------------------------------------------- SNP-03
 
@@ -209,6 +209,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   // periods 1..5, receipt id(k) the final part of period k unless notFinal lists it
   const ledger = (o: { notFinal?: number[]; payee?: string } = {}): snp05.Ledger => ({
     issuer: () => ISSUER,
+    serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
     payee: () => o.payee ?? PAYEE,
     allFinal: (s) => !(o.notFinal ?? []).some((p) => p >= s.from && p <= s.to),
     receipt: (r) => {
@@ -284,7 +285,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     expect(r.tags).toEqual([{ first: id(2), msat: 27n, last: id(29) }]); // trimmed to ends owed something; 10 inside
     expect(r.rest).toEqual([]);
     expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [] });
-    expect(() => planDue([at(0, 0n), at(1, 0n)])).toThrow(snp05.SettlesError); // nothing owed
+    expect(planDue([at(0, 0n), at(1, 0n)])).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
     expect(() => planDue([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
   });
 
@@ -311,6 +312,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const owed = [p1, p2];
     const ln = (list = owed): snp05.LnLedger => ({
       issuer: () => ISSUER,
+      serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
       owed: (o, s) => list.find((p) => p.offer === o && p.start === s),
     });
     const at = (amountMsat: bigint, t: string[][]): snp05.PayoutZap => ({ id: id(2), createdAt: 2, signer: ISSUER, amountMsat, tags: t });
