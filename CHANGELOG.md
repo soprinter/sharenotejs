@@ -30,6 +30,26 @@ Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 46165e9) with
 
 ### Changed
 
+- `snp07` is rewritten for the SNP-07 v1 Template Service (plan-nspd P3.7, parity with go-sharenote `snp07`; all 288
+  cases of `snp07.json` byte-identical through the parity CLI): the `sharenote.snp07.v1` messages (`pb.*`) on a
+  schema-driven protobuf codec that decodes as protobuf-go and writes the canonical encoding (every field in number
+  order at every depth, D7-1; `canonical` refuses unknown fields); delivery (`Stream`, `Encoder`); client checks 1–7
+  (`check`, `checkOutputs`, `feeOf`, `markerEdge`, `TipTracker`); jobs (`Job`, Z-bit clamping, share/block
+  classification); the NSP block check (`cleared`, `submission`, `checkBlock`, `checkSubmissionSize`); receipts
+  (`receiptBytes`, `signReceipt`, `verifyReceipt`, `receiptNames`, `answerCounts`) and the kind:1736 block report
+  (`newBlockReport`, `verifyBlockReport`, protojson both ways, a field named twice refused); access (`orderFit`,
+  `credit`, `fold`, `accessZapTags`/`accessZapTarget`, `verifyAdjustment`, `checkAdjustment`, `isFold`, `entryHash`,
+  `StateDigest`), all on `bigint`; refusals (`Refusal` with its google.rpc.Status both ways, `classOf`, `downgrade`,
+  `parseFeatures`), negotiation reactions, NIP-98 call auth over the exact request bytes (`verifyAuth`, `SeenIds`).
+  Money math never wraps: `credit` refuses a now + cap, paid_until, grace, held msat or credit_seq past 2^64 − 1
+  with error `overflow` (account unchanged); `orderFit` reads a cap of 0 or outside 31…400 days as `cap-unknown`.
+  Errors carry the stable names shared with the Go and Python SDKs (`errName`). The v0 API (`checkTemplate`,
+  `buildJob`, `parseBlock`, `checkSubmission`, …) is gone.
+- `snp02.buildAuxTree` caps the tree at `MAX_AUX_HEIGHT` = 8 (N-14) and refuses inseparable ids with a
+  `CollisionError` naming both; `heightFor`, `compactTarget`, `isBlock` added (plan-nspd §17).
+- Parity CLI: `snp07.json` is computed per section as go-sharenote's `snp07test.Run` (`order_fit` and `credits`
+  integers but `min_hours` as decimal strings, zap records keyed `settled_at`/`seconds`); the `extra.json` kind
+  `submissions` (v0) is gone.
 - JS-1: every event and rumor parser refuses a `created_at` above 2^53 − 1 as `created-at-range` (`nostr.createdAtOutOfRange`; an offer's rule, a zap request's reason, a receipt's malformed reason, an order dropped; snp03, snp04, snp05, snp06, snp08).
 - NSP announcements carry NspTerms content (old `url` / `fee` tags gone); offers need `pricing` with `method`; pay
   tags of any method are kept (a secret under any method refused); `isChainId` of snp03 is `isGenesisId`.

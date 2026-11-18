@@ -3,6 +3,7 @@
 // arithmetic properties of the chain-tagged amounts.
 import fc from "fast-check";
 import { signEvent } from "../src/nostr.js";
+import * as snp02 from "../src/snp02/index.js";
 import * as snp03 from "../src/snp03/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
@@ -193,8 +194,8 @@ describe("types: crafted registries and groups", () => {
   it("ids sharing their lowest 8 bits are refused at the cap; height 8 itself is accepted", () => {
     const r = new T.ChainRegistry([...base, crafted("x1", 0x0162, 0xffff0000, 98), crafted("x2", 0x0262, 0xffff0000, 97), crafted("x3", 0x80, 0xffff0000, 96)]);
     expect(() => T.checkGroup(r, "flokicoin", ["x1", "x2"])).toThrow(expect.objectContaining({ code: "aux_separation" }));
-    expect(T.auxHeightFor([0x534e, 0x00, 0x80], 8)).toBe(8);
-    expect(() => T.auxHeightFor([0x534e, 0x00, 0x100], 8)).toThrow(T.SlotCollision);
+    expect(snp02.heightFor([0x534e, 0x00, 0x80], T.MAX_AUX_HEIGHT)).toBe(8);
+    expect(() => snp02.heightFor([0x534e, 0x00, 0x100], T.MAX_AUX_HEIGHT)).toThrow(snp02.CollisionError);
   });
 
   it("the registry refuses inconsistent entries", () => {

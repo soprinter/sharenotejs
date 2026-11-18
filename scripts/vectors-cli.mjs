@@ -8,7 +8,7 @@
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { bytes, nostr, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
+import { bytes, nostr, types, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
 import { isP3, p3File } from "./vectors-cli-p3.mjs";
 
 const { fromHex, toHex } = bytes;
@@ -506,14 +506,33 @@ async function snp06File(v) {
 
 // ------------------------------------------------------------------------------------------------ snp07
 
-/** The vector's template, hex as bytes. */
-function template(j) {
+// The reference reads fixed-size arrays with copy(): a shorter hex is zero-padded, a longer one cut.
+const fixedHex = (s, n) => {
+  const out = new Uint8Array(n);
+  out.set(fromHex(s).subarray(0, n));
+  return out;
+};
+/** A uint64 as the reference prints it: a JSON number (every vector value is below 2^53). */
+const num = (b) => {
+  const n = Number(b);
+  if (!Number.isSafeInteger(n)) throw new Error(`integer ${b} past 2^53`);
+  return n;
+};
+/** A uint64 of order_fit and credits: a canonical decimal string. */
+const dec = (b) => BigInt(b).toString();
+const nullable = (s) => (s === "" || s === undefined ? null : s);
+const ALGORITHM = "scrypt-aux";
+
+function template07(j) {
   return {
-    id: j.id,
+    id: fromHex(j.id),
+    token: fromHex(j.token),
     announcement: j.announcement,
+    chain: j.chain,
+    handle: fromHex(j.handle),
     height: BigInt(j.height),
-    version: j.version,
-    prevBlock: fromHex(j.prev_block),
+    version: j.version | 0,
+    prevBlock: fixedHex(j.prev_block, 32),
     time: j.time,
     bits: j.bits,
     versionMask: j.version_mask,
@@ -522,80 +541,430 @@ function template(j) {
     coinbaseMiddle: fromHex(j.coinbase_middle),
     coinbaseTail: fromHex(j.coinbase_tail),
     extranonceSize: j.extranonce_size,
-    coinbaseBranch: j.coinbase_branch.map(fromHex),
-    treeSize: j.tree_size,
-    merkleNonce: j.merkle_nonce,
-    slot: j.slot,
-    auxBranch: j.aux_branch.map(fromHex),
+    coinbaseBranch: (j.coinbase_branch ?? []).map(fromHex),
+    tree: { treeSize: j.tree.tree_size, merkleNonce: j.tree.merkle_nonce, slot: j.tree.slot, auxBranch: (j.tree.aux_branch ?? []).map(fromHex) },
+    aux: (j.aux ?? []).map((a) => ({
+      chain: a.chain,
+      scheme: a.scheme,
+      slot: a.slot,
+      height: BigInt(a.height),
+      header: fixedHex(a.header, 80),
+      coinbase: fromHex(a.coinbase),
+      coinbaseBranch: (a.coinbase_branch ?? []).map(fromHex),
+      handle: fromHex(a.handle),
+    })),
+    omitted: (j.omitted ?? []).map((o) => ({ chain: o.chain, code: o.code, reason: o.reason, since: BigInt(o.since) })),
+    features: j.features ?? [],
   };
 }
 
-function snp07File(v) {
-  // the tip as ChainEvents gives it (display order); the version the client accepted, with the vector's fee
-  const ctx = { payoutScript: fromHex(v.payout_script), accepted: { id: v.accepted_announcement, fee: v.announcement_fee_ppm }, tip: v.tip };
-  const check = (j, c = ctx) => snp07.checkTemplate(template(j), c)?.check ?? null;
-  const dropped = v.dropped.map((d) => ({ case: d.case, check: check(d.template) }));
-  const versions = (v.versions ?? []).map((c) => ({ case: c.case, check: check(c.template, { ...ctx, accepted: { id: c.accepted, fee: c.fee_ppm } }) }));
-  const t = template(v.template);
-  const j = v.job;
-  const job = snp07.buildJob(t, { algorithm: j.algorithm, identity: fromHex(j.identity), zbit: mustZ(j.zbit), binding: fromHex(j.binding) }, fromHex(j.extranonce));
-  const nonce = bytes.readU32le(fromHex(j.header), 76); // the miner's input
-  const header = job.header(nonce);
-  const note = job.note(header);
-  const n = verdict(note);
+function template07Json(t) {
   return {
-    template: { check: check(v.template) },
-    dropped: list(dropped),
-    versions,
-    job: {
+    id: toHex(t.id),
+    token: toHex(t.token),
+    announcement: t.announcement,
+    chain: t.chain,
+    handle: toHex(t.handle),
+    height: num(t.height),
+    version: t.version >>> 0,
+    prev_block: toHex(t.prevBlock),
+    time: t.time,
+    bits: t.bits,
+    version_mask: t.versionMask,
+    clean: t.clean,
+    coinbase_head: toHex(t.coinbaseHead),
+    coinbase_middle: toHex(t.coinbaseMiddle),
+    coinbase_tail: toHex(t.coinbaseTail),
+    extranonce_size: t.extranonceSize,
+    coinbase_branch: t.coinbaseBranch.map(toHex),
+    tree: { tree_size: t.tree.treeSize, merkle_nonce: t.tree.merkleNonce, slot: t.tree.slot, aux_branch: t.tree.auxBranch.map(toHex) },
+    aux: t.aux.map((a) => ({
+      chain: a.chain,
+      scheme: a.scheme,
+      slot: a.slot,
+      height: num(a.height),
+      header: toHex(a.header),
+      coinbase: toHex(a.coinbase),
+      coinbase_branch: a.coinbaseBranch.map(toHex),
+      handle: toHex(a.handle),
+    })),
+    omitted: t.omitted.map((o) => ({ chain: o.chain, code: o.code, reason: o.reason, since: num(o.since) })),
+    features: [...t.features],
+  };
+}
+
+function versionTerms(j) {
+  return {
+    id: j.id,
+    parent: j.parent,
+    aux: j.aux ?? [],
+    fees: new Map(Object.entries(j.fees ?? {}).map(([c, f]) => [c, { ppm: f.ppm, script: fromHex(f.script) }])),
+  };
+}
+
+function terms07(j) {
+  const auto = new Map((j.auto_accept ?? []).map((a) => [a.id, versionTerms(a)]));
+  const tips = j.tips ?? {};
+  return {
+    accepted: versionTerms(j.accepted),
+    autoAccept: (id) => auto.get(id),
+    payouts: new Map(Object.entries(j.payouts ?? {}).map(([c, s]) => [c, fromHex(s)])),
+    tips: {
+      mineable(chain, prev) {
+        const t = tips[chain];
+        if (!t) return true;
+        const p = toHex(prev);
+        return p === t.tip || !(t.known ?? []).includes(p);
+      },
+    },
+  };
+}
+
+function receipt07(j) {
+  return snp07.pb.SubmitReceipt.create({
+    body: snp07.pb.ReceiptBody.create({
+      instanceId: j.instance_id,
+      receiptPubkey: fromHex(j.receipt_pubkey),
+      announcer: fromHex(j.announcer),
+      group: j.group,
+      submitter: fromHex(j.submitter),
+      templateId: fromHex(j.template_id),
+      tokenDigest: fromHex(j.token_digest),
+      receivedAt: BigInt(j.received_at),
+      chains: (j.chains ?? []).map((c) =>
+        snp07.pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered }),
+      ),
+      journalSeq: BigInt(j.journal_seq),
+    }),
+    sig: fromHex(j.sig),
+  });
+}
+
+const keys07 = (js) => (js ?? []).map((k) => ({ announcer: fixedHex(k.announcer, 32), createdAt: BigInt(k.created_at), receiptPubkey: fixedHex(k.receipt_pubkey, 32) }));
+
+function prepaid07(j) {
+  return snp07.pb.Prepaid.create({
+    announcement: j.announcement,
+    paidUntil: BigInt(j.paid_until),
+    next: j.next ? snp07.pb.NextVersion.create({ announcement: j.next.announcement, from: BigInt(j.next.from) }) : undefined,
+    graceUntil: BigInt(j.grace_until),
+    creditSeq: BigInt(j.credit_seq),
+    credits: (j.credits ?? []).map((c) =>
+      snp07.pb.CreditEntry.create({
+        creditSeq: BigInt(c.credit_seq),
+        settledAt: BigInt(c.settled_at),
+        seconds: BigInt(c.seconds),
+        uncreditedMsat: BigInt(c.uncredited_msat),
+        source:
+          c.zap !== undefined && c.zap !== ""
+            ? { case: "zap", value: snp07.pb.ZapCredit.create({ paymentHash: fromHex(c.zap) }) }
+            : { case: "manual", value: snp07.pb.ManualCredit.create({ reason: c.manual_reason ?? "", paymentHash: fromHex(c.manual_hash ?? "") }) },
+      }),
+    ),
+    held: (j.held ?? []).map((h) =>
+      snp07.pb.HeldPayment.create({
+        paymentHash: fromHex(h.payment_hash),
+        amount: snp07.pb.Amount.create({ unit: snp07.Unit.LIGHTNING_MSAT, value: String(h.msat) }),
+        reason: h.reason,
+        heldAt: BigInt(h.held_at),
+        settledAt: BigInt(h.settled_at),
+        capSeconds: BigInt(h.cap_seconds),
+      }),
+    ),
+    carry: BigInt(j.carry),
+  });
+}
+
+function body07(j) {
+  return snp07.pb.AdjustmentBody.create({
+    adjustId: j.adjust_id,
+    key: fromHex(j.key),
+    group: j.group,
+    entitlement: { case: "prepaid", value: prepaid07(j.prepaid) },
+    creditSeq: BigInt(j.credit_seq),
+    reason: j.reason,
+    createdAt: BigInt(j.created_at),
+  });
+}
+
+function account07(j) {
+  return {
+    entitlement: j.entitlement
+      ? {
+          announcement: j.entitlement.announcement,
+          paidUntil: BigInt(j.entitlement.paid_until),
+          next: j.entitlement.next ? { announcement: j.entitlement.next.announcement, from: BigInt(j.entitlement.next.from) } : undefined,
+        }
+      : undefined,
+    creditSeq: BigInt(j.credit_seq),
+    carry: BigInt(j.carry),
+    zaps: (j.zaps ?? []).map((z) => ({ settledAt: BigInt(z.settled_at), seconds: BigInt(z.seconds) })),
+    graceUsed: Object.fromEntries(Object.entries(j.grace_used ?? {}).map(([k, v]) => [k, BigInt(v)])),
+  };
+}
+
+function account07Json(a) {
+  const e = a.entitlement;
+  return {
+    entitlement: e ? { announcement: e.announcement, paid_until: dec(e.paidUntil), next: e.next ? { announcement: e.next.announcement, from: dec(e.next.from) } : null } : null,
+    credit_seq: dec(a.creditSeq),
+    carry: dec(a.carry),
+    zaps: a.zaps.map((z) => ({ settled_at: dec(z.settledAt), seconds: dec(z.seconds) })),
+    grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, dec(v)])),
+  };
+}
+
+const HELD_NAMES = { 0: "unspecified", 1: "version-superseded", 2: "over-cap", 3: "next-pending", 4: "unmappable" };
+
+const SNP07_SECTIONS = {
+  job(i) {
+    const t = template07(i.template);
+    const job = new snp07.Job(t, { algorithm: i.record.algorithm, identity: fixedHex(i.record.identity, 32), zbit: mustZ(i.record.zbit), binding: fromHex(i.record.binding) });
+    const cb = job.coinbase(fromHex(i.extranonce));
+    const mr = job.merkleRoot(cb);
+    const hdr = job.header(mr, i.version | 0, i.nonce, i.time);
+    const c = snp07.cleared(t, i.record.algorithm, hdr);
+    const note = job.note(cb, hdr);
+    const sub = snp07.submission(job, i.group, cb, hdr);
+    return {
       zchain_hash: toHex(job.zchainHash),
       aux_root: toHex(job.auxRoot),
       commitment: toHex(job.commitment),
-      coinbase: toHex(job.coinbase),
-      merkle_root: toHex(job.merkleRoot),
-      header: toHex(header),
+      coinbase: toHex(cb),
+      merkle_root: toHex(mr),
+      header: toHex(hdr),
+      pow: toHex(c.pow),
+      cleared: c.chains.map((x) => ({ chain: x.chain, block: toHex(x.block), height: num(x.height) })),
       note: toHex(note),
-      verdict: n.verdict,
-      H: n.H,
-      is_block: n.H !== null && snp07.isBlock(fromHex(n.H), t.bits),
-      share_target: hex64(job.shareTarget()),
-    },
-    nsp: nspOutcomes(v.nsp?.templates ?? {}, v.nsp?.submissions ?? []),
-    share_targets: list(
-      (v.share_targets ?? []).map((c) => ({
-        case: c.case,
-        share_target: hex64(snp07.shareTarget(mustZ(c.zbit), c.bits)),
-        block_target: hex64(snp07.bitsToTarget(c.bits)),
-      })),
-    ),
-    headers: list(
-      (v.headers ?? []).map((c) => {
-        const o = snp07.classifyHeader(fromHex(c.H), mustZ(c.zbit), c.bits);
-        return { case: c.case, share: o.share, block: o.block, submit: o.submit };
-      }),
-    ),
-  };
-}
+      note_valid: job.noteValid(note),
+      submission: toHex(snp07.pb.BlockSubmission.encode(sub)),
+    };
+  },
+  checks(i) {
+    try {
+      const v = snp07.check(template07(i.template), terms07(i.terms));
+      return { check: null, error: null, version: v.id };
+    } catch (e) {
+      return { check: snp07.checkOf(e), error: snp07.errName(e), version: null };
+    }
+  },
+  decode(i) {
+    const s = new snp07.Stream();
+    return i.messages.map((m) => {
+      let msg;
+      try {
+        msg = snp07.pb.Template.decode(fromHex(m));
+      } catch (e) {
+        if (e instanceof snp07.WireError) return { error: "wire", reopen: false, template: null, check: null };
+        throw e;
+      }
+      let t;
+      try {
+        t = s.apply(msg);
+      } catch (e) {
+        return { error: snp07.errName(e), reopen: snp07.reopens(e), template: null, check: null };
+      }
+      const o = { error: null, reopen: false, template: template07Json(t), check: null };
+      if (i.terms) {
+        try {
+          snp07.check(t, terms07(i.terms));
+        } catch (e) {
+          o.check = snp07.errName(e);
+        }
+      }
+      return o;
+    });
+  },
+  outputs(i) {
+    const outs = i.outputs.map((o) => ({ value: BigInt(o.value), script: fromHex(o.script) }));
+    try {
+      snp07.checkOutputs(outs, fromHex(i.payout), { ppm: i.fee.ppm, script: fromHex(i.fee.script) }, i.parent);
+      return { error: null };
+    } catch (e) {
+      return { error: snp07.errName(e) };
+    }
+  },
+  fee_of: (i) => ({ fee: snp07.feeOf(BigInt(i.value), i.ppm).toString() }),
+  tips(i) {
+    const k = new snp07.TipTracker(i.parent, ALGORITHM);
+    for (const e of i.events)
+      k.apply(
+        snp07.pb.ChainEvent.create({ chain: e.chain, kind: e.kind, height: BigInt(e.height), block: fromHex(e.block), prevBlock: fromHex(e.prev_block), header: fromHex(e.header) }),
+        e.at * 1000,
+      );
+    return { mineable: i.ask.map((a) => k.mineable(a.chain, fixedHex(a.prev_block, 32))), reopen: k.needsReopen(i.at * 1000) };
+  },
+  negotiation(i) {
+    switch (i.row) {
+      case "omitted":
+        return { reaction: snp07.omittedReaction({ code: i.code, reason: i.reason }) };
+      case "state":
+        return { reaction: snp07.stateName(i.value) };
+      case "event-kind":
+        return { reaction: snp07.eventKindReaction(i.value) };
+      case "refusal":
+        return { reaction: snp07.codeReaction(i.code) };
+      case "chain":
+        return { reaction: types.defaultChainRegistry().lookup(i.chain) ? "accept" : "ignore" };
+    }
+    throw new Error(`row ${i.row}`);
+  },
+  auth(i) {
+    const seen = new snp07.SeenIds();
+    for (const id of i.seen ?? []) seen.use(id, i.now + snp07.REPLAY_MEMORY, i.now);
+    const req = fromHex(i.request);
+    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, seen, now: () => i.now }, i.event, i.method, req);
+    const o = { key: null, code: null, why: null, payload: snp07.payloadHash(req) };
+    if ("key" in r) o.key = nullable(r.key);
+    else [o.code, o.why] = [r.refusal.code, r.refusal.metadata.why ?? null];
+    return o;
+  },
+  block_checks(i) {
+    const b = fromHex(i.submission);
+    const big = snp07.checkSubmissionSize(b.length);
+    if (big) return { code: big.code, signable: false, chains: [] };
+    let m;
+    try {
+      m = snp07.pb.BlockSubmission.decode(b);
+    } catch (e) {
+      if (e instanceof snp07.WireError) return { code: "block-malformed", signable: false, chains: [] };
+      throw e;
+    }
+    const r = snp07.checkBlock(template07(i.template), ALGORITHM, m);
+    return {
+      code: r.refusal ? r.refusal.code : null,
+      signable: r.refusal ? r.refusal.signable() : false,
+      chains: r.check.chains.map((c) => ({ chain: c.chain, block: toHex(c.block), height: num(c.height), reason: nullable(c.reason) })),
+    };
+  },
+  receipts(i) {
+    const r = receipt07(i.receipt);
+    const s = i.submitted;
+    const sub = {
+      submitter: fixedHex(s.submitter, 32),
+      templateId: fromHex(s.template_id),
+      token: fromHex(s.token),
+      blocks: (s.blocks ?? []).map((b) => ({ chain: b.chain, block: fixedHex(b.block, 32) })),
+    };
+    const err = (f) => {
+      try {
+        f();
+        return null;
+      } catch (e) {
+        return snp07.errName(e);
+      }
+    };
+    const o = { canonical: null, digest: null, valid: err(() => snp07.verifyReceipt(r, keys07(i.keys))), names: err(() => snp07.receiptNames(r, sub)) };
+    try {
+      const enc = snp07.receiptBytes(r.body);
+      [o.canonical, o.digest] = [toHex(enc), bytes.sha256Hex(enc)];
+    } catch (e) {
+      if (snp07.errName(e) !== "receipt-shape") throw e;
+    }
+    return o;
+  },
+  reports(i) {
+    try {
+      return { claim: snp07.verifyBlockReport(i.event, keys07(i.keys)), valid: true };
+    } catch (e) {
+      if (snp07.errName(e) !== "report") throw e;
+      return { claim: null, valid: false };
+    }
+  },
+  order_fit(i) {
+    const f = snp07.orderFit({
+      now: BigInt(i.now),
+      capSeconds: BigInt(i.cap_seconds),
+      paidUntil: BigInt(i.paid_until),
+      expected: BigInt(i.expected),
+      priceMsat: BigInt(i.price_msat),
+      minHours: BigInt(i.min_hours),
+      msat: BigInt(i.msat),
+    });
+    return { kind: f.kind, paid: dec(f.paid), hours: dec(f.hours), renew_from: dec(f.renewFrom) };
+  },
+  credits(i) {
+    const pairs = i.auto_acceptable ?? [];
+    const book = {
+      versions: i.versions.map((v) => ({ id: v.id, createdAt: BigInt(v.created_at), effectiveAt: BigInt(v.effective_at), hourly: v.hourly, priceMsat: BigInt(v.price_msat), minHours: BigInt(v.min_hours) })),
+      autoAcceptable: (old, newer) => pairs.some((p) => p[0] === old && p[1] === newer),
+    };
+    let acc = account07(i.account);
+    return i.steps.map((s) => {
+      const p = s.payment;
+      const r = snp07.credit(acc, { hash: fromHex(p.hash), msat: BigInt(p.msat), settledAt: BigInt(p.settled_at), version: p.version }, book, BigInt(s.now), BigInt(s.cap_seconds));
+      acc = r.account;
+      const h = r.held;
+      return {
+        credited: r.credited,
+        seconds: dec(r.seconds),
+        uncredited_msat: dec(r.uncreditedMsat),
+        error: snp07.errName(r.error),
+        held: h ? { reason: HELD_NAMES[h.reason], msat: dec(h.msat), superseded_by: h.supersededBy ? h.supersededBy.id : null, cap_seconds: dec(h.capSeconds), listed: h.listed, whole: h.whole } : null,
+        account: account07Json(r.account),
+      };
+    });
+  },
+  adjust(i) {
+    try {
+      const b = snp07.verifyAdjustment(i.event, fromHex(i.body), i.announcer, i.operators ?? []);
+      return { error: null, adjust_id: b.adjustId, credit_seq: num(b.creditSeq) };
+    } catch (e) {
+      return { error: snp07.errName(e), adjust_id: null, credit_seq: null };
+    }
+  },
+  adjust_check(i) {
+    const order = (a, b) => i.order.indexOf(a) - i.order.indexOf(b);
+    const body = body07(i.body);
+    let canon = null;
+    try {
+      canon = toHex(snp07.adjustmentBytes(body));
+    } catch (e) {
+      if (snp07.errName(e) !== "adjust-body") throw e;
+    }
+    return { verdict: snp07.checkAdjustment(BigInt(i.held_credit_seq), prepaid07(i.entry), body, BigInt(i.now), order), body: canon };
+  },
+  fold(i) {
+    const e = { announcement: i.held.announcement, paidUntil: BigInt(i.held.paid_until), next: i.held.next ? { announcement: i.held.next.announcement, from: BigInt(i.held.next.from) } : undefined };
+    const f = snp07.fold(e, BigInt(i.now));
+    return { is_fold: snp07.isFold(prepaid07(i.held), prepaid07(i.entry), BigInt(i.now)), folds_at_now: f !== e, announcement: f.announcement };
+  },
+  digest(i) {
+    const d = new snp07.StateDigest();
+    let removed;
+    const entries = i.entries.map((e, k) => {
+      const p = prepaid07(e.prepaid);
+      const h = snp07.entryHash(fixedHex(e.key, 32), e.group, p);
+      d.add(h);
+      if (k === i.remove) removed = h;
+      return { prepaid: toHex(snp07.pb.Prepaid.canonical(p)), hash: toHex(h) };
+    });
+    const full = toHex(d.bytes());
+    d.remove(removed ?? new Uint8Array(32));
+    return { entries, digest: full, after_remove: toHex(d.bytes()) };
+  },
+  zap(i) {
+    const tags = snp07.accessZapTags(i.announcer, i.version, i.group, BigInt(i.msat), i.zap_relays ?? [], i.own_relays ?? []);
+    try {
+      const t = snp07.accessZapTarget(i.read ?? tags, i.announcer);
+      return { tags, e: nullable(t.version), group: nullable(t.group), error: null };
+    } catch (e) {
+      return { tags, e: null, group: null, error: snp07.errName(e) };
+    }
+  },
+  refusals(i) {
+    const md = i.metadata ?? {};
+    const r = new snp07.Refusal(i.code, "x", { ...md });
+    const back = snp07.parseRefusal(r.statusBytes());
+    if (!back) throw new Error("refusal did not round-trip");
+    return { class: snp07.classOf(i.code, md), grpc: r.grpcCode(), downgrade: snp07.downgrade(i.code, i.features ?? []), round_trip: back.code === i.code };
+  },
+};
 
-/**
- * One NSP answering the submissions in order: a record that is not a merged one is INVALID_ARGUMENT; a block it
- * already submitted answers its earlier result (earlier), whatever its template; an unserved template is NOT_FOUND;
- * checkSubmission's refusals are INVALID_ARGUMENT; else submit.
- */
-function nspOutcomes(templates, submissions) {
-  const submitted = new Set();
-  return submissions.map((c) => {
-    const rec = fromHex(c.record);
-    const out = { case: c.case, answer: "INVALID_ARGUMENT", block: null, share: null };
-    const p = snp07.parseBlock(rec);
-    if (!p.ok) return out;
-    if (submitted.has(p.block.id)) return { ...out, answer: "earlier", block: p.block.id, share: p.block.share };
-    if (!Object.hasOwn(templates, c.template_id) || !c.served.includes(c.template_id)) return { ...out, answer: "NOT_FOUND" };
-    const r = snp07.checkSubmission(template(templates[c.template_id]), rec);
-    if (!r.ok) return out;
-    submitted.add(r.block.id);
-    return { ...out, answer: "submit", block: r.block.id, share: r.block.share };
-  });
+function snp07File(v) {
+  const out = {};
+  for (const [s, f] of Object.entries(SNP07_SECTIONS)) out[s] = v[s].map((c) => ({ case: c.case, outcome: f(c.input) }));
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------------ snp08
@@ -914,10 +1283,8 @@ async function extraCase(c) {
       return versionsOut(c.address, c.events);
     case "min_due":
       return { due: minDueOut(c.announcement, c.payment) };
-    case "submissions":
-      return { submissions: nspOutcomes(c.templates, c.submissions) };
     case "time_roll":
-      return { in_range: snp07.inRollingRange({ time: c.template_time }, c.time) };
+      return { in_range: snp07.inRollingRange(c.template_time, c.time) };
     case "epochs": {
       if (!snp09.validSchedule(c.e0, c.period)) return { valid: false, steps: [] };
       const clock = new snp09.EpochClock({ e0: c.e0, period: c.period });

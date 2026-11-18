@@ -127,21 +127,70 @@ export interface AuxTree {
 }
 
 /**
- * Lays out an aux tree (SNP-02 §Building, step 2): the smallest `h` at which every chain's slot differs, each
- * chain's hash at its slot and `filler` elsewhere. With the z-chain alone, `h = 0` and its hash is the root.
+ * The highest aux tree a group of merged chains may need: 8 — at most 256 leaves and an aux branch of at most 256
+ * bytes (N-14). A chain set no height up to 8 separates is refused when it is configured, never when a template is
+ * built.
  */
-export function buildAuxTree(chains: readonly AuxChain[], merkleNonce = 0, filler: Uint8Array = new Uint8Array(32)): AuxTree {
-  if (chains.length === 0) throw new RangeError("no chains");
-  if (new Set(chains.map((c) => c.chainId)).size !== chains.length) throw new RangeError("duplicate chain id");
-  for (let h = 0; h <= MAX_BRANCH; h++) {
-    const slots = new Map(chains.map((c) => [c.chainId, slot(merkleNonce, h, c.chainId)] as const));
-    if (new Set(slots.values()).size !== chains.length) continue;
-    const leaves = Array.from({ length: 2 ** h }, () => filler);
-    for (const c of chains) leaves[slots.get(c.chainId)!] = c.hash;
-    const branches = new Map(chains.map((c) => [c.chainId, merkleBranch(leaves, slots.get(c.chainId)!)] as const));
-    return { h, treeSize: 2 ** h, merkleNonce, root: merkleRoot(leaves), slots, branches };
+export const MAX_AUX_HEIGHT = 8;
+
+/**
+ * Two chain ids no aux tree up to height `max` separates: a slot depends on the merkle nonce and the id's lowest `h`
+ * bits only, and the nonce shifts every slot alike, so ids equal in their lowest `max` bits share a slot at every
+ * height up to `max`. `a === b` for an id listed twice.
+ */
+export class CollisionError extends RangeError {
+  constructor(
+    readonly a: number,
+    readonly b: number,
+    readonly max: number,
+  ) {
+    super(
+      a === b
+        ? `snp02: chain id 0x${a.toString(16).toUpperCase()} is listed twice`
+        : `snp02: chain ids 0x${a.toString(16).toUpperCase()} and 0x${b.toString(16).toUpperCase()} share their lowest ${max} bits: no aux tree up to height ${max} gives them separate slots`,
+    );
+    this.name = "CollisionError";
   }
-  throw new RangeError("chains share a slot at every height");
+}
+
+/**
+ * The smallest aux tree height, at most `maxHeight` (0 to 30), at which every id has its own slot (SNP-02 §Building
+ * step 2). Slots differ at height `h` exactly when the ids differ in their lowest `h` bits, for every merkle nonce,
+ * so the height depends on the ids alone. Throws a {@link CollisionError} naming the first colliding pair in sorted
+ * order (or an id listed twice), a `RangeError` for no ids or a bad cap.
+ */
+export function heightFor(ids: readonly number[], maxHeight: number): number {
+  if (!Number.isInteger(maxHeight) || maxHeight < 0 || maxHeight > MAX_BRANCH) throw new RangeError(`snp02: maximum aux tree height ${maxHeight} is outside 0 to ${MAX_BRANCH}`);
+  if (ids.length === 0) throw new RangeError("snp02: an aux tree needs at least one chain");
+  const sorted = ids.map((x) => x >>> 0).sort((x, y) => x - y);
+  for (let i = 1; i < sorted.length; i++) if (sorted[i] === sorted[i - 1]) throw new CollisionError(sorted[i]!, sorted[i]!, maxHeight);
+  const low = (id: number, h: number) => (h === 0 ? 0 : (id & (2 ** h - 1)) >>> 0);
+  for (let h = 0; h <= maxHeight; h++) if (new Set(sorted.map((id) => low(id, h))).size === sorted.length) return h;
+  const seen = new Map<number, number>();
+  for (const id of sorted) {
+    const first = seen.get(low(id, maxHeight));
+    if (first !== undefined) throw new CollisionError(first, id, maxHeight);
+    seen.set(low(id, maxHeight), id);
+  }
+  throw new Error("snp02: heightFor found no colliding pair");
+}
+
+/**
+ * Lays out an aux tree (SNP-02 §Building, step 2): the smallest `h`, at most `maxHeight` ({@link MAX_AUX_HEIGHT} for
+ * a group of merged chains), at which every chain's slot differs ({@link heightFor}), each chain's hash at its slot
+ * and `filler` elsewhere. With the z-chain alone, `h = 0` and its hash is the root. Chains no height up to the cap
+ * separates throw a {@link CollisionError}.
+ */
+export function buildAuxTree(chains: readonly AuxChain[], merkleNonce = 0, filler: Uint8Array = new Uint8Array(32), maxHeight = MAX_AUX_HEIGHT): AuxTree {
+  const h = heightFor(
+    chains.map((c) => c.chainId),
+    maxHeight,
+  );
+  const slots = new Map(chains.map((c) => [c.chainId, slot(merkleNonce, h, c.chainId)] as const));
+  const leaves = Array.from({ length: 2 ** h }, () => filler);
+  for (const c of chains) leaves[slots.get(c.chainId)!] = c.hash;
+  const branches = new Map(chains.map((c) => [c.chainId, merkleBranch(leaves, slots.get(c.chainId)!)] as const));
+  return { h, treeSize: 2 ** h, merkleNonce, root: merkleRoot(leaves), slots, branches };
 }
 
 /** The 44-byte commitment: `FA BE 6D 6D`, the aux root byte-reversed, the tree size and the merkle nonce (LE). */
@@ -365,6 +414,25 @@ export type ParentPow = (header: Uint8Array) => Uint8Array;
 /** `H` of a merged note: the parent proof-of-work hash, byte-reversed so it reads as a big-endian integer. */
 export function parentHash(pow: ParentPow, header: Uint8Array): Uint8Array {
   return reversed(pow(header));
+}
+
+/**
+ * The parent target of compact `bits`: `0n` for a negative encoding (bit 23 set) or one above 2^256 (as Bitcoin
+ * Core's `SetCompact` with its overflow flag reads it as no target).
+ */
+export function compactTarget(bits: number): bigint {
+  const exp = bits >>> 24;
+  const mant = BigInt(bits & 0x007fffff);
+  if (bits & 0x00800000) return 0n;
+  if (exp <= 3) return mant >> BigInt(8 * (3 - exp));
+  const t = mant << BigInt(8 * (exp - 3));
+  return t >= 1n << 256n ? 0n : t;
+}
+
+/** Whether a proof hash `H` (big-endian, as a merged note's `H`) clears the parent target of `bits`. */
+export function isBlock(hash: Uint8Array, bits: number): boolean {
+  const t = compactTarget(bits);
+  return t > 0n && bytesToBigInt(hash) <= t;
 }
 
 /**

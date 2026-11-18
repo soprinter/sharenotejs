@@ -2,6 +2,9 @@ import fc from "fast-check";
 import { bytesEqual, concatBytes, fromHex, toHex, u32le } from "../src/bytes.js";
 import { type RecordFields, decodeRecord, sha256d, verifyRecord, weight } from "../src/snp01/index.js";
 import {
+  CollisionError,
+  MAX_AUX_HEIGHT,
+  MAX_BRANCH,
   MARKER,
   REGISTRY,
   SHA256D_AUX,
@@ -14,6 +17,7 @@ import {
   encodeCompactSize,
   encodeHeader,
   estimateHashrate,
+  heightFor,
   isAuxAlgorithm,
   merkleBranch,
   merkleRoot,
@@ -132,13 +136,50 @@ describe("snp02 slot and trees", () => {
     expect(() => buildAuxTree([])).toThrow(RangeError);
     expect(() => buildAuxTree([{ chainId: 1, hash: zh }, { chainId: 1, hash: zh }])).toThrow(RangeError);
     // 0x534e and 0x534e + 2^30 agree in the lowest 30 bits: no height separates them
-    expect(() => buildAuxTree([{ chainId: 0x534e, hash: zh }, { chainId: 0x534e + 2 ** 30, hash: zh }])).toThrow(RangeError);
+    expect(() => buildAuxTree([{ chainId: 0x534e, hash: zh }, { chainId: 0x534e + 2 ** 30, hash: zh }], 0, undefined, MAX_BRANCH)).toThrow(RangeError);
+  });
+
+  it("heightFor: today's chains need height 4; the cap of 8 refuses ids equal in their lowest 8 bits, naming both (§17)", () => {
+    const registry = [0x534e, 0x62, 0x3f, 0x10, 0xa8, 0x21];
+    expect(heightFor(registry, MAX_AUX_HEIGHT)).toBe(4);
+    expect(heightFor([0x534e], MAX_AUX_HEIGHT)).toBe(0);
+    let err: unknown;
+    try {
+      heightFor([0x544e, 0x534e], MAX_AUX_HEIGHT);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(CollisionError);
+    expect([(err as CollisionError).a, (err as CollisionError).b, (err as CollisionError).max]).toEqual([0x534e, 0x544e, 8]);
+    expect(heightFor([0x544e, 0x534e], 9)).toBe(9); // separated one level above the cap
+    expect(() => heightFor([1, 1], 8)).toThrow(CollisionError);
+    expect(() => heightFor([1, 1 | (1 << 8)], 8)).toThrow(CollisionError);
+    expect(() => heightFor([], 8)).toThrow(RangeError);
+    expect(() => heightFor([1], 31)).toThrow(RangeError);
+    expect(() => buildAuxTree([{ chainId: 0x534e, hash: new Uint8Array(32) }, { chainId: 0x544e, hash: new Uint8Array(32) }])).toThrow(CollisionError);
+  });
+
+  it("property: heightFor is the smallest height whose low bits separate the ids, for every nonce", () => {
+    fc.assert(
+      fc.property(fc.uniqueArray(fc.nat({ max: 0xffff }), { minLength: 1, maxLength: 8 }), fc.nat(), (ids, nonce) => {
+        let h: number;
+        try {
+          h = heightFor(ids, MAX_AUX_HEIGHT);
+        } catch (e) {
+          expect(e).toBeInstanceOf(CollisionError);
+          expect(new Set(ids.map((id) => slot(nonce, MAX_AUX_HEIGHT, id))).size).toBeLessThan(ids.length);
+          return;
+        }
+        expect(new Set(ids.map((id) => slot(nonce, h, id))).size).toBe(ids.length);
+        if (h > 0) expect(new Set(ids.map((id) => slot(nonce, h - 1, id))).size).toBeLessThan(ids.length);
+      }),
+    );
   });
 
   it("property: buildAuxTree separates chains and each branch reaches the root at its slot", () => {
     fc.assert(fc.property(fc.uniqueArray(fc.nat({ max: 0xffff }), { minLength: 1, maxLength: 6 }), fc.nat(), (ids, nonce) => {
       const chains = ids.map((chainId) => ({ chainId, hash: sha256d(u32le(chainId)) }));
-      const t = buildAuxTree(chains, nonce);
+      const t = buildAuxTree(chains, nonce, undefined, MAX_BRANCH);
       expect(new Set(t.slots.values()).size).toBe(chains.length);
       for (const c of chains) {
         expect(t.slots.get(c.chainId)).toBe(slot(nonce, t.h, c.chainId));

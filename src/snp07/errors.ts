@@ -1,0 +1,126 @@
+/**
+ * SNP-07 errors, each with a stable name shared by every SDK (go-sharenote `snp07test.ErrName`).
+ *
+ * @module
+ */
+import { TypesError } from "../types/index.js";
+
+const MESSAGES = {
+  // shapes (client check 1, at decoding)
+  id: "template id longer than 128 bytes",
+  token: "template token not 1 to 64 bytes",
+  "prev-block": "prev_block is not 32 bytes",
+  "branch-hash": "a branch hash is not 32 bytes",
+  "branch-length": "a branch holds more than 30 hashes",
+  "extranonce-size": "extranonce_size is not between 4 and 16",
+  "aux-header": "an aux header is not 80 bytes",
+  "no-tree": "the template has no aux tree",
+  "chain-name": "a chain is not a ChainId",
+  "aux-duplicate": "a chain is listed twice in the template's aux entries",
+  // delivery (discard and reopen)
+  "unknown-case": "a Template.body or AuxEntry case this reader does not know",
+  "unknown-base": "AuxDelta.base_id is not the template last written on the stream",
+  "unknown-ref": "AuxRef names a chain with no AuxCommit written on the stream",
+  "first-not-full": "a stream's first template is not a Full with every AuxCommit in full",
+  "delta-chain": "AuxDelta removes a chain the base template lacks, or upserts and removes one chain",
+  // client checks
+  "no-target": "bits encode no target above zero",
+  coinbase: "the assembled coinbase does not parse",
+  "commit-place": "the commitment is not inside the first input's script",
+  "extranonce-place": "the extra-nonce is not inside the first input's script",
+  marker: "FA BE 6D 6D occurs in the parent coinbase outside the commitment",
+  "marker-edge": "the bytes beside the extra-nonce begin or end FA BE 6D 6D, so some extra-nonces form a second marker",
+  "tree-size": "tree_size is not 2^len(aux_branch), or above 2^8",
+  slot: "tree.slot is not the z-chain's slot for merkle_nonce",
+  "aux-slot": "an AuxCommit's slot is not its chain's slot, or two slots coincide",
+  "aux-branch": "aux_branch is not the z-chain leaf's siblings in the template's tree",
+  version: "the template's announcement is neither the accepted version nor one auto-acceptable from it",
+  "parent-chain": "the template's chain is not the group's parent",
+  "aux-chain": "an AuxCommit is for a chain the group lacks, the client did not list, or the registry cannot place",
+  "fee-terms": "the version has no usable fee for a chain of the template",
+  "no-payout": "the client lists no payout for the parent",
+  value: "a coinbase's output values sum past 2^64 - 1",
+  "no-outputs": "a coinbase has no output",
+  payee: "a coinbase's first output does not pay the client's script V - f'",
+  fee: "a coinbase's fee is not the version's fee for its chain",
+  "fee-script": "a coinbase's fee output does not pay the version's fee script",
+  "extra-output": "a coinbase has a non-zero output beyond the client's and the fee",
+  "aux-scheme": "an AuxCommit's merge scheme is not known",
+  "aux-merkle": "an aux coinbase and its branch do not reach the aux header's merkle root",
+  mask: "version_mask sets a bit the registry does not allow for every chain of the group",
+  stale: "a prev_block is a block the client knows to be older than, or a sibling of, its viewed tip",
+  // receipts
+  "receipt-shape": "receipt body has no canonical encoding (a field of the wrong size, or a chain twice)",
+  "receipt-sig": "receipt signature does not verify under receipt_pubkey",
+  "receipt-key": "no version of the announcer created at or before received_at lists receipt_pubkey",
+  "receipt-other": "the receipt names another submission",
+  // access
+  "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",
+  "adjust-event": "adjustment event not a valid kind:27235 over the body",
+  "adjust-signer": "adjustment signed by a key that is neither an operator key nor the announcer",
+  "access-zap": "an access zap request has exactly one p (the announcer), e and group",
+  unmappable: "the payment names no hourly version of the group",
+  overflow: "a time or amount of the credit passes 2^64 - 1",
+  report: "block report not valid",
+  // jobs and blocks (no vector name in the reference table: reported as "other")
+  "time-roll": "header time outside the template's rolling range (time to time + 600 s)",
+  "version-mask": "version differs from the template's outside version_mask",
+  "aux-root-marker": "the aux root puts a second FA BE 6D 6D in the coinbase",
+  "extranonce-marker": "the extra-nonce puts a second FA BE 6D 6D in the coinbase",
+  "bits-target": "bits encode no target a Z-bit's target can reach",
+  "delta-parent": "a delta changes only aux commits, the tree and omitted chains",
+  "event-shape": "a ChainEvent's block or prev_block is not 32 bytes",
+  job: "the job cannot be built",
+} as const;
+
+/** The stable name of an SNP-07 error. */
+export type ErrName = keyof typeof MESSAGES;
+
+/** Names a vector may hold: every name above but the job and block ones, which the reference reports as `other`. */
+const VECTOR_NAMES = new Set<string>(Object.keys(MESSAGES).filter((k) => !["time-roll", "version-mask", "aux-root-marker", "extranonce-marker", "bits-target", "delta-parent", "event-shape", "job"].includes(k)));
+
+/** An SNP-07 error: `code` is its stable name, `detail` what it names (a chain, a field). */
+export class Snp07Error extends Error {
+  constructor(
+    readonly code: ErrName,
+    readonly detail?: string,
+  ) {
+    super(`snp07: ${MESSAGES[code]}${detail ? `: ${detail}` : ""}`);
+    this.name = "Snp07Error";
+  }
+}
+
+/** A failed client check (SNP-07 §Client checks, 1–7). */
+export class CheckError extends Error {
+  constructor(
+    readonly check: number,
+    readonly err: Error,
+  ) {
+    super(`snp07: client check ${check}: ${err.message}`);
+    this.name = "CheckError";
+  }
+}
+
+/** The error's code when it is (or wraps) an {@link Snp07Error}. */
+export function codeOf(err: unknown): ErrName | undefined {
+  if (err instanceof CheckError) return codeOf(err.err);
+  if (err instanceof Snp07Error) return err.code;
+  return undefined;
+}
+
+/** Whether `err` is (or wraps) the SNP-07 error `code`. */
+export function isCode(err: unknown, code: ErrName): boolean {
+  return codeOf(err) === code;
+}
+
+/**
+ * The vector name of an error, as every SDK reports it: `null` for none, the stable name, `group` for a group
+ * whose chains have different proofs of work, `other` for any other error.
+ */
+export function errName(err: unknown): string | null {
+  if (err === undefined || err === null) return null;
+  const inner = err instanceof CheckError ? err.err : err;
+  if (inner instanceof TypesError) return inner.code === "group_algorithm" ? "group" : "other";
+  const c = codeOf(inner);
+  return c !== undefined && VECTOR_NAMES.has(c) ? c : "other";
+}

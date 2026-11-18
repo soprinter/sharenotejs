@@ -4,13 +4,13 @@
  *
  * @module
  */
-import { MAX_BRANCH, isAuxAlgorithm } from "../snp02/index.js";
+import { CollisionError, MAX_AUX_HEIGHT, heightFor, isAuxAlgorithm } from "../snp02/index.js";
 import { type ChainId, ZCHAIN } from "./chainid.js";
 import { TypesError } from "./errors.js";
 import { type Chain, type ChainRegistry, Role, hasRole, readChainId, safeVersionMask, versionField } from "./registry.js";
 
-/** The highest aux tree a group may need: 8 (at most 256 leaves). Today's chains with the z-chain need 4. */
-export const MAX_AUX_HEIGHT = 8;
+/** The highest aux tree a group may need (snp02's cap, 8: at most 256 leaves). Today's chains with the z-chain need 4. */
+export { MAX_AUX_HEIGHT };
 
 /** A validated group of merged chains. */
 export interface Group {
@@ -23,53 +23,6 @@ export interface Group {
   readonly versionMask: number;
   /** The group's SNP-02 algorithm: the parent's proof of work with `-aux`. */
   readonly algorithm: string;
-}
-
-/** Two chain ids no aux tree up to `max` separates (`a === b` for an id listed twice). */
-export class SlotCollision extends Error {
-  constructor(
-    readonly a: number,
-    readonly b: number,
-    readonly max: number,
-  ) {
-    super(a === b ? `chain id 0x${a.toString(16)} is listed twice` : `chain ids 0x${a.toString(16)} and 0x${b.toString(16)} share their lowest ${max} bits`);
-    this.name = "SlotCollision";
-  }
-}
-
-/**
- * The smallest aux tree height, at most `maxHeight` (0 to {@link MAX_BRANCH}), at which every id has its own slot:
- * slots differ at height h exactly when the ids differ in their lowest h bits, for every merkle nonce. Ids no height
- * up to `maxHeight` separates — or an id listed twice — throw a {@link SlotCollision} naming the first such pair in
- * sorted order.
- */
-export function auxHeightFor(chainIds: readonly number[], maxHeight: number): number {
-  if (!Number.isInteger(maxHeight) || maxHeight < 0 || maxHeight > MAX_BRANCH) throw new RangeError(`maximum aux tree height ${maxHeight} is outside 0 to ${MAX_BRANCH}`);
-  if (chainIds.length === 0) throw new RangeError("an aux tree needs at least one chain");
-  const sorted = [...chainIds].sort((x, y) => x - y);
-  for (let i = 1; i < sorted.length; i++) if (sorted[i] === sorted[i - 1]) throw new SlotCollision(sorted[i]!, sorted[i]!, maxHeight);
-  for (let h = 0; h <= maxHeight; h++) {
-    const mask = h >= 32 ? 0xffffffff : (2 ** h - 1) >>> 0;
-    const seen = new Set<number>();
-    let ok = true;
-    for (const id of sorted) {
-      const s = (id & mask) >>> 0;
-      if (seen.has(s)) {
-        ok = false;
-        break;
-      }
-      seen.add(s);
-    }
-    if (ok) return h;
-  }
-  const mask = (2 ** maxHeight - 1) >>> 0;
-  const first = new Map<number, number>();
-  for (const id of sorted) {
-    const s = (id & mask) >>> 0;
-    if (first.has(s)) throw new SlotCollision(first.get(s)!, id, maxHeight);
-    first.set(s, id);
-  }
-  throw new Error("unreachable");
 }
 
 /**
@@ -124,9 +77,9 @@ export function checkGroup(reg: ChainRegistry, parent: ChainId, aux: readonly Ch
   const tree = [reg.lookup(ZCHAIN)!, ...auxChains];
   let auxHeight: number;
   try {
-    auxHeight = auxHeightFor(tree.map((c) => c.auxChainId!), MAX_AUX_HEIGHT);
+    auxHeight = heightFor(tree.map((c) => c.auxChainId!), MAX_AUX_HEIGHT);
   } catch (e) {
-    if (!(e instanceof SlotCollision)) throw e;
+    if (!(e instanceof CollisionError)) throw e;
     const [i, j] = [tree.findIndex((c) => c.auxChainId === e.a), tree.findIndex((c) => c.auxChainId === e.b)].sort((x, y) => x - y);
     throw new TypesError("aux_separation", `${tree[j!]!.name} collides with ${tree[i!]!.name} within height ${e.max} (the cap)`);
   }
