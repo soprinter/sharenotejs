@@ -1,5 +1,5 @@
 // The P3 vector files (go-sharenote testdata/vectors-p3: snp03-nsp, snp04-pricing, snp05-zaps, snp06-zap,
-// snp08-reports — its kinds in vectors-cli-snp08.mjs; snps may
+// snp08-reports, snp08-asks — the SNP-08 kinds in vectors-cli-snp08.mjs; snps may
 // ship them as snpNN.json): {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is
 // {"cases": [{"case", "kind", …outcome}]} in input order, each outcome holding exactly the keys of its expect; no
 // expected value is read. See go-sharenote scripts/parity/README.md, "The P3 files".

@@ -1,8 +1,8 @@
-// The SNP-08 kinds of the P3 vector files (go-sharenote testdata/vectors-p3/snp08-reports.json; snps may ship it as
-// snp08.json), dispatched from vectors-cli-p3.mjs's outcome: {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is {"cases": [{"case",
+// The SNP-08 kinds of the P3 vector files (go-sharenote testdata/vectors-p3/snp08-reports.json and snp08-asks.json; snps
+// may ship them as snp08.json), dispatched from vectors-cli-p3.mjs's outcome: {"snp", "about", "cases": [{"case", "kind", …inputs, "expect"}]}. The outcome is {"cases": [{"case",
 // "kind", …outcome}]} in input order, each outcome holding exactly the keys of its expect; no expected value is read.
-// See go-sharenote scripts/parity/README.md, "The P3 files" (kinds report, report_request, authorize, interval,
-// subscriptions, rig_report, report_split, found).
+// See go-sharenote scripts/parity/README.md, "The P3 files" (kinds report, report_request, ask, rig, authorize,
+// interval, subscriptions, rig_report, report_split, found).
 import { snp01, snp08 } from "../dist/index.js";
 
 /** An event as the reference reads one: absent fields at their zero value. */
@@ -101,6 +101,45 @@ function rigView(r) {
   };
 }
 
+// A Go nil slice prints null: the lists the reference CLI builds by appending print null when empty.
+const list = (a) => (a.length > 0 ? a : null);
+
+function statusOut(s) {
+  const m = { d: s.d, e: s.e, state: s.state };
+  if (s.g !== undefined) m.g = s.g;
+  if (s.z !== undefined) m.z = s.z;
+  if (s.queue !== undefined) m.queue = s.queue;
+  if (s.progress !== undefined) m.progress = [s.progress.notes, snp01.formatZBit(s.progress.zbit)];
+  if (s.rate !== undefined) m.rate = s.rate.toString();
+  if (s.reason !== undefined) m.reason = s.reason;
+  return m;
+}
+
+/** A rig built from cfg, steps fed in order: per step its case and the statuses the rig sends (null when no steps,
+ * as the reference prints an empty list it appends to). */
+export function runRig(cfg, steps) {
+  // an absent (null) max_queue is no bound
+  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, ...(cfg.max_queue != null ? { maxQueue: cfg.max_queue } : {}), ...(cfg.max_ahead != null ? { maxAhead: cfg.max_ahead } : {}) });
+  return list(
+    steps.map((s) => {
+      const i = s.input;
+      let got;
+      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
+      else if (i.kind === "tick") got = rig.tick(i.now);
+      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
+      else if (i.kind === "stop") got = rig.stop(i.owner, i.d, i.now);
+      else if (i.kind === "forget") {
+        rig.forget(i.now);
+        got = [];
+      } else if (i.kind === "progress") {
+        const st = rig.progressStatus();
+        got = st ? [st] : [];
+      } else throw new Error(`${s.case}: input kind ${i.kind}`);
+      return { case: s.case, statuses: got.map(statusOut) };
+    }),
+  );
+}
+
 /** The outcome of one SNP-08 P3 case; undefined for a kind of another SNP. */
 export function snp08P3Outcome(c) {
   switch (c.kind) {
@@ -108,6 +147,10 @@ export function snp08P3Outcome(c) {
       return reportOut(c.rumor, c.scope);
     case "report_request":
       return { answer: requestAnswer(ev(c.rumor), c.now ?? 0) };
+    case "ask":
+      return { valid: snp08.parseAsk(ev(c.rumor)).ok };
+    case "rig":
+      return { steps: runRig(c.rig, c.steps) };
     case "authorize": {
       const guests = new Set(c.guests ?? []);
       const scope = snp08.authorize(new Set(c.owners ?? []), ev(c.rumor), (k) => guests.has(k));

@@ -46,6 +46,12 @@ for byte through the parity CLI. **Breaking** (R-0: nothing is kept for old clie
   `evt.RumorSize` measures it), `bytes.utf8Length`. `snp07` and `snp08` read chains from `types`
   (`ChainRegistry`, `checkGroup`, `blockHash`, `isChainId`); `types.checkGroup` lays the aux tree out with
   `snp02.heightFor` (`types.MAX_AUX_HEIGHT` is snp02's).
+- The parity CLI reads go-sharenote's `vectors-p3/snp08-asks.json` (INT-2: the ask side of SNP-08 — rig scripts,
+  queue and expiration bounds, ask edges, report requests): P3 kinds `ask` and `rig`, all 39 cases byte-identical to
+  go-sharenote `p3/integration` 2ef62a8, and the same cases read through the package source
+  (`test/snp08-asks.test.ts`, the rig scripts also restarted from their store).
+- A test that a caller writing into an `Encoder.full` message's bytes and lists reaches neither the template nor a
+  later message (go-sharenote 3163576; in JS every field was already copied).
 
 ### Changed
 

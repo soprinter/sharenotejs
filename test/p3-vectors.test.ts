@@ -8,7 +8,7 @@ import { P3_FIXTURES, p3Vector } from "./helpers.js";
 
 const CLI = join(__dirname, "..", "scripts", "vectors-cli.mjs");
 
-const FILES = { "snp03-nsp.json": 112, "snp04-pricing.json": 114, "snp05-zaps.json": 110, "snp06-zap.json": 170 } as const;
+const FILES = { "snp03-nsp.json": 112, "snp04-pricing.json": 114, "snp05-zaps.json": 110, "snp06-zap.json": 170, "snp08-asks.json": 39 } as const;
 
 describe.each(Object.entries(FILES))("%s", (name, count) => {
   it(`every one of its ${count} cases gives its expected outcome`, () => {

@@ -10,7 +10,7 @@ import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bytes, nostr, types, snp01, snp02, snp03, snp04, snp05, snp06, snp07, snp08, snp09 } from "../dist/index.js";
 import { isP3, p3File } from "./vectors-cli-p3.mjs";
-import { requestAnswer } from "./vectors-cli-snp08.mjs";
+import { requestAnswer, runRig } from "./vectors-cli-snp08.mjs";
 
 const { fromHex, toHex } = bytes;
 const REG = snp02.REGISTRY; // every algorithm this SDK knows, SNP-01 and SNP-02
@@ -969,40 +969,6 @@ function snp07File(v) {
 }
 
 // ------------------------------------------------------------------------------------------------ snp08
-
-function statusOut(s) {
-  const m = { d: s.d, e: s.e, state: s.state };
-  if (s.g !== undefined) m.g = s.g;
-  if (s.z !== undefined) m.z = s.z;
-  if (s.queue !== undefined) m.queue = s.queue;
-  if (s.progress !== undefined) m.progress = [s.progress.notes, snp01.formatZBit(s.progress.zbit)];
-  if (s.rate !== undefined) m.rate = s.rate.toString();
-  if (s.reason !== undefined) m.reason = s.reason;
-  return m;
-}
-
-function runRig(cfg, steps) {
-  // an absent (null) max_queue is no bound
-  const rig = new snp08.Rig({ owners: cfg.owners, algorithms: cfg.algorithms, defaultZ: cfg.default_z, ...(cfg.max_queue != null ? { maxQueue: cfg.max_queue } : {}), ...(cfg.max_ahead != null ? { maxAhead: cfg.max_ahead } : {}) });
-  return list(
-    steps.map((s) => {
-      const i = s.input;
-      let got;
-      if (i.kind === "ask") got = rig.ask(i.rumor, i.now);
-      else if (i.kind === "tick") got = rig.tick(i.now);
-      else if (i.kind === "mined") got = rig.mined(BigInt(i.weight), i.now);
-      else if (i.kind === "stop") got = rig.stop(i.owner, i.d, i.now);
-      else if (i.kind === "forget") {
-        rig.forget(i.now);
-        got = [];
-      } else if (i.kind === "progress") {
-        const st = rig.progressStatus();
-        got = st ? [st] : [];
-      } else throw new Error(`${s.case}: input kind ${i.kind}`);
-      return { case: s.case, statuses: got.map(statusOut) };
-    }),
-  );
-}
 
 function snp08File(v) {
   return {

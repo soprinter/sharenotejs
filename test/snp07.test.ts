@@ -498,6 +498,33 @@ describe("snp07 Uint8Array aliasing", () => {
     expect(header).toHaveLength(160);
   });
 
+  it("Encoder: a caller writing into a message's bytes and lists does not reach the template or other messages", () => {
+    // go-sharenote 3163576 (snp07.Encoder clips every shared template slice): in JS every field is copied.
+    const tpl = template(V.checks[0].input.template);
+    expect(tpl.aux.length).toBeGreaterThan(0);
+    const want = toHex(pb.Template.encode(new snp07.Encoder().full(tpl)));
+    const dump = (t: snp07.Template) => JSON.stringify(t, (_k, v) => (v instanceof Uint8Array ? toHex(v) : typeof v === "bigint" ? v.toString() : v));
+    const snap = dump(tpl);
+    for (let i = 0; i < 4; i++) {
+      const m = new snp07.Encoder().full(tpl);
+      const body = m.body;
+      if (body?.case !== "full") throw new Error("not a full");
+      const f = body.value;
+      for (const b of [m.id, m.token, f.handle, f.prevBlock, f.coinbaseHead, f.coinbaseMiddle, f.coinbaseTail, ...f.coinbaseBranch]) b.fill(0xee);
+      f.coinbaseBranch.push(new Uint8Array(32));
+      f.features.push("injected");
+      for (const b of f.tree?.auxBranch ?? []) b.fill(0xee);
+      for (const e of f.aux) {
+        if (e.entry?.case !== "commit") continue;
+        const c = e.entry.value;
+        for (const b of [c.header, c.coinbase, c.handle, ...c.coinbaseBranch]) b.fill(0xee);
+        c.coinbaseBranch.push(new Uint8Array(32));
+      }
+    }
+    expect(dump(tpl)).toBe(snap);
+    expect(toHex(pb.Template.encode(new snp07.Encoder().full(tpl)))).toBe(want);
+  });
+
   it("a job holds its own template: mutating the template after building the job changes no coinbase", () => {
     const i = V.job[0].input;
     const t = template(i.template);
