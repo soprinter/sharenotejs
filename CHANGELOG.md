@@ -418,9 +418,44 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     no longer quadratic; a newest-first doubling test (40k → 80k at most ×3.2).
   - SNP-05 (P3F10-7): docs — `Ledger.serverKey` / `LnLedger.serverKey`: a reader keeps every server key it ever
     learned; `<paid>` is a function of the payments, the receipts and those keys.
+- P3 R11 (parity with go-sharenote p3/integration b980652 and snps 60c4bb2: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included; `fuzz-receipts.sh` go = js):
+  - SNP-01 §Decimals (P3F11-1, P3F11D-1…4), **breaking**: one bounded-decimal helper in `bytes` — `isDecimalN(s, n)`,
+    `parseBig(s, n = 20)`, `parsePositiveBig`, `parseU64` (at most 20 digits and 2^64 − 1), `MAX_DIGITS` = 20,
+    `MAX_WEIGHT_DIGITS` = 160 — checks the length on the text before any `BigInt` / `Number`. `isDecimal` and
+    `isPositiveDecimal` are bounded at 20 digits. Wider bounds: an `Amount` and an SNP-08 `balance` amount 40 (a
+    balance past 40 digits makes the report not valid), a `pay` weight and `cap_applied` 160, a bolt11 amount 1 to
+    19 digits without leading zeros (`MAX_BOLT11_DIGITS`; `001n` and `01n` no longer read, reversing P3F10R-2(c)).
+    `readEvent`: a `created_at` literal past 16 digits is `created-at-range` by its length (read as 2^53, never
+    converted); `parseJson` reads an integer literal past 20 digits as ±10^20 without converting it; SNP-07
+    `retry_after` and protojson integers are bounded by length. A too-long value gets its field's existing refusal.
+    Writers (`quoteTemplate`, `checkReport` / `reportRumors`) refuse a value no reader reads.
+  - SNP-05 (P3F11-3, P3F11P-3), **breaking**: `readZapReceipt` reads a receipt only when its request has exactly one
+    `e` of 2 or more elements and the receipt's own `e` tags of 2 or more elements are exactly one, byte-equal to it
+    (a relay hint allowed, a 1-element `e` ignored): no `e`, another offer's `e`, two `e` or an upper-case copy is
+    `receipt-invalid`. The tests' receipt builders copy the request's `e` (`copiedE`).
+  - SNP-05 (P3F11-4, P3F11P-4): `checkPayoutRequest(zr)` and `checkPayoutInvoice(zr, server, inv, network, tried)` —
+    `parseZapRequest`'s reason, then `payout-unreadable` (`PAYOUT_UNREADABLE`: an `lnurl` or `nonce` tag, no `e`, two
+    `e`, an upper-case or 1-element `e`, two `P`, a `P` not 64 hex), then every check of `checkInvoice`. The payout is
+    held. `parseZapRequest` and `checkInvoice` are unchanged (order and access payments). Vector input
+    `"payout": true` on `check_invoice`.
+  - SNP-05 (P3F11-5, P3F11P-5), **breaking**: `payoutDestination(payee, pay)` returns the first `lightning`
+    destination of the payee's lightning Pay announcement and only it (a reader learns one server key per version);
+    new vector kind `payout_destination`.
+  - SNP-05 (P3F11-6): no reading depends on a library's bolt11 decoder (the source imports none; a test pins it).
+  - SNP-05 (P3R11-UX-L01): `payoutZap` throws `PayeeError` for a payee not 64 lowercase hex (`PayoutOfferError` for
+    the offer).
+  - SNP-08 (P3F11-2, ATT-02/06): `parseFound` verifies with `verifyEvent`, so a `sig` not in lowercase hex is
+    `signature`; every other entry point that verifies a signature (`verifyAdjustment`, `verifyBlockReport`,
+    `verifyAuth` for a struct input, `readZapReceipt`, the SNP-03/06/08 readers) already refused one, now pinned by
+    tests.
 
 ### Removed
 
+- P3 R11: `snp08`'s local `signed()` (the case-folding signature check of `parseFound`); the `isZappable` parameter
+  of `payoutDestination` and its fallback to a later destination; the unbounded decimal reading (`BigInt` of any
+  length) and SNP-08's "an amount past 40 digits is shown as written"; `snp07`'s private `parseU64` (replaced by
+  `bytes.parseU64`).
 - P3 R10: the full BOLT 11 decoder of `readBolt11` (ECDSA verification and recovery, the `s`/`d`/`h`/`n`/`x`/`c`/`9`/
   `m`/`f`/`r` field rules, `Bolt11Read.descriptionHash`), the `lnurl` URL reading of `readZapReceipt`
   (`decodeLnurl` there and `ONION_HTTP`; SNP-03's `decodeLnurl` for Pay destinations stays), the invoice `h` check,
