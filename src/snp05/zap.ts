@@ -7,7 +7,7 @@
  * @module
  */
 import { sha256 } from "@noble/hashes/sha2.js";
-import { isLowerHexOf, isPositiveDecimal, toHex } from "../bytes.js";
+import { isLowerHexOf, parsePositiveBig, toHex } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, verifyEvent } from "../nostr.js";
 import { LIGHTNING, MAX_RELAYS, type Pay, validRelays } from "../snp03/index.js";
 
@@ -33,7 +33,14 @@ export type ZapRefusal =
   | "the LNURL-pay server does not answer allowsNostr with a nostrPubkey"
   | "invoice payment hash missing, or already paid or tried"
   | "a settled payment without its payment hash"
-  | "received amount missing or below the invoice amount";
+  | "received amount missing or below the invoice amount"
+  | typeof PAYOUT_UNREADABLE;
+
+/**
+ * A payout zap request no reader would read the receipt of (SNP-05 §Settling, P3F11-4): the payer MUST NOT pay it,
+ * and the payout is held — still owed, paid by a request that reads.
+ */
+export const PAYOUT_UNREADABLE = "payout-unreadable" as const;
 
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
@@ -153,7 +160,7 @@ export function zapRequestTemplate(z: ZapRequest): EventTemplate {
 /**
  * Reads a zap request as a Sharenote payee counts it: a `kind:9734` with a valid id and signature (any key may
  * sign), exactly one `p` (64 lowercase hex), exactly one `amount` (a positive decimal without leading zeros,
- * unbounded), one `relays` tag of 1 to {@link MAX_ZAP_RELAYS} wss values, and a canonical serialization.
+ * at most 20 digits: SNP-01 §Decimals), one `relays` tag of 1 to {@link MAX_ZAP_RELAYS} wss values, and a canonical serialization.
  */
 export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { ok: false; reason: ZapRefusal } {
   const no = (reason: ZapRefusal) => ({ ok: false as const, reason });
@@ -163,7 +170,8 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
   const ps = named("p");
   if (ps.length !== 1 || ps[0]!.length < 2 || !isLowerHexOf(ps[0]![1]!, 32)) return no("not exactly one p, a 64 lowercase hex key");
   const as = named("amount");
-  if (as.length !== 1 || as[0]!.length < 2 || !isPositiveDecimal(as[0]![1]!)) return no("not exactly one amount, a positive number of msat");
+  const amountMsat = as.length === 1 ? parsePositiveBig(as[0]![1]) : undefined; // by length before converting (P3F11-1)
+  if (amountMsat === undefined) return no("not exactly one amount, a positive number of msat");
   const rs = named("relays");
   if (rs.length !== 1 || rs[0]!.length < 2 || rs[0]!.length - 1 > MAX_ZAP_RELAYS || !rs[0]!.slice(1).every(isWssUrl)) return no("relays tag missing or out of bounds");
   if (canonicalZapRequest(e) === undefined) return no("no canonical serialization");
@@ -173,7 +181,7 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
       signer: e.pubkey,
       id: e.id,
       payee: ps[0]![1]!,
-      amountMsat: BigInt(as[0]![1]!),
+      amountMsat,
       relays: rs[0]!.slice(1),
       tags: e.tags.filter((t) => t[0] !== "p" && t[0] !== "amount" && t[0] !== "relays").map((t) => [...t]),
       content: e.content,
@@ -264,9 +272,60 @@ export interface InvoiceFacts {
 export function checkInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
   const z = parseZapRequest(zr);
   if (!z.ok) return z.reason;
+  return invoiceChecks(zr, z.zap, server, inv, network, tried);
+}
+
+/**
+ * The value of a payout zap request's one `["e", <offer id>]` tag (elements after the 2nd ignored), 64 lowercase hex;
+ * `undefined` for none, more than one, or one not in that form (a 1-element `e` counts too).
+ */
+export function payoutOfferOf(tags: readonly (readonly string[])[]): string | undefined {
+  let out: string | undefined;
+  let n = 0;
+  for (const t of tags) {
+    if (t[0] !== "e") continue;
+    if (t.length < 2 || !isLowerHexOf(t[1]!, 32)) return undefined;
+    (out = t[1]!), n++;
+  }
+  return n === 1 ? out : undefined;
+}
+
+/**
+ * Whether a reader would read the receipt of payout zap request `zr` (SNP-05 §Settling, P3F11-4): no `lnurl` and no
+ * `nonce` tag, exactly one `e` tag — 64 lowercase hex, the offer it pays — and at most one `P` tag of 2 or more
+ * elements, 64 hex. {@link PAYOUT_UNREADABLE} otherwise, `undefined` when it reads. It is the payout's rule only:
+ * {@link parseZapRequest}, which order and access payments share (SNP-06/07, whose payers may be generic NIP-57
+ * wallets writing `lnurl`), never applies it. `payoutZap` and `lnGuestZap` always build a request that passes.
+ */
+export function checkPayoutRequest(zr: { readonly tags: readonly (readonly string[])[] }): typeof PAYOUT_UNREADABLE | undefined {
+  if (zr.tags.some((t) => t[0] === "lnurl" || t[0] === "nonce")) return PAYOUT_UNREADABLE;
+  if (payoutOfferOf(zr.tags) === undefined) return PAYOUT_UNREADABLE;
+  let ps = 0;
+  for (const t of zr.tags) {
+    if (t.length < 2 || t[0] !== "P") continue;
+    if (++ps > 1 || !/^[0-9a-fA-F]{64}$/.test(t[1]!)) return PAYOUT_UNREADABLE;
+  }
+  return undefined;
+}
+
+/**
+ * {@link checkInvoice} for a payout (SNP-05 §Zaps, Paying, and §Settling): the request read as a payee counts it
+ * ({@link parseZapRequest}), then one a reader reads the receipt of ({@link checkPayoutRequest},
+ * {@link PAYOUT_UNREADABLE}), then every check of {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT
+ * pay, and the payout is held.
+ */
+export function checkPayoutInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
+  const z = parseZapRequest(zr);
+  if (!z.ok) return z.reason;
+  const unreadable = checkPayoutRequest(zr as NostrEvent);
+  if (unreadable !== undefined) return unreadable;
+  return invoiceChecks(zr, z.zap, server, inv, network, tried);
+}
+
+function invoiceChecks(zr: unknown, z: ZapRequest, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
   if (!zappable(server)) return "the LNURL-pay server does not answer allowsNostr with a nostrPubkey";
-  if (inv.amountMsat !== z.zap.amountMsat) return "invoice amount is not the zap request's amount";
-  if (server.minSendable === undefined || server.maxSendable === undefined || z.zap.amountMsat < server.minSendable || z.zap.amountMsat > server.maxSendable)
+  if (inv.amountMsat !== z.amountMsat) return "invoice amount is not the zap request's amount";
+  if (server.minSendable === undefined || server.maxSendable === undefined || z.amountMsat < server.minSendable || z.amountMsat > server.maxSendable)
     return "amount outside the server's minSendable and maxSendable";
   if (descriptionHash(zr as NostrEvent) !== inv.descriptionHash) return "invoice description hash is not the SHA-256 of the canonical serialization";
   if (inv.network === "" || inv.network !== network) return "invoice on another network";
@@ -317,11 +376,14 @@ export function isPaymentHash(h: unknown): h is string {
 }
 
 /**
- * Where a payout to `payee` is paid (SNP-05 §Zaps, Paying): the first lightning destination of its lightning Pay
- * announcement (signed by the payee) whose server `isZappable` reports usable; `undefined` when none — the amount is
- * held, still owed.
+ * Where a payout to `payee` is paid (SNP-05 §Zaps, Paying, P3F11-5): the first pay destination of method lightning of
+ * its lightning Pay announcement version (d = lightning, signed by the payee's key), and only that one — never a later
+ * one when it does not answer, so a reader learns exactly one server key per announcement version, the one the payer
+ * used. `undefined` when the payee has no such announcement or it has no lightning destination. When that
+ * destination's server is not zappable, or fails any other check of Paying ({@link checkPayoutInvoice}), the payout
+ * is held as well: still owed, paid once the payee publishes a usable one.
  */
-export function payoutDestination(payee: string, pay: (Pay & { readonly event: NostrEvent }) | undefined, isZappable: (destination: string) => boolean): string | undefined {
+export function payoutDestination(payee: string, pay: (Pay & { readonly event: NostrEvent }) | undefined): string | undefined {
   if (!pay || pay.event.pubkey !== payee || pay.d !== LIGHTNING) return undefined;
-  return pay.pay.find((d) => d.method === LIGHTNING && isZappable(d.destination))?.destination;
+  return pay.pay.find((d) => d.method === LIGHTNING)?.destination;
 }

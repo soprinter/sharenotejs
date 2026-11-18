@@ -308,8 +308,19 @@ async function outcome(c) {
       if (!bytes.isLowerHexOf(c.invoice.description_hash, 32)) throw new Error("description_hash: not 64 lowercase hex");
       const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", paymentHash: c.invoice.payment_hash ?? "", ...(amount === undefined ? {} : { amountMsat: amount }) };
       const tried = new Set(c.tried ?? []); // P3F9-2: the payment hashes the payer already paid or tried
-      const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "", (h) => tried.has(h));
+      const check = c.payout ? snp05.checkPayoutInvoice : snp05.checkInvoice; // P3F11-4: "payout": true
+      const err = check(ev(c.zap_request), server, inv, c.network ?? "", (h) => tried.has(h));
       return { pay: err === undefined, error: err ?? null };
+    }
+    case "payout_destination": {
+      // P3F11-5: the one destination a payout to payee pays at, from its lightning Pay announcement (null: held).
+      let pay;
+      if (c.pay !== null && c.pay !== undefined) {
+        const r = snp03.parsePay(ev(c.pay));
+        if (!r.ok) throw new Error(`pay: ${r.reason}`);
+        pay = r.value;
+      }
+      return { destination: snp05.payoutDestination(c.payee ?? "", pay) ?? null };
     }
     case "bolt11": {
       // P3F10-2: a zap receipt's bolt11 read by SNP-05's grammar alone: its amount (null without one) and payment

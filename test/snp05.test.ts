@@ -176,7 +176,8 @@ describe("snp05 zaps (snp05.json)", () => {
   it.each(cases("check_invoice"))("$case", (c) => {
     const server = { minSendable: BigInt(c.server.min_sendable || 0), maxSendable: BigInt(c.server.max_sendable || 0), allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey };
     const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network, paymentHash: c.invoice.payment_hash ?? "", ...(c.invoice.amount === null ? {} : { amountMsat: BigInt(c.invoice.amount) }) };
-    const err = S.checkInvoice(c.zap_request, server, inv, c.network, (h) => (c.tried ?? []).includes(h));
+    const check = c.payout ? S.checkPayoutInvoice : S.checkInvoice; // P3F11-4: "payout": true
+    const err = check(c.zap_request, server, inv, c.network, (h) => (c.tried ?? []).includes(h));
     expect({ pay: err === undefined, error: err ?? null }).toEqual(c.expect);
   });
 
@@ -229,12 +230,13 @@ describe("snp05 zaps (snp05.json)", () => {
     expect(r).toEqual({ ok: true, zap: { ...z, signer: pk(SK.BOB), id: e.id } }); // the signer read, for the payout checks
   });
 
-  it("property: an amount past 2^53 stays exact (bigint), never a float", () => {
+  it("property: an amount past 2^53 stays exact (bigint), never a float; past 20 digits it is refused by length (P3F11-1)", () => {
     fc.assert(
       fc.property(fc.bigInt({ min: 1n << 53n, max: 1n << 200n }), (a) => {
         const e = signEvent(S.zapRequestTemplate({ payee: pk(SK.ALICE), amountMsat: a, relays: ["wss://r.example"], tags: [], content: "", createdAt: NOW }), sk(SK.BOB));
         const r = S.parseZapRequest(e);
-        expect(r.ok && r.zap.amountMsat).toBe(a);
+        if (a.toString().length <= 20) expect(r.ok && r.zap.amountMsat).toBe(a);
+        else expect(r).toEqual({ ok: false, reason: "not exactly one amount, a positive number of msat" });
       }),
       { numRuns: 25 },
     );
@@ -349,10 +351,11 @@ describe("snp05 settles (snp05.json)", () => {
 
   it("property: planSettles always fits 24 tags, its msat adding up to what is owed, and parses back", () => {
     fc.assert(
-      fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 70n }), { minLength: 1, maxLength: 80 }), (msats) => {
+      // SNP-01 §Decimals: a settles msat is at most 20 digits, so 80 periods of at most 2^57 msat keep every tag in bound
+      fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 57n }), { minLength: 1, maxLength: 80 }), (msats) => {
         const owed = msats.map((m, i) => ({ receipt: id(i + 1), period: i, msat: m }));
         if (msats.every((m) => m === 0n)) {
-          expect(() => S.planSettles(owed, [], dueLedger(owed))).toThrow(S.SettlesError); // nothing owed
+          expect(S.planSettles(owed, [], dueLedger(owed))).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
           return;
         }
         const { tags: ss, rest } = S.planSettles(owed, [], dueLedger(owed));

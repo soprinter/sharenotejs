@@ -39,9 +39,9 @@ function step(rig: Rig, i: Any): Status[] {
 }
 
 describe("snp08-asks.json", () => {
-  it("has the 94 cases go-sharenote p3/integration writes: 7 rig scripts, 17 asks, 16 report requests, 54 statuses", () => {
-    expect(CASES.length).toBe(94);
-    expect([of("rig").length, of("ask").length, of("report_request").length, of("ask_status").length]).toEqual([7, 17, 16, 54]);
+  it("has the 97 cases go-sharenote p3/integration writes: 7 rig scripts, 17 asks, 16 report requests, 57 statuses (P3 R11: 21- and 4400-digit rate and progress)", () => {
+    expect(CASES.length).toBe(97);
+    expect([of("rig").length, of("ask").length, of("report_request").length, of("ask_status").length]).toEqual([7, 17, 16, 57]);
   });
 
   describe.each([false, true])("rig scripts (restarted: %s)", (restart) => {

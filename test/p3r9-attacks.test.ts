@@ -11,7 +11,7 @@ import { type NostrEvent, signEvent } from "../src/nostr.js";
 import * as snp03 from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
 import { invoice } from "./bolt11.js";
-import { LNURL_SERVER, NOW, SK, pk, sk, vector } from "./helpers.js";
+import { LNURL_SERVER, NOW, SK, copiedE, pk, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -46,7 +46,7 @@ function build(o: { amount?: bigint; reqTags?: string[][]; reqP?: string; reqSig
   const description = o.desc ? o.desc(canon) : canon;
   const h = sha256Hex(new TextEncoder().encode(description));
   const bolt11 = o.inv ? o.inv(h) : invoice({ amountMsat: amount, paymentHash: PH, descriptionHash: h });
-  const tags = [["p", o.reqP ?? SERVER], ["bolt11", bolt11], ["description", description]];
+  const tags = [["p", o.reqP ?? SERVER], ["bolt11", bolt11], ["description", description], ...copiedE(request)];
   const receipt = signEvent({ kind: o.kind ?? S.KIND_ZAP_RECEIPT, created_at: o.createdAt ?? 1700000005, tags: o.receiptTags ? o.receiptTags(tags) : tags, content: "" }, o.signer ?? SERVER_SK);
   return { receipt, request, description };
 }
@@ -117,18 +117,20 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     for (const d of ["[]", '"x"', "1", "null", "{", ""]) expect(reads(build({ desc: () => d }).receipt), d).toBe(false);
   });
 
-  it("the request read as NIP-57 reads it: no lnurl tag (P3F10-1), at most one e and one P of 64 hex (any case), an amount at most the grammar's bound", () => {
-    const base = [["payee", PAYEE], ["settles", id(1), "100"]];
+  it("the request read as NIP-57 reads it: no lnurl tag (P3F10-1), exactly one e (P3F11-3) and at most one P of 64 hex (any case), an amount at most the grammar's bound", () => {
+    const base = [["payee", PAYEE], ["e", OF], ["settles", id(1), "100"]];
+    const noE = [["payee", PAYEE], ["settles", id(1), "100"]];
     const lnurl = (u: string) => bech32Encode("lnurl", new TextEncoder().encode(u));
     for (const t of [["lnurl", lnurl("https://ln.example/p")], ["lnurl", "user@ln.example"], ["lnurl"], ["lnurl", ""]]) expect(reads(build({ reqTags: [...base, t] }).receipt), JSON.stringify(t)).toBe(false);
-    expect(reads(build({ reqTags: [...base, ["e", "AB".repeat(32)]] }).receipt)).toBe(true);
-    expect(reads(build({ reqTags: [...base, ["e", id(1)], ["e", id(2)]] }).receipt)).toBe(false);
+    expect(reads(build({ reqTags: [...noE, ["e", "AB".repeat(32)]] }).receipt)).toBe(true); // copied byte for byte
+    expect(reads(build({ reqTags: [...noE, ["e", id(1)], ["e", id(2)]] }).receipt)).toBe(false);
+    expect(reads(build({ reqTags: noE }).receipt)).toBe(false); // P3F11-3: a request without e
     expect(reads(build({ reqTags: [...base, ["P", "zz".repeat(32)]] }).receipt)).toBe(false);
     expect(reads(build({ reqTags: [...base, ["P", ISSUER], ["P", ISSUER]] }).receipt)).toBe(false);
     const max = S.MAX_ZAP_MSAT;
-    expect(reads(build({ amount: max, reqTags: [["payee", PAYEE], ["settles", id(1), String(max)]], inv: () => invoice({ hrp: `bc${max * 10n}p`, paymentHash: PH }) }).receipt)).toBe(true);
+    expect(reads(build({ amount: max, reqTags: [["payee", PAYEE], ["e", OF], ["settles", id(1), String(max)]], inv: () => invoice({ hrp: `bc${max * 10n}p`, paymentHash: PH }) }).receipt)).toBe(true);
     const over = max + 1n;
-    expect(reads(build({ amount: over, reqTags: [["payee", PAYEE], ["settles", id(1), String(over)]], inv: () => invoice({ hrp: `bc${over * 10n}p`, paymentHash: PH }) }).receipt)).toBe(false);
+    expect(reads(build({ amount: over, reqTags: [["payee", PAYEE], ["e", OF], ["settles", id(1), String(over)]], inv: () => invoice({ hrp: `bc${over * 10n}p`, paymentHash: PH }) }).receipt)).toBe(false);
   });
 
   it("binding: the invoice's amount the request's (±1 msat), the receipt's p the request's — its h is not read (P3F10-2); a stranger's or a re-signed request never reads as the issuer's", () => {
@@ -137,7 +139,7 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     expect(reads(build({ inv: (h) => invoice({ amountMsat: 101n, paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false);
     expect(reads(build({ inv: (h) => invoice({ paymentHash: PH, descriptionHash: h }) }).receipt)).toBe(false); // no amount
     expect(reads(build({ inv: (h) => invoice({ amountMsat: 100n, paymentHash: PH, description: h }) }).receipt)).toBe(true); // a d, not an h: not read
-    expect(reads(build({ receiptTags: (t) => [["p", ISSUER], t[1]!, t[2]!] }).receipt)).toBe(false);
+    expect(reads(build({ receiptTags: (t) => [["p", ISSUER], ...t.slice(1)] }).receipt)).toBe(false);
     // the description's request with a forged signature
     expect(reads(build({ desc: (d) => d.replace(/"sig":"[0-9a-f]{2}/, '"sig":"00') }).receipt)).toBe(false);
     // a stranger's request reads (the reader is not the ledger): its signer is what judgePayouts refuses
@@ -152,7 +154,7 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
       fc.property(fc.integer({ min: 0, max: bolt.length - 1 }), fc.constantFrom(..."qpzry9x8gf2tvdw0s3jn54khce6mua7l"), (i, ch) => {
         fc.pre(bolt[i] !== ch && i > bolt.lastIndexOf("1"));
         const t = bolt.slice(0, i) + ch + bolt.slice(i + 1);
-        const e = signEvent({ kind: 9735, created_at: 1700000005, tags: [b.receipt.tags[0]!, ["bolt11", t], b.receipt.tags[2]!], content: "" }, SERVER_SK);
+        const e = signEvent({ kind: 9735, created_at: 1700000005, tags: [b.receipt.tags[0]!, ["bolt11", t], b.receipt.tags[2]!, b.receipt.tags[3]!], content: "" }, SERVER_SK);
         expect(reads(e)).toBe(false); // the checksum catches every one-character change
       }),
       { numRuns: 40 },

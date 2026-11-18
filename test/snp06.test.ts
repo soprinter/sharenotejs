@@ -287,13 +287,14 @@ describe("snp06 orders", () => {
 });
 
 describe("snp06 quotes", () => {
-  it("templates round-trip; the amount is a positive msat decimal, unbounded, exact past 2^53", () => {
+  it("templates round-trip; the amount is a positive msat decimal of at most 20 digits, exact past 2^53 (P3F11-1)", () => {
     const q = { order: V.order_id, amountMsat: 1000n, expiration: NOW + 600 };
     expect(parseQuote(quoteTemplate(q, NOW))).toEqual(q);
     expect(() => quoteTemplate({ ...q, amountMsat: 0n }, NOW)).toThrow(TypeError);
     expect(parseQuote({ kind: KIND_STATUS, tags: quoteTemplate(q, NOW).tags })).toBeUndefined();
-    const big = 2n ** 200n + 1n;
+    const big = 10n ** 20n - 1n;
     expect(parseQuote(quoteTemplate({ ...q, amountMsat: big }, NOW))?.amountMsat).toBe(big);
+    expect(() => quoteTemplate({ ...q, amountMsat: 10n ** 20n }, NOW)).toThrow(TypeError); // 21 digits: no reader reads it
     for (const a of ["01", "-1", "1.0", "1e3", " 1", "", "１"]) expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", a], ["expiration", String(NOW)]] }), a).toBeUndefined();
     expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", "1"], ["amount", "1"], ["expiration", String(NOW)]] })).toBeUndefined();
     // an invoice tag is no part of a quote (R-0): a quote carrying only an invoice is not valid

@@ -5,9 +5,8 @@
  *
  * @module
  */
-import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesEqual, concatBytes, fromHex, isLowerHex, isLowerHexOf, readU32le, reversed, toHex, u32le, utf8Length } from "../bytes.js";
-import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, createdAtOutOfRange, eventId, isXOnlyHex, signEvent } from "../nostr.js";
+import { CREATED_AT_RANGE, type EventTemplate, type NostrEvent, createdAtOutOfRange, signEvent, verifyEvent } from "../nostr.js";
 import { scrypt1024, sha256d } from "../snp01/index.js";
 import { HEADER_SIZE, MAX_BRANCH, MAX_PROOF, branchRoot, encodeCompactSize, isBlock, parseCoinbase, readCommitment, readCompactSize, slot, splitCoinbase } from "../snp02/index.js";
 import { BlockHashFunc, type Chain, type ChainRegistry, MergeScheme, Role, defaultChainRegistry, isChainId, readChainId } from "../types/index.js";
@@ -56,22 +55,6 @@ export function foundFilter(rig: string, chain: string): { kinds: number[]; auth
   return { kinds: [KIND_FOUND], authors: [rig], "#c": [chain] };
 }
 
-/** Whether `e` is signed by its pubkey: its id is its NIP-01 hash and its BIP-340 signature verifies. */
-function signed(e: Record<string, unknown>): boolean {
-  const { id, pubkey, sig, created_at, kind, tags, content } = e;
-  if (typeof id !== "string" || !isLowerHexOf(id, 32) || typeof pubkey !== "string" || !isLowerHexOf(pubkey, 32) || !isXOnlyHex(pubkey)) return false;
-  if (!Number.isSafeInteger(created_at) || (created_at as number) < 0 || !Number.isSafeInteger(kind) || typeof content !== "string") return false;
-  if (!Array.isArray(tags) || !tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === "string"))) return false;
-  if (id !== eventId({ pubkey, created_at: created_at as number, kind: kind as number, tags: tags as string[][], content })) return false;
-  // the signature's hex in either case, as a decoder reads hex
-  if (typeof sig !== "string" || !/^[0-9a-fA-F]{128}$/.test(sig)) return false;
-  try {
-    return schnorr.verify(fromHex(sig.toLowerCase()), fromHex(id), fromHex(pubkey));
-  } catch {
-    return false;
-  }
-}
-
 function lowerHex(s: string | undefined): Uint8Array | undefined {
   if (s === undefined || s === "" || s.length % 2 !== 0 || !isLowerHex(s)) return undefined;
   return fromHex(s);
@@ -80,7 +63,7 @@ function lowerHex(s: string | undefined): Uint8Array | undefined {
 const fail = (error: FoundError, reason: string): { ok: false; error: FoundError; reason: string } => ({ ok: false, error, reason });
 
 /**
- * Reads a `kind:1732` event: `created_at` at most 2^53 − 1, signed by its pubkey (the rig's key), exactly one `c` (a
+ * Reads a `kind:1732` event: `created_at` at most 2^53 − 1, signed by its pubkey (the rig's key; {@link verifyEvent}: id, pubkey and sig lowercase hex), exactly one `c` (a
  * ChainId), one `block` (64 lowercase hex), one `header` (lowercase hex, not empty) and at most one `auxpow`
  * (lowercase hex, not empty, at most 65 535 bytes — else `auxpow-size`, checked before decoding). Unknown tags are
  * ignored. It does not check the block ({@link checkFound}). The bytes returned are copies.
@@ -90,7 +73,8 @@ export function parseFound(ev: unknown): FoundResult {
   const e = ev as Record<string, unknown>;
   if (e.kind !== KIND_FOUND) return fail("malformed", "kind");
   if (createdAtOutOfRange(e)) return fail(CREATED_AT_RANGE, "created_at past 2^53 - 1");
-  if (!signed(e)) return fail("signature", "not signed by its rig key");
+  // SNP-01's signed-event check (P3F11-2, ATT-02/06): id, pubkey and sig in lowercase hex, so a re-cased sig is no event.
+  if (!verifyEvent(e)) return fail("signature", "not signed by its rig key");
   const tags = e.tags as string[][];
   const one = (name: string): string | undefined => {
     const all = tags.filter((t) => t.length > 0 && t[0] === name);

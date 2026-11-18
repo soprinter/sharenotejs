@@ -115,9 +115,50 @@ export function occurrences(hay: Uint8Array, needle: Uint8Array): { count: numbe
   return { count, first };
 }
 
-/** Whether `s` is a decimal integer without sign or leading zeros (`0` itself allowed). */
+/**
+ * SNP-01's decimal bound (§Decimals, P3F11-1): a decimal in any SNP tag, content or field is at most 20 digits unless
+ * its SNP names another bound. Every reader checks the length of the text before it converts it.
+ */
+export const MAX_DIGITS = 20;
+
+/**
+ * The bound of the SNP-05 decimals that count weights: a `pay` tag's `<weight>` and a part's `cap_applied` (a weight
+ * sum is below 2^401, a cap_applied below 2^448: 136 digits).
+ */
+export const MAX_WEIGHT_DIGITS = 160;
+
+const DECIMAL = /^(?:0|[1-9][0-9]*)$/;
+
+/**
+ * Whether `s` is a decimal integer without sign or leading zeros (`0` itself allowed) of at most `n` digits. The
+ * length is checked first, so no longer text is scanned or converted.
+ */
+export function isDecimalN(s: string, n: number): boolean {
+  return typeof s === "string" && s.length > 0 && s.length <= n && DECIMAL.test(s);
+}
+
+/** Whether `s` is a decimal integer without sign or leading zeros (`0` itself allowed), of at most {@link MAX_DIGITS} digits. */
 export function isDecimal(s: string): boolean {
-  return /^(?:0|[1-9][0-9]*)$/.test(s);
+  return isDecimalN(s, MAX_DIGITS);
+}
+
+/** The bounded-decimal helper (P3F11-1): `s` read as a bigint when {@link isDecimalN}`(s, n)`, `undefined` otherwise. */
+export function parseBig(s: string | undefined, n: number = MAX_DIGITS): bigint | undefined {
+  return s !== undefined && isDecimalN(s, n) ? BigInt(s) : undefined;
+}
+
+/** {@link parseBig} for a value above 0. */
+export function parsePositiveBig(s: string | undefined, n: number = MAX_DIGITS): bigint | undefined {
+  return s === "0" ? undefined : parseBig(s, n);
+}
+
+/** The largest value of a field held in 64 bits. */
+export const MAX_U64 = (1n << 64n) - 1n;
+
+/** A field held in 64 bits (P3F11D-4): at most {@link MAX_DIGITS} digits and at most 2^64 − 1; `undefined` otherwise. */
+export function parseU64(s: string | undefined): bigint | undefined {
+  const v = parseBig(s);
+  return v !== undefined && v <= MAX_U64 ? v : undefined;
 }
 
 /** The largest number that counts seconds or items in the SNPs: 2^53 − 1, which every common integer type holds exactly. */
@@ -125,7 +166,7 @@ export const MAX_NUMBER = Number.MAX_SAFE_INTEGER;
 
 /**
  * An SNP number that counts seconds or items: a decimal without sign or leading zeros, from `min` to 2^53 − 1;
- * `undefined` otherwise (an amount, unbounded, is read with {@link isDecimal} and `BigInt`).
+ * `undefined` otherwise (an amount, at most 20 digits, is read with {@link parseBig}).
  */
 export function parseNumber(s: string | undefined, min = 0): number | undefined {
   if (s === undefined || !isDecimal(s) || s.length > 16) return undefined;
@@ -133,9 +174,9 @@ export function parseNumber(s: string | undefined, min = 0): number | undefined 
   return Number.isSafeInteger(n) && n >= min ? n : undefined;
 }
 
-/** Whether `s` is a positive decimal integer without sign or leading zeros. */
+/** Whether `s` is a positive decimal integer without sign or leading zeros, of at most {@link MAX_DIGITS} digits. */
 export function isPositiveDecimal(s: string): boolean {
-  return /^[1-9][0-9]*$/.test(s);
+  return isDecimal(s) && s !== "0";
 }
 
 /** The UTF-8 length of `s` (a lone surrogate as U+FFFD, 3 bytes, as a JSON decoder reads it). */

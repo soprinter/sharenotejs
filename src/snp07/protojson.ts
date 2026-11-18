@@ -129,6 +129,8 @@ function readInt32(f: FieldDef, v: JsonValue, path: string): number {
   const tok = v instanceof JsonNumber ? v.source : typeof v === "string" ? v : undefined;
   const ok = tok !== undefined && (f.kind === "uint32" ? isUintLiteral(tok) : isIntLiteral(tok));
   if (!ok) throw new ProtoJsonError(`${path}: not an integer literal`);
+  // SNP-01 §Decimals: by length before converting (P3F11-1); a 32-bit value has at most 10 digits
+  if (tok!.replace(/^-/, "").length > 10) throw new ProtoJsonError(`${path}: out of range`);
   const n = BigInt(tok!);
   const [min, max] = f.kind === "uint32" ? [0n, 0xffffffffn] : [-(1n << 31n), (1n << 31n) - 1n];
   if (n < min || n > max) throw new ProtoJsonError(`${path}: out of range`);
@@ -140,6 +142,8 @@ function readInt64(f: FieldDef, v: JsonValue, path: string): bigint {
   if (typeof v !== "string") throw new ProtoJsonError(`${path}: a 64-bit integer is not a decimal string`);
   const ok = f.kind === "uint64" ? isUintLiteral(v) : isIntLiteral(v);
   if (!ok) throw new ProtoJsonError(`${path}: not an integer literal`);
+  // SNP-01 §Decimals: by length before converting (P3F11-1); a 64-bit value has at most 20 digits
+  if (v.replace(/^-/, "").length > 20) throw new ProtoJsonError(`${path}: out of range`);
   const n = BigInt(v);
   const [min, max] = f.kind === "uint64" ? [0n, (1n << 64n) - 1n] : [-(1n << 63n), (1n << 63n) - 1n];
   if (n < min || n > max) throw new ProtoJsonError(`${path}: out of range`);

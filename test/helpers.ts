@@ -93,3 +93,10 @@ export function dueLedger(due: readonly DueAt[], offer = "0f".repeat(32)): Ledge
     owed: (s) => due.reduce((sum, d) => (d.period >= s.from && d.period <= s.to ? sum + d.msat : sum), 0n),
   };
 }
+
+/**
+ * The `e` tags a zap receipt copies from its request (NIP-57 Appendix E; P3F11-3: a reader checks the copy) — each
+ * `e` of 2 or more elements as `["e", value]`, as go-sharenote's snp05test.Receipt writes them.
+ */
+export const copiedE = (request: { readonly tags: readonly (readonly string[])[] }): string[][] =>
+  request.tags.filter((t) => t.length > 1 && t[0] === "e").map((t) => ["e", t[1]!]);

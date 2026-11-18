@@ -98,7 +98,7 @@ describe("parity CLI over the vectors", () => {
         expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
         n++;
       });
-    expect(n).toBe(660);
+    expect(n).toBe(661); // P3 R11: the adjust case with its sig in upper case
   });
 
   it("snp09: payments and the header", () => {

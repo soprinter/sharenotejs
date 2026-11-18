@@ -4,10 +4,10 @@
  *
  * @module
  */
-import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
+import { MAX_DIGITS, isDecimal, isLowerHexOf, parseBig, parseNumber } from "../bytes.js";
 import { type Rumor, type Tag, createdAtOutOfRange, makeRumor, rumorSize } from "../nostr.js";
 import { type ZBit, formatZBit, isLowercaseAscii, isZBit, parseZBit } from "../snp01/index.js";
-import { isChainId } from "../types/index.js";
+import { MAX_AMOUNT_DIGITS, isChainId } from "../types/index.js";
 import { KIND_REPORT } from "./rumors.js";
 
 /** The longest interval of its own a rig may answer a guest's live request at, in seconds. */
@@ -155,7 +155,8 @@ export interface Report {
 export type ReportResult = { ok: true; report: Report } | { ok: false; reason: string };
 
 const num = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= MAX;
-const nat = (v: unknown): v is bigint => typeof v === "bigint" && v >= 0n;
+/** A decimal a reader reads back (SNP-01 §Decimals, P3F11-1): at least 0 and at most `digits` digits (20 unless named). */
+const nat = (v: unknown, digits = MAX_DIGITS): v is bigint => typeof v === "bigint" && v >= 0n && v < 10n ** BigInt(digits);
 const hex64 = (s: unknown): s is string => typeof s === "string" && isLowerHexOf(s, 32);
 
 /** Whether `s` is a refusal code of the rig: lowercase a-z0-9-, not empty. */
@@ -171,7 +172,7 @@ function checkBalance(b: Balance): string | undefined {
   } else if (b.unit === "chain-sat" || b.unit === "chain-msat") {
     if (!isChainId(b.chain)) return "balance: a chain unit names a ChainId";
   } else return "balance: unit";
-  if (!nat(b.earned) || !nat(b.paid) || !nat(b.unpaid)) return "balance: amounts are numbers";
+  if (!nat(b.earned, MAX_AMOUNT_DIGITS) || !nat(b.paid, MAX_AMOUNT_DIGITS) || !nat(b.unpaid, MAX_AMOUNT_DIGITS)) return "balance: amounts are numbers of at most 40 digits";
   if (b.paid + b.unpaid !== b.earned) return "balance: unpaid is earned less paid";
   if (!Array.isArray(b.flags)) return "balance: flag";
   const seen = new Set<string>();
@@ -339,8 +340,10 @@ function parseBalance(t: Tag): { skip: true } | { skip: false; balance?: Balance
   }
   const amounts: bigint[] = [];
   for (let i = 4; i < 7; i++) {
-    if (!isDecimal(t[i]!)) return { skip: false, reason: "balance: amounts are numbers" };
-    amounts.push(BigInt(t[i]!));
+    // SNP-08: an amount is at most the 40 digits of a sharenote.types.v1 Amount (SNP-01 §Decimals, P3F11-1).
+    const v = parseBig(t[i], MAX_AMOUNT_DIGITS);
+    if (v === undefined) return { skip: false, reason: "balance: amounts are numbers of at most 40 digits" };
+    amounts.push(v);
   }
   const b: Balance = { offer: t[1]!, unit, chain: t[3]!, earned: amounts[0]!, paid: amounts[1]!, unpaid: amounts[2]!, flags };
   const why = checkBalance(b);

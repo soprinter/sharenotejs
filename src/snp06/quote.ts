@@ -12,7 +12,7 @@ import { KIND_QUOTE, type Order, type Terms, TermsVersionError, oneValue, orderC
 export interface Quote {
   /** The order's id (`e`). */
   readonly order: string;
-  /** Positive, unbounded. */
+  /** Positive, at most 20 digits (SNP-01 §Decimals). */
   readonly amountMsat: bigint;
   /** Unix seconds. */
   readonly expiration: number;
@@ -26,7 +26,7 @@ export function quoteTemplate(q: Quote, createdAt: number): EventTemplate {
   return t;
 }
 
-/** Reads a `kind:1725` rumor: exactly one `e` (64 lowercase hex), one `amount` (a positive decimal of msat without leading zeros, unbounded) and one valid `expiration`; else `undefined`. */
+/** Reads a `kind:1725` rumor: exactly one `e` (64 lowercase hex), one `amount` (a positive decimal of msat without leading zeros, at most 20 digits: SNP-01 §Decimals) and one valid `expiration`; else `undefined`. */
 export function parseQuote(r: { kind: number; tags: Tag[] }): Quote | undefined {
   if (r.kind !== KIND_QUOTE || createdAtOutOfRange(r)) return undefined;
   const e = oneValue(r.tags, "e");

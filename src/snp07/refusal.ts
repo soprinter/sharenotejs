@@ -5,6 +5,7 @@
  *
  * @module
  */
+import { parseU64 } from "../bytes.js";
 import { type AccountInfo, type CreditEntry, type ErrorInfo, type Status, type SubmitReceipt, State, EventKind, HeldReason, pb } from "./messages.js";
 import { MAX_FEATURES, OMITTED_CODES, OMITTED_REASONS, type Omitted, featureName } from "./template.js";
 import { WireError } from "./wire.js";
@@ -103,12 +104,6 @@ export interface RefusalReaction {
 /** Caps rate-limited's retry_after on WorkStream, in seconds. */
 export const MAX_STREAM_RETRY_AFTER = 60n;
 
-/** A decimal uint64 as Go's strconv.ParseUint reads it (no sign, no space), or undefined. */
-function parseU64(s: string | undefined): bigint | undefined {
-  if (s === undefined || !/^[0-9]+$/.test(s)) return undefined;
-  const n = BigInt(s);
-  return n <= 0xffffffffffffffffn ? n : undefined;
-}
 
 /**
  * The reaction to `code` with metadata `md` on `method` — the full gRPC method name or the bare method

@@ -88,8 +88,8 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/integration writes (185: auxpow cap, report_split, P3 R1 balances and P3 R2 found reasons included)", () => {
-    expect(P3.cases.length).toBe(185);
+  it("has the cases go-sharenote p3/integration writes (191: auxpow cap, report_split, P3 R1 balances, P3 R2 found reasons and P3 R11 digit bounds and the upper-case found sig included)", () => {
+    expect(P3.cases.length).toBe(191);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });
@@ -197,7 +197,10 @@ describe("snp08 reports: scope rules", () => {
 
   it("balances: unpaid = earned − paid, a ChainId for chain units only, distinct flags, one per offer, unit and chain", () => {
     const b = (...t: string[]) => parseReport(guest([["balance", OF, ...t]]), "guest").ok;
-    expect(b("chain-msat", "flokicoin-regtest", "100000000000000000000000000000000000000000", "1", "99999999999999999999999999999999999999999")).toBe(true); // no upper bound
+    // SNP-01 §Decimals (P3F11-1, P3F11D-2): an amount is at most 40 digits; past it the report is not valid
+    expect(b("chain-msat", "flokicoin-regtest", "9".repeat(40), "1", `${"9".repeat(39)}8`)).toBe(true);
+    expect(b("chain-msat", "flokicoin-regtest", `1${"0".repeat(40)}`, "1", "9".repeat(40))).toBe(false);
+    expect(b("chain-msat", "flokicoin-regtest", "1".repeat(4400), "0", "1".repeat(4400))).toBe(false);
     expect(b("chain-sat", "dogecoin", "10", "4", "5")).toBe(false);
     expect(b("chain-sat", "", "1", "0", "1")).toBe(false);
     expect(b("chain-sat", "Dogecoin", "1", "0", "1")).toBe(false);
@@ -346,7 +349,7 @@ describe("snp08 reports: building", () => {
     const worker = fc.record({
       name: fc.stringMatching(/^[a-z0-9/<&]{1,6}$/),
       algorithm: fc.constantFrom("scrypt-aux", "sha256d-aux", ""),
-      rate: fc.bigInt({ min: 0n, max: 10n ** 30n }),
+      rate: fc.bigInt({ min: 0n, max: 10n ** 20n - 1n }), // SNP-01 §Decimals: at most 20 digits
       lastShare: fc.nat(),
       since: fc.option(fc.integer({ min: 1, max: 2 ** 40 }), { nil: undefined }),
       shares: fc.option(fc.record({ accepted: fc.nat(), rejected: fc.nat(), stale: fc.nat() }), { nil: undefined }),
@@ -527,8 +530,8 @@ describe("snp08 found events", () => {
     expect(err({ ...PARENT, sig: "" })).toBe("signature");
     expect(err({ ...PARENT, id: PARENT.id.toUpperCase() })).toBe("signature");
     expect(err({ ...PARENT, pubkey: PARENT.pubkey.toUpperCase() })).toBe("signature");
-    // hex is case-free for the signature's bytes, as Go's decoder reads it
-    expect(err({ ...PARENT, sig: PARENT.sig.toUpperCase() })).toBeNull();
+    // P3F11-2: the sig is SNP-01's 128 lowercase hex; a re-cased copy (the signature's bytes unchanged) is no found event
+    expect(err({ ...PARENT, sig: PARENT.sig.toUpperCase() })).toBe("signature");
     expect(err({ ...PARENT, kind: 1 })).toBe("malformed");
     expect(err(null)).toBe("malformed");
     expect(err({ ...PARENT, created_at: 2 ** 53 })).toBe("created-at-range");

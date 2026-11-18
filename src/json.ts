@@ -17,9 +17,17 @@ const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 const INTEGER = /^-?(?:0|[1-9][0-9]*)$/;
 
 /**
+ * What an integer literal of more than 20 digits reads as in `"integers"` mode (SNP-01 §Decimals, P3F11-1): ±10^20,
+ * exact as a double and at least as large as every 20-digit value, so a range check refuses it as it would the
+ * literal; the literal itself is never converted.
+ */
+const PAST_BOUND = 10 ** 20;
+
+/**
  * Parses JSON text. With `numbers: "tokens"` every number is a {@link JsonNumber}; with `"integers"` (the default) a
  * number written as an integer — optional `-`, digits, no fraction or exponent — is a `number` and any other stays a
- * {@link JsonNumber}, so a field that must be a JSON integer fails a `typeof … === "number"` check. Duplicate keys:
+ * {@link JsonNumber}, so a field that must be a JSON integer fails a `typeof … === "number"` check; an integer of more
+ * than 20 digits is never converted and reads as ±10^20 (SNP-01 §Decimals: past every bound). Duplicate keys:
  * the last wins, as `JSON.parse`. Throws a `SyntaxError` on text that is not JSON.
  */
 export function parseJson(text: string, numbers: "integers" | "tokens" = "integers"): unknown {
@@ -66,7 +74,10 @@ class Reader {
     const m = NUMBER.exec(this.s);
     if (!m) throw this.fail();
     this.i += m[0].length;
-    return this.integers && INTEGER.test(m[0]) ? Number(m[0]) : new JsonNumber(m[0]);
+    if (!this.integers || !INTEGER.test(m[0])) return new JsonNumber(m[0]);
+    const digits = m[0].length - (m[0][0] === "-" ? 1 : 0);
+    if (digits > 20) return m[0][0] === "-" ? -PAST_BOUND : PAST_BOUND; // by length, never converted (P3F11-1)
+    return Number(m[0]);
   }
 
   string(): string {

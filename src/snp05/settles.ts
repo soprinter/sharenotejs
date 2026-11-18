@@ -11,7 +11,7 @@
 import { MAX_NUMBER, isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
 import type { Tag } from "../nostr.js";
 import { SpanSet } from "./spanset.js";
-import type { ZapRequest } from "./zap.js";
+import { type ZapRequest, payoutOfferOf } from "./zap.js";
 
 /** The most `settles` tags one payout zap carries. */
 export const MAX_SETTLES = 24;
@@ -241,14 +241,9 @@ export class PayoutOfferError extends SettlesError {
 
 /** A payout zap's one `["e", <offer id>]` tag (elements after the 2nd ignored). Throws {@link PayoutOfferError}. */
 function payoutOffer(tags: readonly Tag[]): string {
-  const out: string[] = [];
-  for (const t of tags) {
-    if (t[0] !== "e") continue;
-    if (t.length < 2 || !isLowerHexOf(t[1]!, 32)) throw new PayoutOfferError();
-    out.push(t[1]!);
-  }
-  if (out.length !== 1) throw new PayoutOfferError();
-  return out[0]!;
+  const offer = payoutOfferOf(tags);
+  if (offer === undefined) throw new PayoutOfferError();
+  return offer;
 }
 
 /**
@@ -256,10 +251,11 @@ function payoutOffer(tags: readonly Tag[]): string {
  * offer ({@link planSettles}): `p` the payee's key (NIP-57's recipient, P3F10-4), the amount the tags' sum, one
  * `["payee", payee]`, one `["e", offer]` (P3F10-5: readers fetch `{"kinds":[9735],"authors":[<server keys>],"#e":[offer]}`),
  * then the settles tags. The issuer signs it (`zapRequestTemplate`, then the issuer's key). Throws
- * {@link PayoutOfferError} for a payee or offer not 64 lowercase hex, {@link SettlesError} for tags that would not parse.
+ * {@link PayeeError} for a payee and {@link PayoutOfferError} for an offer not 64 lowercase hex, {@link SettlesError} for tags that would not parse.
  */
 export function payoutZap(payee: string, offer: string, settles: readonly Settles[], relays: readonly string[], createdAt: number): ZapRequest {
-  if (!isLowerHexOf(payee, 32) || !isLowerHexOf(offer, 32)) throw new PayoutOfferError();
+  if (!isLowerHexOf(payee, 32)) throw new PayeeError();
+  if (!isLowerHexOf(offer, 32)) throw new PayoutOfferError();
   const tags: Tag[] = [["payee", payee], ["e", offer], ...settles.map(settlesTag)];
   const amountMsat = settles.reduce((sum, t) => sum + t.msat, 0n);
   parseSettles(tags, amountMsat);

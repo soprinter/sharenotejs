@@ -8,7 +8,7 @@ import { type NostrEvent, signEvent } from "../src/nostr.js";
 import * as S from "../src/snp05/index.js";
 import { SPAN_BLOCK, SpanSet } from "../src/snp05/spanset.js";
 import { BECH32M, type Field, bytesField, encodeWords, invoice, toWords } from "./bolt11.js";
-import { LNURL_SERVER, SK, pk, sk } from "./helpers.js";
+import { LNURL_SERVER, SK, copiedE, pk, sk } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xb0000 + n).toString(16).padStart(64, "0");
@@ -52,14 +52,15 @@ describe("SNP-05 readBolt11: the grammar, and nothing more (P3F10-2, P3F10R-2)",
     for (const junk of [undefined, null, 7, {}, ""]) expect(S.readBolt11(junk as never)).toBeUndefined();
   });
 
-  it("the hrp: ln, a currency of a–z, digits (leading zeros allowed) and a multiplier; p ends in 0; at most ⌊(2^63 − 1)/10⌋ msat", () => {
+  it("the hrp: ln, a currency of a–z, 1 to 19 digits without leading zeros (P3F11-1) and a multiplier; p ends in 0; at most ⌊(2^63 − 1)/10⌋ msat", () => {
     const at = (hrp: string) => S.readBolt11(invoice({ hrp, paymentHash: PH }));
     expect(at("bc1")?.amountMsat).toBe(100_000_000_000n);
     expect(at("bc1m")?.amountMsat).toBe(100_000_000n);
     expect(at("bc1u")?.amountMsat).toBe(100_000n);
     expect(at("bc1n")?.amountMsat).toBe(100n);
     expect(at("bc10p")?.amountMsat).toBe(1n);
-    expect(at("bc001n")?.amountMsat).toBe(100n); // leading zeros
+    expect(at("bc001n")).toBeUndefined(); // leading zeros (P3F11-1 reverses P3F10R-2(c))
+    expect(at("bc01n")).toBeUndefined();
     expect(at("bc0n")?.amountMsat).toBe(0n);
     expect(at("bcrt25m")?.amountMsat).toBe(2_500_000_000n);
     expect(at("tbs")).toEqual({ paymentHash: PH }); // currency "tbs", no amount
@@ -129,7 +130,7 @@ function receipt(o: { reqTags?: string[][]; inv?: string; reqEdit?: (r: NostrEve
   );
   const r = o.reqEdit ? o.reqEdit(request) : request;
   const desc = S.canonicalZapRequest(r) ?? JSON.stringify(r);
-  const ev = signEvent({ kind: S.KIND_ZAP_RECEIPT, created_at: 1700000005, tags: [["p", o.reqP ?? PAYEE], ["bolt11", o.inv ?? invoice({ amountMsat: 100n, paymentHash: PH })], ["description", desc]], content: "" }, SERVER_SK);
+  const ev = signEvent({ kind: S.KIND_ZAP_RECEIPT, created_at: 1700000005, tags: [["p", o.reqP ?? PAYEE], ["bolt11", o.inv ?? invoice({ amountMsat: 100n, paymentHash: PH })], ["description", desc], ...copiedE(r)], content: "" }, SERVER_SK);
   return o.receiptEdit ? o.receiptEdit(ev) : ev;
 }
 const reads = (e: unknown) => S.readZapReceipt(e).ok;
@@ -185,7 +186,7 @@ describe("SNP-05 readZapReceipt: the R10 reading (P3F10-1, P3F10-2, P3F10-3, P3F
 
   it("p is the payee's key (P3F10-4): any 64-hex p reads, the receipt's p the request's", () => {
     for (const p of [PAYEE, SERVER, ISSUER, "ab".repeat(32)]) expect(reads(receipt({ reqP: p })), p).toBe(true);
-    expect(reads(receipt({ receiptEdit: (r) => signEvent({ kind: r.kind, created_at: r.created_at, tags: [["p", SERVER], r.tags[1]!, r.tags[2]!], content: "" }, SERVER_SK) }))).toBe(false);
+    expect(reads(receipt({ receiptEdit: (r) => signEvent({ kind: r.kind, created_at: r.created_at, tags: [["p", SERVER], ...r.tags.slice(1)], content: "" }, SERVER_SK) }))).toBe(false);
   });
 });
 
@@ -328,7 +329,7 @@ describe("SNP-05 payoutZap: p the payee, its payee tag, its e, then the settles 
     expect(z).toEqual({ payee: PAYEE, amountMsat: 40n, relays: ["wss://relay.example.com"], tags: [["payee", PAYEE], ["e", OF], ["settles", id(1), "10"], ["settles", id(2), "30", id(4)]], content: "", createdAt: 1700000000 });
     const req = signEvent(S.zapRequestTemplate(z), ISSUER_SK);
     const desc = S.canonicalZapRequest(req)!;
-    const ev = signEvent({ kind: S.KIND_ZAP_RECEIPT, created_at: 1700000005, tags: [["p", PAYEE], ["bolt11", invoice({ amountMsat: 40n, paymentHash: PH })], ["description", desc]], content: "" }, sk(SK.CAROL));
+    const ev = signEvent({ kind: S.KIND_ZAP_RECEIPT, created_at: 1700000005, tags: [["p", PAYEE], ["bolt11", invoice({ amountMsat: 40n, paymentHash: PH })], ["description", desc], ...copiedE(req)], content: "" }, sk(SK.CAROL));
     const r = S.readZapReceipt(ev);
     if (!r.ok) throw new Error("not read");
     const l: S.Ledger = { ...ledger(), serverKey: (k) => k === pk(SK.CAROL), receipt: (x) => (parseInt(x, 16) <= 4 ? { offer: OF, pot: false, period: parseInt(x, 16), final: true } : undefined) };
@@ -337,7 +338,7 @@ describe("SNP-05 payoutZap: p the payee, its payee tag, its e, then the settles 
   });
 
   it("refuses a payee or offer not 64 lowercase hex, and tags that would not parse", () => {
-    expect(() => S.payoutZap(PAYEE.toUpperCase(), OF, [{ first: id(1), msat: 1n }], [], 1)).toThrow(S.PayoutOfferError);
+    expect(() => S.payoutZap(PAYEE.toUpperCase(), OF, [{ first: id(1), msat: 1n }], [], 1)).toThrow(S.PayeeError); // P3R11-UX-L01
     expect(() => S.payoutZap(PAYEE, "o", [{ first: id(1), msat: 1n }], [], 1)).toThrow(S.PayoutOfferError);
     expect(() => S.payoutZap(PAYEE, OF, [], [], 1)).toThrow(S.SettlesError);
     expect(() => S.payoutZap(PAYEE, OF, [{ first: id(1), msat: 1n }, { first: id(1), msat: 1n }], [], 1)).toThrow(S.SettlesError);

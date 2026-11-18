@@ -7,7 +7,7 @@
  *
  * @module
  */
-import { bytesToBigInt, fromHex, isDecimal, isLowerHexOf, isPositiveDecimal, parseNumber, toHex } from "../bytes.js";
+import { MAX_DIGITS, MAX_WEIGHT_DIGITS, bytesToBigInt, fromHex, isDecimal, isLowerHexOf, parseBig, parseNumber, parsePositiveBig, toHex } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isXOnlyHex, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, isAlgorithmId, noteKey, split, verifyRecord, weight } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
@@ -155,7 +155,8 @@ export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt
     const rw = tagsNamed(e.tags, "reward");
     if (rw.length !== 1) return bad("reward");
     const [ra, ru] = rw[0]!;
-    if (ra === undefined || !isPositiveDecimal(ra) || !ru) return bad("reward");
+    const reward = parsePositiveBig(ra); // SNP-01 §Decimals: at most 20 digits, by length first (P3F11-1)
+    if (reward === undefined || !ru) return bad("reward");
     let closed: number | undefined;
     const cl = tagsNamed(e.tags, "closed");
     if (cl.length > 0) {
@@ -164,7 +165,7 @@ export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt
       if (v === undefined || !isDecimal(v) || v.length > 16 || Number(v) > MAX_TIME) return bad("closed");
       closed = Number(v);
     }
-    head = { reward: { amount: BigInt(ra), unit: ru }, ...(closed === undefined ? {} : { closed }), part: 0, final: false, capApplied: 0n };
+    head = { reward: { amount: reward, unit: ru }, ...(closed === undefined ? {} : { closed }), part: 0, final: false, capApplied: 0n };
   } else {
     const ps = tagsNamed(e.tags, "period");
     if (ps.length !== 1 || ps[0]!.length < 2) return bad("period");
@@ -180,15 +181,19 @@ export function parseReceipt(e: unknown, offer: OfferEvent): { ok: true; receipt
     const finals = e.tags.filter((t) => t[0] === "final").length;
     if (finals > 1) return bad("final");
     const ca = tagsNamed(e.tags, "cap_applied");
-    if (ca.length !== 1 || ca[0]![0] === undefined || !isDecimal(ca[0]![0])) return bad("cap_applied");
-    head = { period: { start, end, index }, part, final: finals === 1, capApplied: BigInt(ca[0]![0]) };
+    const capApplied = ca.length === 1 ? parseBig(ca[0]![0], MAX_WEIGHT_DIGITS) : undefined; // at most 160 digits
+    if (capApplied === undefined) return bad("cap_applied");
+    head = { period: { start, end, index }, part, final: finals === 1, capApplied };
   }
   const pay: PayLine[] = [];
   for (const [identity, amount, w, minH] of tagsNamed(e.tags, "pay")) {
     if (identity === undefined || amount === undefined || w === undefined || minH === undefined) return bad("pay");
-    if (!isDecimal(amount) || !isPositiveDecimal(w) || !isLowerHexOf(identity, 32) || !isLowerHexOf(minH, 32) || !isXOnlyHex(identity)) return bad("pay");
+    // SNP-01 §Decimals: an amount at most 20 digits, a weight at most 160, by length before converting (P3F11-1).
+    const a = parseBig(amount, MAX_DIGITS);
+    const wt = parsePositiveBig(w, MAX_WEIGHT_DIGITS);
+    if (a === undefined || wt === undefined || !isLowerHexOf(identity, 32) || !isLowerHexOf(minH, 32) || !isXOnlyHex(identity)) return bad("pay");
     if (pay.some((p) => p.identity === identity || p.minH === minH)) return bad("pay");
-    pay.push({ identity, amount: BigInt(amount), weight: BigInt(w), minH });
+    pay.push({ identity, amount: a, weight: wt, minH });
   }
   const ns = tagsNamed(e.tags, "n");
   if (ns.length > MAX_NOTES) return bad("n");

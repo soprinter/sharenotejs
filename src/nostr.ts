@@ -131,7 +131,7 @@ export interface ReadEvent extends UnsignedEvent {
 
 /**
  * What {@link readEvent} makes of a text: the event; `malformed`; or `created-at-range` — well formed but with a
- * `created_at` above 2^53 − 1 — with the event read (its `created_at` the nearest double, never exact) and no id: no
+ * `created_at` above 2^53 − 1 — with the event read (its `created_at` the nearest double, 2^53 for a literal of more than 16 digits, never exact) and no id: no
  * id may be computed over such a `created_at`, so a refusal names no event.
  */
 export type ReadOutcome = { ok: true; event: ReadEvent } | { ok: false; error: typeof MALFORMED } | { ok: false; error: typeof CREATED_AT_RANGE; event: ReadEvent };
@@ -188,10 +188,13 @@ export function readEvent(text: string | Uint8Array): ReadOutcome {
   }
   const at = o.get("created_at");
   if (!(at instanceof JsonNumber) || !isUintLiteral(at.source)) return malformed;
-  const event: ReadEvent = { pubkey, created_at: Number(at.source), kind: Number(kind.source), tags: read, content };
+  // SNP-01 §Decimals (P3F11-1): a literal longer than 2^53 − 1's 16 digits is past the bound by its length alone and is
+  // never converted; it reads as 2^53.
+  const long = at.source.length > 16;
+  const event: ReadEvent = { pubkey, created_at: long ? MAX_CREATED_AT + 1 : Number(at.source), kind: Number(kind.source), tags: read, content };
   if (id !== "") event.id = id;
   if (sig !== "") event.sig = sig;
-  if (BigInt(at.source) > BigInt(MAX_CREATED_AT)) return { ok: false, error: CREATED_AT_RANGE, event };
+  if (long || BigInt(at.source) > BigInt(MAX_CREATED_AT)) return { ok: false, error: CREATED_AT_RANGE, event };
   return { ok: true, event };
 }
 
