@@ -10,6 +10,58 @@ import { answer, customerStep, decisionOut, deliveryCheck, maxMsatOf, mergedOut,
 const { fromHex } = bytes;
 const REG = undefined; // each SDK call's default registry: every algorithm this SDK knows
 
+/**
+ * The text of each case's `receipt` member, by case index (undefined where a case has none), as the file writes it:
+ * the reference reads a `zap_receipt` from its JSON text (P3R12-ATT-03), never from what JSON.parse made of it. Of a
+ * key written twice the last counts, as JSON.parse and the reference's decoder do.
+ */
+function receiptTexts(text) {
+  let i = 0;
+  const ws = () => {
+    while (i < text.length && " \t\n\r".includes(text[i])) i++;
+  };
+  const str = () => {
+    const s = i++;
+    while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+    i++;
+    return JSON.parse(text.slice(s, i));
+  };
+  // one JSON value (the file already parsed as JSON): its span, an object's members, an array's items
+  const value = () => {
+    ws();
+    const s = i;
+    if (text[i] === '"') {
+      str();
+      return { s, e: i };
+    }
+    if (text[i] === "{" || text[i] === "[") {
+      const obj = text[i++] === "{";
+      const members = new Map();
+      const items = [];
+      ws();
+      if (text[i] === (obj ? "}" : "]")) return i++, { s, e: i, members, items };
+      for (;;) {
+        ws();
+        if (obj) {
+          const k = str();
+          ws();
+          i++; // ':'
+          members.set(k, value());
+        } else items.push(value());
+        ws();
+        if (text[i++] !== ",") return { s, e: i, members, items };
+      }
+    }
+    while (i < text.length && !",]} \t\n\r".includes(text[i])) i++;
+    return { s, e: i };
+  };
+  const cases = value().members?.get("cases")?.items ?? [];
+  return cases.map((c) => {
+    const r = c.members?.get("receipt");
+    return r === undefined ? undefined : text.slice(r.s, r.e);
+  });
+}
+
 /** Whether a parsed vector file is in the P3 layout: cases with a kind and an expectation on the first. */
 export function isP3(v) {
   const c = v && Array.isArray(v.cases) ? v.cases[0] : undefined;
@@ -47,8 +99,7 @@ const big = (s) => {
 /** A judge_payouts / judge_ln_payouts case's zaps (P3F6-4), in the order the file lists them (the judgement ignores it). */
 function payoutZaps(c) {
   // P3F7-4, P3F8-2: each payment with its zap receipt — id, signer, created_at, its bolt11's payment hash — which
-  // places it in the judging order. A receipt_created_at past 2^53 − 1 reads as a number JSON.parse rounds, never
-  // below 2^53, so it is still past the bound and never compared.
+  // places it in the judging order.
   return (c.zaps ?? []).map((z) => ({
     zap: payoutZap(z),
     paymentHash: z.payment_hash ?? "",
@@ -63,12 +114,6 @@ const payoutZap = (z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer
 
 /** A plan case's sent payments (P3F8-1): the issuer's own wallet's. */
 const sentOf = (c) => (c.sent ?? []).map((s) => ({ zap: payoutZap(s), paymentHash: s.payment_hash ?? "", state: s.state ?? "", settledAt: s.settled_at ?? 0 }));
-
-/**
- * A receipt's created_at for the output: a number past 2^53 − 1 as the exact bigint it is. One the JSON reader rounded
- * never reaches here: the receipt's id is over the written value, so a rounded one does not read.
- */
-const exact = (n) => (typeof n === "number" && !Number.isSafeInteger(n) ? BigInt(n) : n);
 
 /** The case's server_keys (P3F9-1): the nostrPubkeys of the LNURL-pay servers the payee's payouts are paid at. */
 const serverKeyOf = (c) => (k) => (c.server_keys ?? []).includes(k);
@@ -166,7 +211,7 @@ function providerConfig(c) {
 
 const potFound = (c) => (c.found ?? []).map((f) => (f.shown === null || f.shown === undefined ? { record: fromHex(f.record) } : { record: fromHex(f.record), shown: f.shown }));
 
-async function outcome(c) {
+async function outcome(c, raw) {
   switch (c.kind) {
     // ------------------------------------------------------------ SNP-01
     case "event_id": {
@@ -313,12 +358,12 @@ async function outcome(c) {
       return { pay: err === undefined, error: err ?? null };
     }
     case "payout_destination": {
-      // P3F11-5: the one destination a payout to payee pays at, from its lightning Pay announcement (null: held).
+      // P3F11-5: the one destination a payout to payee pays at, from its lightning Pay announcement (null: held). An
+      // announcement that is not a valid SNP-03 Pay gives none (P3R12-MON-01): the payout is held.
       let pay;
       if (c.pay !== null && c.pay !== undefined) {
         const r = snp03.parsePay(ev(c.pay));
-        if (!r.ok) throw new Error(`pay: ${r.reason}`);
-        pay = r.value;
+        if (r.ok) pay = r.value;
       }
       return { destination: snp05.payoutDestination(c.payee ?? "", pay) ?? null };
     }
@@ -332,12 +377,16 @@ async function outcome(c) {
     }
     case "zap_receipt": {
       // P3F9-1: a kind:9735 read as a reader of payouts reads it; paid is the payment in the form of a judge_payouts
-      // zaps entry.
-      const r = snp05.readZapReceipt(ev(c.receipt));
+      // zaps entry. The receipt is read from its text as a relay delivers it (SNP-01 §Reading an event, P3R12-ATT-03):
+      // a text the strict reader refuses, or one past the created_at bound, is no receipt.
+      if (typeof raw !== "string") throw new Error("receipt: missing");
+      const t = nostr.readEvent(raw);
+      if (!t.ok) return { paid: null, error: "receipt-invalid" };
+      const r = snp05.readZapReceipt(ev(t.event));
       if (!r.ok) return { paid: null, error: r.reason };
       const z = r.paid.zap;
       return {
-        paid: { id: z.id, created_at: z.createdAt, signer: z.signer, p: z.payee, amount: z.amountMsat.toString(), tags: z.tags, payment_hash: r.paid.paymentHash, receipt_id: r.paid.receiptId, receipt_pubkey: r.paid.receiptPubkey, receipt_created_at: exact(r.paid.receiptCreatedAt) },
+        paid: { id: z.id, created_at: z.createdAt, signer: z.signer, p: z.payee, amount: z.amountMsat.toString(), tags: z.tags, payment_hash: r.paid.paymentHash, receipt_id: r.paid.receiptId, receipt_pubkey: r.paid.receiptPubkey, receipt_created_at: r.paid.receiptCreatedAt },
         error: null,
       };
     }
@@ -526,13 +575,14 @@ async function outcome(c) {
 }
 
 /** The outcomes of a P3 file. */
-export async function p3File(raw) {
+export async function p3File(raw, text) {
   const v = wellFormed(raw);
+  const receipts = text === undefined ? [] : receiptTexts(text);
   const cases = [];
-  for (const c of v.cases) {
+  for (const [i, c] of v.cases.entries()) {
     let o;
     try {
-      o = await outcome(c);
+      o = await outcome(c, receipts[i]);
     } catch (e) {
       throw new Error(`${c.case}: ${e.message}`);
     }

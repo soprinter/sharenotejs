@@ -78,12 +78,10 @@ describe("SNP-05 readZapReceipt: a receipt counts only once read in full (P3F9-1
     expect(reads({ ...b.receipt, relay: "wss://x" })).toBe(false); // a key no event has
   });
 
-  it("created_at is not bounded by the reader: 2^53 reads (judgePayouts places it); a value JSON.parse rounded never reads", () => {
-    const b = build({ createdAt: 2 ** 53 });
-    const r = S.readZapReceipt(b.receipt);
-    expect(r.ok && r.paid.receiptCreatedAt).toBe(2 ** 53);
-    const v = S.judgePayouts([(r as Any).paid], { issuer: () => ISSUER, serverKey: (k) => k === SERVER, payee: () => PAYEE, allFinal: () => true, receipt: () => ({ offer: OF, pot: false, period: 1, final: true }), owed: () => 100n });
-    expect((v[0]!.error as S.ReceiptError).reason).toBe("created-at-range");
+  it("created_at at most 2^53 − 1, as every SNP-01 event (P3F12-1): 2^53 − 1 reads, 2^53 does not; a value JSON.parse rounded never reads", () => {
+    const r = S.readZapReceipt(build({ createdAt: Number.MAX_SAFE_INTEGER }).receipt);
+    expect(r.ok && r.paid.receiptCreatedAt).toBe(Number.MAX_SAFE_INTEGER);
+    expect(reads(build({ createdAt: 2 ** 53 }).receipt)).toBe(false);
     // 2^53 + 1 written in the text and signed over: JSON.parse reads 2^53, the id is over the written value, so the
     // receipt does not read (never read as another time)
     const base = build().receipt;

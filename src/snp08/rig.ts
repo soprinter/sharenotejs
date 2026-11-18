@@ -5,7 +5,7 @@
  * @module
  */
 import { isLowerHexOf } from "../bytes.js";
-import { type UnsignedEvent, createdAtOutOfRange, eventId, tagsNamed } from "../nostr.js";
+import { type UnsignedEvent, createdAtOutOfRange, eventId, isCreatedAt, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
 import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseExpiration } from "./rumors.js";
 
@@ -178,6 +178,9 @@ export class Rig {
   private apply(r: UnsignedEvent, now: number): Status[] {
     const out = this.expire(now); // expired asks end before any message
     if (r.kind !== KIND_ASK || !this.owners.has(r.pubkey)) return out; // not an owner: silence
+    // a struct created_at no text read gives (-1, 1.5, NaN; P3R12-PAR-L02) is malformed: no rumor, silence. One past
+    // 2^53 − 1, Infinity included, is refused created-at-range below.
+    if (!isCreatedAt(r.created_at) && !createdAtOutOfRange(r)) return out;
     const d = tagsNamed(r.tags, "d")[0]?.[0];
     if (d === undefined || !isLowerHexOf(d, 32)) return out; // no valid d: no status could name it, dropped
     const exp = parseExpiration(tagsNamed(r.tags, "expiration")[0]?.[0]);

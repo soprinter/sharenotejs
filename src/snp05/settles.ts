@@ -239,6 +239,35 @@ export class PayoutOfferError extends SettlesError {
   }
 }
 
+/** The zap-level refusal of a single `settles` tag of 0 msat. */
+const ZERO_SINGLE = "a single tag of 0 msat names nothing owed to the payee";
+
+/**
+ * The zap level of a payout judgement that needs no ledger (SNP-05 §Settling, P3F12-3), the same functions
+ * {@link judgePayouts} and {@link judgeLnPayouts} run: exactly one `payee` tag ({@link parsePayee}), 64 lowercase hex
+ * ({@link PayeeError}) or an `ln:` guest's `ln:<address>`; for a key payee its `settles` tags ({@link parseSettles}),
+ * each single tag of a positive msat, and exactly one `e` tag ({@link PayoutOfferError}); for an `ln:` guest its
+ * `period` tags and their one `e` ({@link parseLnPeriods}). The error, or `undefined` when it reads: a zap that fails
+ * it settles nothing for any reader, so a payer never pays it ({@link checkPayoutInvoice}, `payout-unreadable`).
+ */
+export function payoutRead(z: { readonly amountMsat: bigint; readonly tags: readonly Tag[] }): SettlesError | undefined {
+  try {
+    const p = parsePayee(z.tags);
+    if (p.startsWith("ln:")) {
+      if (p === "ln:") throw new PayeeError();
+      parseLnPeriods(z.tags, z.amountMsat);
+      return undefined;
+    }
+    if (!isLowerHexOf(p, 32)) throw new PayeeError();
+    for (const t of parseSettles(z.tags, z.amountMsat)) if (!t.last && t.msat === 0n) throw new SettlesError(ZERO_SINGLE);
+    payoutOffer(z.tags);
+    return undefined;
+  } catch (e) {
+    if (e instanceof SettlesError) return e;
+    throw e;
+  }
+}
+
 /** A payout zap's one `["e", <offer id>]` tag (elements after the 2nd ignored). Throws {@link PayoutOfferError}. */
 function payoutOffer(tags: readonly Tag[]): string {
   const offer = payoutOfferOf(tags);
@@ -317,23 +346,21 @@ export interface PaidZap {
   /** The zap receipt's signer: counts only as a key the ledger's `serverKey` names. */
   readonly receiptPubkey: string;
   /**
-   * The zap receipt's `created_at`, Unix seconds: a safe integer to count (P3F8-2). A value past 2^53 − 1 — a
-   * `bigint`, or a `number` that is not a safe integer (`JSON.parse` rounds such a value, never below 2^53) — is
-   * {@link ReceiptError} `created-at-range`, never compared.
+   * The zap receipt's `created_at`, Unix seconds: at most 2^53 − 1, since {@link readZapReceipt} refuses a receipt past
+   * it (P3F12-1).
    */
-  readonly receiptCreatedAt: number | bigint;
+  readonly receiptCreatedAt: number;
 }
 
 /**
  * Why a zap receipt does not count, in the order checked (SNP-05 §Settling, P3F8-2, P3F9-1); `receipt-invalid` is
  * {@link readZapReceipt}'s only refusal, of an event that does not read as a zap receipt at all.
  */
-export type ReceiptReason = "receipt-invalid" | "created-at-range" | "payment-hash" | "receipt-signer" | "receipt-duplicate";
+export type ReceiptReason = "receipt-invalid" | "payment-hash" | "receipt-signer" | "receipt-duplicate";
 
 /**
  * A payment whose zap receipt does not count (SNP-05 §Settling, P3F8-2, P3F9-1): the payment is not judged, settles
- * nothing and blocks nothing. `reason`, checked in this order: `created-at-range` (its `created_at` above 2^53 − 1 —
- * no SNP number, so no two SDKs could order it alike), `payment-hash` (its bolt11's payment hash not 64 lowercase hex;
+ * nothing and blocks nothing. `reason`, checked in this order: `payment-hash` (its bolt11's payment hash not 64 lowercase hex;
  * only a hand-built {@link PaidZap} has one), `receipt-signer` (not signed by a key the ledger's `serverKey` names —
  * the key is the ledger's, learned from the payee's Lightning address, never the zap request's `p`, which its signer
  * chooses: P3F10-4); then a zap request the issuer did not sign is refused at zap level ({@link PayoutSignerError}) and never
@@ -347,11 +374,6 @@ export class ReceiptError extends Error {
   }
 }
 
-/** Whether a receipt's `created_at` is past 2^53 − 1 (or not a whole number of seconds at all): never compared. */
-function receiptOutOfRange(c: number | bigint): boolean {
-  return typeof c === "bigint" ? c < 0n || c > BigInt(MAX_NUMBER) : !Number.isSafeInteger(c) || c < 0;
-}
-
 /** What the receipt rule reads of a ledger: the issuer and the payee's LNURL server keys. */
 interface Readers {
   issuer(): string;
@@ -363,7 +385,6 @@ interface Readers {
  * issuer did not sign (`receipt-duplicate` is decided over the others).
  */
 function receiptError(pz: PaidZap, l: Readers): ReceiptError | PayoutSignerError | undefined {
-  if (receiptOutOfRange(pz.receiptCreatedAt)) return new ReceiptError("created-at-range");
   if (typeof pz.paymentHash !== "string" || !isLowerHexOf(pz.paymentHash, 32)) return new ReceiptError("payment-hash");
   if (!pz.zap || !pz.receiptPubkey || !l.serverKey(pz.receiptPubkey)) return new ReceiptError("receipt-signer");
   if (!pz.zap.signer || pz.zap.signer !== l.issuer()) return new PayoutSignerError();
@@ -373,28 +394,23 @@ function receiptError(pz: PaidZap, l: Readers): ReceiptError | PayoutSignerError
 /**
  * Whether payment `a` comes before `b` in the judging order of SNP-05 §Settling (P3F7-4): the payment order — the lower
  * zap receipt `created_at`, then the lower receipt id (lowercase hex). The first zap actually paid settles a period,
- * and one zap request paid twice is two payments (two payment hashes), each with its own receipt. Both `created_at`
- * must be at most 2^53 − 1 (a receipt past it is not judged, {@link ReceiptError}).
+ * and one zap request paid twice is two payments (two payment hashes), each with its own receipt.
  */
 export function paidBefore(a: PaidZap, b: PaidZap): boolean {
-  const ca = Number(a.receiptCreatedAt);
-  const cb = Number(b.receiptCreatedAt);
-  if (ca !== cb) return ca < cb;
+  if (a.receiptCreatedAt !== b.receiptCreatedAt) return a.receiptCreatedAt < b.receiptCreatedAt;
   return a.receiptId < b.receiptId;
 }
 
 /**
  * The payments in the order a reader's verdicts come back (P3F8-2), each with the reason it is not judged
- * (`undefined`: it is): every payment whose receipt `created_at` is at most 2^53 − 1 in the judging order
- * ({@link paidBefore}; equal keys — one receipt held twice — keep their input order), then the others by receipt id.
- * Of the issuer-signed payments whose receipts count on their own, only the first of each payment hash counts (P3F9-1:
+ * (`undefined`: it is): the judging order ({@link paidBefore}; equal keys — one receipt held twice — keep their input
+ * order). Of the issuer-signed payments whose receipts count on their own, only the first of each payment hash counts (P3F9-1:
  * a stranger's zap request never takes a payout's hash).
  */
 function readerOrder(paid: readonly PaidZap[], l: Readers): { pz: PaidZap; why: ReceiptError | PayoutSignerError | undefined }[] {
-  const inRange = paid.filter((p) => !receiptOutOfRange(p.receiptCreatedAt)).sort((a, b) => (paidBefore(a, b) ? -1 : paidBefore(b, a) ? 1 : 0)); // stable
-  const out = paid.filter((p) => receiptOutOfRange(p.receiptCreatedAt)).sort((a, b) => (a.receiptId < b.receiptId ? -1 : a.receiptId > b.receiptId ? 1 : 0));
+  const order = [...paid].sort((a, b) => (paidBefore(a, b) ? -1 : paidBefore(b, a) ? 1 : 0)); // stable
   const seen = new Set<string>();
-  return [...inRange, ...out].map((pz) => {
+  return order.map((pz) => {
     let why = receiptError(pz, l);
     if (why === undefined) {
       if (seen.has(pz.paymentHash)) why = new ReceiptError("receipt-duplicate");
@@ -434,8 +450,7 @@ class Settled {
  * ({@link paidBefore}, P3F7-4), never in the order they arrived, and the verdicts come back in that order; a reader
  * that learns a payment or a receipt judges again, so every reader holding the same payments and receipts gives the
  * same verdicts and the same `<paid>`. A payment counts only through its zap receipt (P3F8-2, P3F9-1), read by
- * {@link readZapReceipt}: `created_at` at most 2^53 − 1 (else `created-at-range`, and its verdict comes after the
- * others, by receipt id), a payment hash (`payment-hash`), signed by a key the ledger's `serverKey` names
+ * {@link readZapReceipt} (`created_at` at most 2^53 − 1, P3F12-1): a payment hash (`payment-hash`), signed by a key the ledger's `serverKey` names
  * (`receipt-signer`), its zap request signed by the issuer (else {@link PayoutSignerError},
  * before any receipt competes for its hash), and the first such receipt of its payment hash in (created_at, id)
  * (`receipt-duplicate`); a payment whose receipt does not count is not judged ({@link ReceiptError}).
@@ -528,7 +543,7 @@ function judgePayout(z: PayoutZap, l: Ledger, done: Settled): { spans: Span[]; r
       rangeAt = i;
       return;
     }
-    if (t.msat === 0n) throw new SettlesError("a single tag of 0 msat names nothing owed to the payee");
+    if (t.msat === 0n) throw new SettlesError(ZERO_SINGLE);
     const h = refs.get(t.first);
     if (!h) return;
     if (h.pot) {
@@ -797,7 +812,7 @@ function walletOrder(sent: readonly Sent[]): Sent[] {
     if (s.state !== "settled") return;
     const at = s.settledAt;
     if (at === undefined || at === null) throw new SentError(`payment ${i}: settled without a settle time`);
-    if (receiptOutOfRange(at)) throw new SentError(`payment ${i}: settle time above 2^53 - 1`);
+    if (typeof at === "bigint" ? at < 0n || at > BigInt(MAX_NUMBER) : !Number.isSafeInteger(at) || at < 0) throw new SentError(`payment ${i}: settle time above 2^53 - 1`);
     settled.push({ s, at: Number(at) });
   });
   settled.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.s.paymentHash < b.s.paymentHash ? -1 : a.s.paymentHash > b.s.paymentHash ? 1 : 0));

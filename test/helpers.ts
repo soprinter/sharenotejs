@@ -52,7 +52,7 @@ export const LNURL_SERVER = "5e" + "0".repeat(62);
  * signed by the zap request's `p` (default {@link LNURL_SERVER}), its payment hash sha256("<receipt id>/<created_at>"
  * plus `/<salt>` when given): one per receipt, so one receipt held twice is a `receipt-duplicate`.
  */
-export const paidZap = (zap: PayoutZap, receiptCreatedAt: number | bigint = zap.createdAt ?? 0, receiptId = zap.id ?? "", salt?: number): PaidZap => {
+export const paidZap = (zap: PayoutZap, receiptCreatedAt: number = zap.createdAt ?? 0, receiptId = zap.id ?? "", salt?: number): PaidZap => {
   const z = zap.payee === undefined ? { ...zap, payee: LNURL_SERVER } : zap;
   const seed = `${receiptId}/${receiptCreatedAt}${salt === undefined ? "" : `/${salt}`}`;
   return { zap: z, paymentHash: sha256Hex(utf8ToBytes(seed)), receiptId, receiptPubkey: z.payee!, receiptCreatedAt };

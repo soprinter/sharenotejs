@@ -7,10 +7,9 @@
  *
  * @module
  */
-import { schnorr } from "@noble/curves/secp256k1.js";
 import { bech32Words } from "../bech32.js";
-import { fromHex, isDecimalN, isLowerHexOf, toHex } from "../bytes.js";
-import { type NostrEvent, eventId, isEventShape, isXOnlyHex, readEvent } from "../nostr.js";
+import { isDecimalN, toHex } from "../bytes.js";
+import { type NostrEvent, isEventShape, readEvent, verifyEvent } from "../nostr.js";
 import type { PaidZap } from "./settles.js";
 import { canonicalZapRequest, parseZapRequest } from "./zap.js";
 
@@ -120,29 +119,11 @@ function named(e: { tags: readonly (readonly string[])[] }, name: string): (read
   return e.tags.filter((t) => t.length > 0 && t[0] === name);
 }
 
-/** Whether `e` is a well-shaped event, its `created_at` any whole number of seconds from 0, `id` and `pubkey` 64 and `sig` 128 lowercase hex (P3F10-3). */
-function shaped(e: unknown): e is NostrEvent {
-  if (typeof e !== "object" || e === null) return false;
-  const ev = e as NostrEvent;
-  if (!Number.isInteger(ev.created_at) || ev.created_at < 0 || !isEventShape({ ...ev, created_at: 0 })) return false;
-  return typeof ev.sig === "string" && isLowerHexOf(ev.sig, 64) && isLowerHexOf(ev.id, 32) && isLowerHexOf(ev.pubkey, 32);
-}
-
 /**
- * Whether the shaped `e`'s id is its NIP-01 hash and its signature verifies. A `created_at` past 2^53 − 1 is what the
- * JSON reader made of it: an id over a rounded value does not match, and the receipt does not read.
- */
-function signed(e: NostrEvent): boolean {
-  try {
-    return isXOnlyHex(e.pubkey) && e.id === eventId(e) && schnorr.verify(fromHex(e.sig), fromHex(e.id), fromHex(e.pubkey));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Reads a `kind:9735` as a reader of payouts does (SNP-05 §Settling, P3F9-1, P3F10): `id` and `pubkey` 64 and `sig`
- * 128 lowercase hex (P3F10-3: `sig` is outside the id, so anyone could re-case it), a valid id and signature; exactly
+ * Reads a `kind:9735` as a reader of payouts does (SNP-05 §Settling, P3F9-1, P3F10): an event SNP-01 reads
+ * ({@link isEventShape}: `created_at` at most 2^53 − 1 — P3F12-1: a receipt past it is not valid, as every SNP-01 event
+ * —) with a valid id and signature ({@link verifyEvent}: `id` and `pubkey` 64 and `sig` 128 lowercase hex — P3F10-3:
+ * `sig` is outside the id, so anyone could re-case it); exactly
  * one `p`, one `bolt11` and one `description` tag, and no `nonce` tag; the `bolt11` read by SNP-05's grammar
  * ({@link readBolt11}: its amount, which must be the request's, and its one payment hash — never its signature,
  * description hash or any other field); the description an event text the strict SNP-01 reader reads
@@ -153,19 +134,20 @@ function signed(e: NostrEvent): boolean {
  * the request's (P3F11-3, NIP-57's copy rule, so every receipt that counts is one the `#e` filter of SNP-05/08
  * returns; an upper-case copy does not read); and the receipt's `p` the request's `p`.
  * Anything else is `receipt-invalid`, the only code. The cheap checks come first, the signatures last. The receipt's
- * `created_at` is not bounded here ({@link judgePayouts} places one past 2^53 − 1, `created-at-range`). Which key may
- * sign it, and whose zap request it carries, is the ledger's to say (`Ledger.serverKey`, `Ledger.issuer`). A
+ * own `P` tags are not read (only the request's). An event from a relay is read from its text first
+ * ({@link readEvent}), never taken from `JSON.parse`, which rounds a `created_at` past 2^53 − 1. Which key may sign it, and whose zap request it carries, is the ledger's to say (`Ledger.serverKey`, `Ledger.issuer`). A
  * {@link PaidZap} comes from here: one built from the event's fields by hand checks none of this.
  */
 export function readZapReceipt(ev: unknown): { ok: true; paid: PaidZap } | { ok: false; reason: "receipt-invalid" } {
   const no = { ok: false as const, reason: "receipt-invalid" as const };
-  if (!shaped(ev) || ev.kind !== KIND_ZAP_RECEIPT) return no;
-  const p = named(ev, "p");
-  const b = named(ev, "bolt11");
-  const d = named(ev, "description");
-  if (p.length !== 1 || b.length !== 1 || d.length !== 1 || named(ev, "nonce").length !== 0) return no;
+  if (!isEventShape(ev) || (ev as NostrEvent).kind !== KIND_ZAP_RECEIPT) return no;
+  const e = ev as NostrEvent;
+  const p = named(e, "p");
+  const b = named(e, "bolt11");
+  const d = named(e, "description");
+  if (p.length !== 1 || b.length !== 1 || d.length !== 1 || named(e, "nonce").length !== 0) return no;
   if (p[0]!.length < 2 || b[0]!.length < 2 || d[0]!.length < 2) return no;
-  const copied = oneE(ev);
+  const copied = oneE(e);
   if (copied === undefined) return no;
   const inv = readBolt11(b[0]![1]!);
   if (!inv || inv.amountMsat === undefined) return no;
@@ -184,7 +166,7 @@ export function readZapReceipt(ev: unknown): { ok: true; paid: PaidZap } | { ok:
   }
   if (es !== 1 || ps > 1 || oneE(r) !== copied) return no;
   if (canonicalZapRequest(r) !== desc) return no;
-  if (!signed(ev)) return no;
+  if (!verifyEvent(e)) return no;
   const z = parseZapRequest(r);
   if (!z.ok || p[0]![1] !== z.zap.payee || inv.amountMsat !== z.zap.amountMsat) return no;
   return {
@@ -192,9 +174,9 @@ export function readZapReceipt(ev: unknown): { ok: true; paid: PaidZap } | { ok:
     paid: {
       zap: { id: z.zap.id, createdAt: z.zap.createdAt, signer: z.zap.signer, payee: z.zap.payee, amountMsat: z.zap.amountMsat, tags: z.zap.tags },
       paymentHash: inv.paymentHash,
-      receiptId: ev.id,
-      receiptPubkey: ev.pubkey,
-      receiptCreatedAt: ev.created_at,
+      receiptId: e.id,
+      receiptPubkey: e.pubkey,
+      receiptCreatedAt: e.created_at,
     },
   };
 }

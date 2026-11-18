@@ -49,35 +49,14 @@ const request = (n: number, tags: string[][], amount?: bigint): S.PayoutZap => (
   tags: [["payee", PAYEE], ["e", OF], ...tags],
 });
 /** A payment of `z` with its receipt: id(900 + n), at `at`, payment hash hash(n). */
-const pay = (z: S.PayoutZap, n: number, at: number | bigint, o: Partial<S.PaidZap> = {}): S.PaidZap => ({ ...paidZap(z, at, id(900 + n)), paymentHash: hash(n), ...o });
+const pay = (z: S.PayoutZap, n: number, at: number, o: Partial<S.PaidZap> = {}): S.PaidZap => ({ ...paidZap(z, at, id(900 + n)), paymentHash: hash(n), ...o });
 const view = (vs: readonly S.PayoutVerdict[]) => vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : v.error ? "zap" : null, v.refused.map((r) => r.reason), v.paidMsat]);
 
 describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2, P3R8-PAR-01)", () => {
   const z = request(1, [["settles", id(3), "10"]]);
 
-  it("created_at: a safe integer counts; 2^53 and past — a bigint, or a number JSON.parse rounded — is created-at-range, never compared", () => {
-    const max = Number.MAX_SAFE_INTEGER;
-    expect(view(S.judgePayouts([pay(z, 1, max)], ledger))).toEqual([[id(901), null, [], 10n]]);
-    expect(view(S.judgePayouts([pay(z, 1, BigInt(max))], ledger))).toEqual([[id(901), null, [], 10n]]); // a bigint in range is exact too
-    for (const at of [2 ** 53, 2 ** 53 + 2, 2n ** 53n, 2n ** 53n + 1n, 2n ** 64n, 1.5, -1, -1n, Number.NaN, Number.POSITIVE_INFINITY])
-      expect(view(S.judgePayouts([pay(z, 1, at)], ledger)), String(at)).toEqual([[id(901), "created-at-range", [], 0n]]);
-  });
-
-  it("past 2^53 − 1, two receipts JSON.parse rounds alike are neither ordered nor judged: the earlier in-range payment settles (PAR-01)", () => {
-    // 2^53 + 1 and 2^53 are one number in JS: had they been ordered, receipt id would decide; now neither is judged
-    const range = request(2, [["settles", id(3), "20", id(4)]]);
-    const vs = S.judgePayouts([pay(range, 2, 2n ** 53n + 1n), pay(z, 1, 2 ** 53), pay(z, 3, 100)], ledger);
-    expect(view(vs)).toEqual([
-      [id(903), null, [], 10n], // in range first, in the payment order
-      [id(901), "created-at-range", [], 0n], // then the others by receipt id
-      [id(902), "created-at-range", [], 0n],
-    ]);
-    // an out-of-range receipt blocks nothing: period 4 is still open to a later payment
-    const later = S.judgePayouts([pay(range, 2, 2n ** 53n + 1n), pay(request(4, [["settles", id(4), "10"]]), 4, 7)], ledger);
-    expect(view(later)).toEqual([
-      [id(904), null, [], 10n],
-      [id(902), "created-at-range", [], 0n],
-    ]);
+  it("created_at: up to 2^53 − 1 counts (a receipt past it never reads, P3F12-1: no created-at-range order rule is left)", () => {
+    expect(view(S.judgePayouts([pay(z, 1, Number.MAX_SAFE_INTEGER)], ledger))).toEqual([[id(901), null, [], 10n]]);
   });
 
   it("payment-hash: not 64 lowercase hex — upper case, short, empty, a non-hex letter", () => {
@@ -90,8 +69,7 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
     const cases = [{ receiptPubkey: "ab".repeat(32) }, { receiptPubkey: "" }, { receiptPubkey: LNURL_SERVER.toUpperCase() }] as Partial<S.PaidZap>[];
     cases.forEach((o, i) => expect(view(S.judgePayouts([pay(z, 1, 5, o)], ledger))[0]![1], String(i)).toBe("receipt-signer"));
     for (const p of [undefined, PAYEE, "ab".repeat(32)]) expect(view(S.judgePayouts([pay(z, 1, 5, { zap: { ...z, payee: p }, receiptPubkey: LNURL_SERVER })], ledger))[0]![1], String(p)).toBeNull();
-    // the order of checks: range, then hash, then signer
-    expect(view(S.judgePayouts([pay(z, 1, 2n ** 60n, { paymentHash: "", receiptPubkey: "" })], ledger))[0]![1]).toBe("created-at-range");
+    // the order of checks: hash, then signer
     expect(view(S.judgePayouts([pay(z, 1, 5, { paymentHash: "", receiptPubkey: "" })], ledger))[0]![1]).toBe("payment-hash");
   });
 
@@ -122,10 +100,10 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
     expect(view(S.judgePayouts([dup, first, pay(request(2, [["settles", id(4), "10"]]), 4, 20)], ledger)).at(-1)).toEqual([id(904), null, [], 10n]);
   });
 
-  it("property: no verdict depends on the listed order, out-of-range and duplicate receipts included", () => {
+  it("property: no verdict depends on the listed order, duplicate receipts included", () => {
     const zs = [request(1, [["settles", id(3), "10"]]), request(2, [["settles", id(3), "20", id(4)]]), request(3, [["settles", id(4), "10"]])];
     const arb = fc.array(
-      fc.record({ z: fc.integer({ min: 0, max: 2 }), at: fc.oneof(fc.integer({ min: 0, max: 5 }), fc.constant(2 ** 53), fc.constant(2n ** 53n + 1n)), h: fc.integer({ min: 0, max: 3 }), n: fc.integer({ min: 0, max: 40 }) }),
+      fc.record({ z: fc.integer({ min: 0, max: 2 }), at: fc.oneof(fc.integer({ min: 0, max: 5 }), fc.constant(Number.MAX_SAFE_INTEGER)), h: fc.integer({ min: 0, max: 3 }), n: fc.integer({ min: 0, max: 40 }) }),
       { maxLength: 7 },
     );
     fc.assert(
@@ -153,12 +131,11 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
   it("ln: guests follow the same receipt rule", () => {
     const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: (o, s) => (o === "0f".repeat(32) && s === 0 ? { end: 10, msat: 5n } : undefined) };
     const zz = { ...S.lnGuestPayout("g@ex.com", [{ offer: "0f".repeat(32), start: 0, end: 10, msat: 5n }]), id: id(77), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
-    const vs = S.judgeLnPayouts([pay(zz, 1, 2n ** 53n), pay(zz, 2, 5, { paymentHash: hash(3) }), pay(zz, 3, 6), pay(zz, 4, 1, { receiptPubkey: PAYEE })], "g@ex.com", ln);
+    const vs = S.judgeLnPayouts([pay(zz, 2, 5, { paymentHash: hash(3) }), pay(zz, 3, 6), pay(zz, 4, 1, { receiptPubkey: PAYEE })], "g@ex.com", ln);
     expect(vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : null, v.paidMsat])).toEqual([
       [id(904), "receipt-signer", 0n],
       [id(902), null, 5n],
       [id(903), "receipt-duplicate", 0n],
-      [id(901), "created-at-range", 0n],
     ]);
   });
 });

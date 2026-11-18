@@ -5,7 +5,7 @@
  * @module
  */
 import { MAX_DIGITS, isDecimal, isLowerHexOf, parseBig, parseNumber } from "../bytes.js";
-import { type Rumor, type Tag, createdAtOutOfRange, makeRumor, rumorSize } from "../nostr.js";
+import { MALFORMED, type Rumor, type Tag, createdAtOutOfRange, isCreatedAt, makeRumor, rumorSize } from "../nostr.js";
 import { type ZBit, formatZBit, isLowercaseAscii, isZBit, parseZBit } from "../snp01/index.js";
 import { MAX_AMOUNT_DIGITS, isChainId } from "../types/index.js";
 import { KIND_REPORT } from "./rumors.js";
@@ -368,6 +368,7 @@ export function parseReport(r: { kind: number; tags: Tag[]; created_at?: number 
   const bad = (reason: string): ReportResult => ({ ok: false, reason });
   if (typeof r !== "object" || r === null || r.kind !== KIND_REPORT) return bad("kind");
   if (createdAtOutOfRange(r)) return bad("created-at-range");
+  if (r.created_at !== undefined && !isCreatedAt(r.created_at)) return bad(MALFORMED); // -1, 1.5, NaN: no text read gives it (P3R12-PAR-L02)
   if (scope !== "owner" && scope !== "guest") return bad("scope");
   if (!Array.isArray(r.tags)) return bad("tags");
   const skipped: Tag[] = [];

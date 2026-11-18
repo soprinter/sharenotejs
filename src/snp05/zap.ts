@@ -10,6 +10,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { isLowerHexOf, parsePositiveBig, toHex } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, verifyEvent } from "../nostr.js";
 import { LIGHTNING, MAX_RELAYS, type Pay, validRelays } from "../snp03/index.js";
+import { payoutRead } from "./settles.js";
 
 /** The NIP-57 zap request kind. */
 export const KIND_ZAP_REQUEST = 9734;
@@ -183,7 +184,7 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
       payee: ps[0]![1]!,
       amountMsat,
       relays: rs[0]!.slice(1),
-      tags: e.tags.filter((t) => t[0] !== "p" && t[0] !== "amount" && t[0] !== "relays").map((t) => [...t]),
+      tags: e.tags.filter((t) => t.length > 0 && t[0] !== "p" && t[0] !== "amount" && t[0] !== "relays").map((t) => [...t]), // an empty tag [] names nothing (P3R12-PAR-L01)
       content: e.content,
       createdAt: e.created_at,
     },
@@ -267,7 +268,9 @@ export interface InvoiceFacts {
  * minSendable and maxSendable, its description hash the SHA-256 of the canonical serialization, its network the
  * payer's, and its payment hash (64 lowercase hex) one the payer never paid nor tried — `tried` reports whether the
  * payer's books hold a hash, for any zap request and any outcome (absent: none; one hash is one payment, so the payout
- * is held and retried with a fresh invoice). `undefined` means pay; anything else: the payer MUST NOT pay.
+ * is held and retried with a fresh invoice). `undefined` means pay; anything else: the payer MUST NOT pay. A payout
+ * (SNP-05 §Settling) is checked with {@link checkPayoutInvoice} instead, which also holds a request no reader counts
+ * (`payout-unreadable`, P3R12-UX-L03).
  */
 export function checkInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
   const z = parseZapRequest(zr);
@@ -291,34 +294,39 @@ export function payoutOfferOf(tags: readonly (readonly string[])[]): string | un
 }
 
 /**
- * Whether a reader would read the receipt of payout zap request `zr` (SNP-05 §Settling, P3F11-4): no `lnurl` and no
- * `nonce` tag, exactly one `e` tag — 64 lowercase hex, the offer it pays — and at most one `P` tag of 2 or more
- * elements, 64 hex. {@link PAYOUT_UNREADABLE} otherwise, `undefined` when it reads. It is the payout's rule only:
- * {@link parseZapRequest}, which order and access payments share (SNP-06/07, whose payers may be generic NIP-57
- * wallets writing `lnurl`), never applies it. `payoutZap` and `lnGuestZap` always build a request that passes.
+ * Whether every reader would count payout zap request `zr` (SNP-05 §Settling, P3F11-4, P3F12-3): `zr` read as a payee
+ * counts it ({@link parseZapRequest}, whose refusal it returns as is), then read as a reader reads it,
+ * {@link PAYOUT_UNREADABLE} on any failure — its receipt one a reader reads (no `lnurl` and no `nonce` tag, at most
+ * one `P` tag of 2 or more elements, 64 hex) and the zap level of `judgePayouts` / `judgeLnPayouts` as far as it needs
+ * no ledger ({@link payoutRead}). `undefined` when it reads. It is the payout's rule only: {@link parseZapRequest},
+ * which order and access payments share (SNP-06/07, whose payers may be generic NIP-57 wallets writing `lnurl`), never
+ * applies it. `payoutZap` and `lnGuestPayout` always build a request that passes.
  */
-export function checkPayoutRequest(zr: { readonly tags: readonly (readonly string[])[] }): typeof PAYOUT_UNREADABLE | undefined {
-  if (zr.tags.some((t) => t[0] === "lnurl" || t[0] === "nonce")) return PAYOUT_UNREADABLE;
-  if (payoutOfferOf(zr.tags) === undefined) return PAYOUT_UNREADABLE;
+export function checkPayoutRequest(zr: unknown): ZapRefusal | undefined {
+  return payoutRequest(zr).reason;
+}
+
+function payoutRequest(zr: unknown): { zap: ZapRequest; reason?: undefined } | { reason: ZapRefusal } {
+  const z = parseZapRequest(zr);
+  if (!z.ok) return z;
+  const tags = (zr as NostrEvent).tags;
+  if (tags.some((t) => t[0] === "lnurl" || t[0] === "nonce") || payoutRead(z.zap) !== undefined) return { reason: PAYOUT_UNREADABLE };
   let ps = 0;
-  for (const t of zr.tags) {
+  for (const t of tags) {
     if (t.length < 2 || t[0] !== "P") continue;
-    if (++ps > 1 || !/^[0-9a-fA-F]{64}$/.test(t[1]!)) return PAYOUT_UNREADABLE;
+    if (++ps > 1 || !/^[0-9a-fA-F]{64}$/.test(t[1]!)) return { reason: PAYOUT_UNREADABLE };
   }
-  return undefined;
+  return { zap: z.zap };
 }
 
 /**
- * {@link checkInvoice} for a payout (SNP-05 §Zaps, Paying, and §Settling): the request read as a payee counts it
- * ({@link parseZapRequest}), then one a reader reads the receipt of ({@link checkPayoutRequest},
- * {@link PAYOUT_UNREADABLE}), then every check of {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT
- * pay, and the payout is held.
+ * {@link checkInvoice} for a payout (SNP-05 §Zaps, Paying, and §Settling): a request every reader counts
+ * ({@link checkPayoutRequest}: {@link parseZapRequest}'s refusal, then {@link PAYOUT_UNREADABLE}), then every check of
+ * {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT pay, and the payout is held.
  */
 export function checkPayoutInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
-  const z = parseZapRequest(zr);
-  if (!z.ok) return z.reason;
-  const unreadable = checkPayoutRequest(zr as NostrEvent);
-  if (unreadable !== undefined) return unreadable;
+  const z = payoutRequest(zr);
+  if (z.reason !== undefined) return z.reason;
   return invoiceChecks(zr, z.zap, server, inv, network, tried);
 }
 
@@ -381,7 +389,10 @@ export function isPaymentHash(h: unknown): h is string {
  * one when it does not answer, so a reader learns exactly one server key per announcement version, the one the payer
  * used. `undefined` when the payee has no such announcement or it has no lightning destination. When that
  * destination's server is not zappable, or fails any other check of Paying ({@link checkPayoutInvoice}), the payout
- * is held as well: still owed, paid once the payee publishes a usable one.
+ * is held as well: still owed, paid once the payee publishes a usable one. `pay` is the payee's current valid
+ * version (SNP-03: the newest version at the address, not expired, not withdrawn — snp03 resolves it, and an
+ * announcement snp03 `parsePay` refuses is none), which this function does not check (P3R12-COR-03); an older, expired
+ * or withdrawn one is never paid by, so pass `undefined` and the payout is held.
  */
 export function payoutDestination(payee: string, pay: (Pay & { readonly event: NostrEvent }) | undefined): string | undefined {
   if (!pay || pay.event.pubkey !== payee || pay.d !== LIGHTNING) return undefined;

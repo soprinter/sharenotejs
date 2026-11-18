@@ -88,8 +88,8 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/integration writes (191: auxpow cap, report_split, P3 R1 balances, P3 R2 found reasons and P3 R11 digit bounds and the upper-case found sig included)", () => {
-    expect(P3.cases.length).toBe(191);
+  it("has the cases go-sharenote p3/integration writes (193: auxpow cap, report_split, P3 R1 balances, P3 R2 found reasons, P3 R11 digit bounds, the upper-case found sig and the P3 R12 skipped 41- and 4400-digit balances included)", () => {
+    expect(P3.cases.length).toBe(193);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });

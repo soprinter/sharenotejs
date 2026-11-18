@@ -80,12 +80,18 @@ export const MAX_CREATED_AT = Number.MAX_SAFE_INTEGER;
 export const CREATED_AT_RANGE = "created-at-range" as const;
 
 /**
- * Whether `e` carries a `created_at` past 2^53 − 1 (a number past the safe range, or any integer form above the
- * bound): such an event is refused everywhere (`created-at-range`), and {@link verifyEvent} never accepts it.
+ * Whether `e` carries a `created_at` past 2^53 − 1 (a number past the safe range, `Infinity` — what a literal past
+ * 10^308 becomes — included, or a bigint above the bound): such an event is refused everywhere (`created-at-range`),
+ * and {@link verifyEvent} never accepts it.
  */
 export function createdAtOutOfRange(e: unknown): boolean {
   const c = (e as { created_at?: unknown } | null)?.created_at;
-  return (typeof c === "number" && Number.isInteger(c) && c > MAX_CREATED_AT) || (typeof c === "bigint" && c > BigInt(MAX_CREATED_AT));
+  return (typeof c === "number" && c > MAX_CREATED_AT) || (typeof c === "bigint" && c > BigInt(MAX_CREATED_AT));
+}
+
+/** Whether `c` is a `created_at` SNP-01 reads: a whole number of seconds from 0 to 2^53 − 1. */
+export function isCreatedAt(c: unknown): c is number {
+  return Number.isSafeInteger(c) && (c as number) >= 0;
 }
 
 /**
