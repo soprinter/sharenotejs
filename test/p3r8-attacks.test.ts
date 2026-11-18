@@ -59,18 +59,10 @@ describe("SNP-05: a payment counts only by its one counting zap receipt (P3F8-2,
     expect(view(S.judgePayouts([pay(z, 1, Number.MAX_SAFE_INTEGER)], ledger))).toEqual([[id(901), null, [], 10n]]);
   });
 
-  it("payment-hash: not 64 lowercase hex — upper case, short, empty, a non-hex letter", () => {
-    expect(view(S.judgePayouts([pay(z, 1, 5)], ledger))[0]![1]).toBeNull();
-    for (const h of [hash(1).toUpperCase(), "AB".repeat(32), "ab".repeat(31), "", `${"0".repeat(63)}g`, `${hash(1)}00`])
-      expect(view(S.judgePayouts([pay(z, 1, 5, { paymentHash: h })], ledger))[0]![1], h).toBe("payment-hash");
-  });
-
   it("receipt-signer: the receipt must be signed by a server key the ledger holds — a stranger, an empty key, a case change; the request's p is not judged (P3F10-4)", () => {
     const cases = [{ receiptPubkey: "ab".repeat(32) }, { receiptPubkey: "" }, { receiptPubkey: LNURL_SERVER.toUpperCase() }] as Partial<S.PaidZap>[];
     cases.forEach((o, i) => expect(view(S.judgePayouts([pay(z, 1, 5, o)], ledger))[0]![1], String(i)).toBe("receipt-signer"));
     for (const p of [undefined, PAYEE, "ab".repeat(32)]) expect(view(S.judgePayouts([pay(z, 1, 5, { zap: { ...z, payee: p }, receiptPubkey: LNURL_SERVER })], ledger))[0]![1], String(p)).toBeNull();
-    // the order of checks: hash, then signer
-    expect(view(S.judgePayouts([pay(z, 1, 5, { paymentHash: "", receiptPubkey: "" })], ledger))[0]![1]).toBe("payment-hash");
   });
 
   it("a stranger's earlier receipt for the payment neither counts nor makes the server's own later one a duplicate", () => {

@@ -18,7 +18,6 @@ import {
   withdrawalTemplate,
   withdraws,
   chooseDestination,
-  isGenesisId,
   isLightningDestination,
   nspAddress,
   nspContentTemplate,
@@ -50,9 +49,10 @@ describe("snp03 vectors", () => {
     expect(prov).toMatchObject({ ok: true, value: { d: "main", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
     expect(prov.ok && prov.value.prices).toEqual([{ amount: 1n, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } }]);
     expect(parseNsp(V.nsp)).toMatchObject({ ok: true, value: { d: "main" } });
-    expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
-    expect(parsePay(V.pay_lightning)).toMatchObject({ ok: true, value: { d: "lightning" } });
-    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(address(V[k]), k).toBe(V.addresses[k]);
+    expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
+    expect(V.pay_lightning).toBeUndefined(); // P3F13F-1: one Pay sample, d = lightning
+    expect(V.addresses.pay).toBe(`31726:${V.pay.pubkey}:lightning`);
+    for (const k of ["provider", "nsp", "pay"]) expect(address(V[k]), k).toBe(V.addresses[k]);
     expect(nspAddress(V.nsp.pubkey, "main")).toBe(V.addresses.nsp);
   });
 
@@ -132,7 +132,7 @@ describe("snp03 provider", () => {
     expect(() => nspContentTemplate("m", "[]", NOW)).toThrow(TypeError);
     expect(() => nspContentTemplate("m", '{"groups":7}', NOW)).toThrow(TypeError);
     expect(nspContentTemplate("m", '{"groups":[],"x":1}', NOW).kind).toBe(31725); // an unknown top-level key is ignored
-    expect(() => payTemplate({ d: "lightning", pay: [{ method: "lightning", destination: "nostr+walletconnect://x" }], relays: [] }, NOW)).toThrow(TypeError);
+    expect(() => payTemplate({ pay: [{ method: "lightning", destination: "nostr+walletconnect://x" }], relays: [] }, NOW)).toThrow(TypeError);
     expect(providersFilter("sha256d")).toEqual({ kinds: [31724], "#g": ["sha256d"] });
   });
 });
@@ -145,17 +145,17 @@ describe("snp03 NSP filter", () => {
 });
 
 describe("snp03 pay", () => {
-  const base = [["d", GENESIS], ["pay", "lightning", "alice@ln.example"]];
+  const base = [["d", "lightning"], ["pay", "lightning", "alice@ln.example"]];
   const make = (tags: string[][], content = "") => signEvent({ kind: KIND_PAY, created_at: NOW, tags, content }, sk(SK.ALICE));
 
   it("content is a description, and round-trips", () => {
     const p = parsePay(make(base, "pay me"));
     expect(p).toMatchObject({ ok: true, value: { content: "pay me" } });
     expect(parsePay(make(base))).toMatchObject({ ok: true, value: { content: "" } });
-    const t = payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], content: "tips welcome" }, NOW);
+    const t = payTemplate({ pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], content: "tips welcome" }, NOW);
     expect(t.content).toBe("tips welcome");
     expect(parsePay(signEvent(t, sk(SK.ALICE)))).toMatchObject({ ok: true, value: { content: "tips welcome" } });
-    expect(payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [] }, NOW).content).toBe("");
+    expect(payTemplate({ pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [] }, NOW).content).toBe("");
   });
 
   it("onchain, unknown methods for a chain, LNURL", () => {
@@ -169,7 +169,11 @@ describe("snp03 pay", () => {
 
   it.each([
     ["no d", make(base.slice(1)), "d"],
-    ["d neither a chain nor lightning", make([["d", "main"], base[1]!]), "d"],
+    ["d not lightning", make([["d", "main"], base[1]!]), "d"],
+    ["d a chain's genesis id (P3F13-3)", make([["d", GENESIS], base[1]!]), "d"],
+    ["d Lightning (P3F13-3: byte for byte)", make([["d", "Lightning"], base[1]!]), "d"],
+    ["d empty (P3F13-3)", make([["d", ""], base[1]!]), "d"],
+    ["two d", make([["d", "lightning"], ...base]), "d"],
     ["no pay", make(base.slice(0, 1)), "pay"],
     ["a lightning tag without destination", make([...base, ["pay", "lightning"]]), "pay"],
     ["a wallet connection (a secret)", make([["d", "lightning"], ["pay", "lightning", "nostr+walletconnect://abc?secret=1"]]), "pay"],
@@ -186,8 +190,6 @@ describe("snp03 pay", () => {
   it("lightning destinations", () => {
     expect(isLightningDestination("alice@ln.example")).toBe(true);
     for (const s of ["alice", "alice@", "@ln.example", "Alice@ln.example", "lnurl1", "LnUrl1dp68", "lnbc1..."]) expect(isLightningDestination(s), s).toBe(false);
-    expect(isGenesisId(GENESIS)).toBe(true);
-    expect(isGenesisId("main")).toBe(false);
   });
 
   it("chooses the first supported destination", () => {
@@ -198,25 +200,23 @@ describe("snp03 pay", () => {
     expect(chooseDestination(p.value, ["ecash"])).toBeUndefined();
   });
 
-  it("selects the chain's announcement first, then lightning; only the payee's, newest version", () => {
-    const chain = V.pay as NostrEvent;
-    const ln = V.pay_lightning as NostrEvent;
-    const newer = resign(V.pay, [["d", GENESIS], ["pay", "onchain", "fc1qnew"]], "");
-    const forged = signEvent({ kind: KIND_PAY, created_at: NOW + 99, tags: [["d", GENESIS], ["pay", "onchain", "evil"]], content: "" }, sk(SK.MALLORY));
+  it("selects the lightning announcement only (P3F13-3); only the payee's, newest version", () => {
+    const ln = V.pay as NostrEvent;
+    const chain = resign(V.pay, [["d", GENESIS], ["pay", "lightning", "alice@ln.example"]], ""); // a per-chain Pay: no v1 address
+    const newer = resign(V.pay, [["d", "lightning"], ["pay", "onchain", "fc1qnew"]], "");
+    const forged = signEvent({ kind: KIND_PAY, created_at: NOW + 99, tags: [["d", "lightning"], ["pay", "lightning", "evil@ln.example"]], content: "" }, sk(SK.MALLORY));
     const alice = pk(SK.ALICE);
-    expect(selectPayAnnouncement(alice, [chain, ln], GENESIS)?.event).toBe(chain);
-    expect(selectPayAnnouncement(alice, [ln], GENESIS)?.event).toBe(ln);
     expect(selectPayAnnouncement(alice, [chain, ln])?.event).toBe(ln);
     expect(selectPayAnnouncement(alice, [chain])).toBeUndefined();
-    expect(selectPayAnnouncement(alice, [forged, ln], GENESIS)?.event).toBe(ln);
+    expect(selectPayAnnouncement(alice, [forged, ln])?.event).toBe(ln);
+    expect(selectPayAnnouncement(alice, [forged])).toBeUndefined();
     // same created_at: the lower id is kept (NIP-01 replaceable events)
-    const pick = selectPayAnnouncement(alice, [chain, newer], GENESIS)!;
-    expect(pick.event.id).toBe([chain.id, newer.id].sort()[0]);
+    const pick = selectPayAnnouncement(alice, [ln, newer])!;
+    expect(pick.event.id).toBe([ln.id, newer.id].sort()[0]);
     // an invalid newest version voids its address: no fallback to the older one (R2-A-06)
-    const broken = signEvent({ kind: KIND_PAY, created_at: NOW + 10, tags: [...chain.tags, ["min", "2", "sat"]], content: "" }, sk(SK.ALICE));
-    expect(selectPayAnnouncement(alice, [chain, broken], GENESIS)).toBeUndefined();
-    expect(selectPayAnnouncement(alice, [chain, broken, ln], GENESIS)?.event).toBe(ln);
-    expect(payFilter(alice, GENESIS)).toEqual({ kinds: [31726], authors: [alice], "#d": [GENESIS, "lightning"] });
+    const broken = signEvent({ kind: KIND_PAY, created_at: NOW + 10, tags: [...ln.tags, ["min", "2", "sat"]], content: "" }, sk(SK.ALICE));
+    expect(selectPayAnnouncement(alice, [ln, broken])).toBeUndefined();
+    expect(payFilter(alice)).toEqual({ kinds: [31726], authors: [alice], "#d": ["lightning"] });
   });
 });
 
@@ -237,11 +237,11 @@ describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
       if (!p.ok) throw new Error(c.case);
       expect(minDue(p.value, BigInt(c.payment[0]), c.payment[1]), c.case).toBe(c.expect);
     }
-    expect(minDue({ d: "lightning", pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n, "sat")).toBe("none");
+    expect(minDue({ pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n, "sat")).toBe("none");
   });
 
   it("parses an announcement by its kind", () => {
-    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(parseAnnouncement(V[k]).ok, k).toBe(true);
+    for (const k of ["provider", "nsp", "pay"]) expect(parseAnnouncement(V[k]).ok, k).toBe(true);
     expect(parseAnnouncement({ ...V.pay, kind: 1 })).toEqual({ ok: false, reason: "kind" });
     expect(isVersion(V.pay, V.addresses.pay)).toBe(true);
     expect(isVersion({ ...V.pay, content: "altered" }, V.addresses.pay)).toBe(false);
@@ -255,7 +255,7 @@ describe("snp03 fuzz", () => {
       const e = signEvent({ kind, created_at: NOW, tags, content: "" }, sk(SK.BOB));
       for (const parse of [parseProvider, parseNsp, parsePay]) {
         const r = parse(e);
-        if (r.ok) expect(address(e)).toBe(`${kind}:${e.pubkey}:${r.value.d}`);
+        if (r.ok) expect(address(e)).toBe(`${kind}:${e.pubkey}:${"d" in r.value ? r.value.d : "lightning"}`);
       }
     }), { numRuns: 200 });
   });
@@ -338,7 +338,7 @@ describe("snp03 withdrawal and expiration", () => {
     expect(isLive(e, [], NOW + 999) && !isLive(e, [], NOW + 1000)).toBe(true);
     expect("expiration" in n.value).toBe(false);
     expect(isExpired({}, MAX_EXPIRATION)).toBe(false);
-    expect(() => payTemplate({ d: GENESIS, pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], expiration: MAX_EXPIRATION + 1 }, NOW)).toThrow(TypeError);
+    expect(() => payTemplate({ pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: [], expiration: MAX_EXPIRATION + 1 }, NOW)).toThrow(TypeError);
     const p = parseProvider(V.provider);
     if (!p.ok) throw new Error();
     const { event: _p, ...prov } = p.value;

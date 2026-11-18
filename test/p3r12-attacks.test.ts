@@ -102,7 +102,7 @@ describe("SNP-05 readZapReceipt: a receipt past 2^53 − 1 is receipt-invalid on
         [id(0x901), null, 100n],
       ]);
     }
-    const reasons: S.ReceiptReason[] = ["receipt-invalid", "payment-hash", "receipt-signer", "receipt-duplicate"];
+    const reasons: S.ReceiptReason[] = ["receipt-invalid", "receipt-signer", "receipt-duplicate"];
     expect(reasons).not.toContain("created-at-range");
   });
 });

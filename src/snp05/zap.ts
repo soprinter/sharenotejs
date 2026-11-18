@@ -19,12 +19,18 @@ export const MAX_PAYER_RELAYS = 8;
 /** The most values a zap request's `relays` tag carries: the payee's (at most 8) and the payer's. */
 export const MAX_ZAP_RELAYS = MAX_RELAYS + MAX_PAYER_RELAYS;
 
+/**
+ * The largest zap amount, in msat: ⌊(2^63 − 1) / 10⌋, so a pico amount's digits fit a signed 64-bit integer. It is the
+ * most a `bolt11` a reader reads carries (readBolt11), and the most a zap request may ask (P3F13-1).
+ */
+export const MAX_ZAP_MSAT = 922337203685477580n;
+
 /** Why a zap request is not counted, or an invoice not paid. */
 export type ZapRefusal =
   | "not a validly signed kind:9734"
   | "created-at-range"
   | "not exactly one p, a 64 lowercase hex key"
-  | "not exactly one amount, a positive number of msat"
+  | "not exactly one amount, a positive number of msat at most 922337203685477580"
   | "relays tag missing or out of bounds"
   | "no canonical serialization"
   | "invoice amount is not the zap request's amount"
@@ -160,8 +166,9 @@ export function zapRequestTemplate(z: ZapRequest): EventTemplate {
 
 /**
  * Reads a zap request as a Sharenote payee counts it: a `kind:9734` with a valid id and signature (any key may
- * sign), exactly one `p` (64 lowercase hex), exactly one `amount` (a positive decimal without leading zeros,
- * at most 20 digits: SNP-01 §Decimals), one `relays` tag of 1 to {@link MAX_ZAP_RELAYS} wss values, and a canonical serialization.
+ * sign), exactly one `p` (64 lowercase hex), exactly one `amount` (a positive decimal without leading zeros, at most
+ * {@link MAX_ZAP_MSAT}, the most a `bolt11` a reader reads carries, P3F13-1: a request past it is one whose receipt no
+ * reader reads, so it is never paid nor counted), one `relays` tag of 1 to {@link MAX_ZAP_RELAYS} wss values, and a canonical serialization.
  */
 export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { ok: false; reason: ZapRefusal } {
   const no = (reason: ZapRefusal) => ({ ok: false as const, reason });
@@ -172,7 +179,7 @@ export function parseZapRequest(e: unknown): { ok: true; zap: ZapRequest } | { o
   if (ps.length !== 1 || ps[0]!.length < 2 || !isLowerHexOf(ps[0]![1]!, 32)) return no("not exactly one p, a 64 lowercase hex key");
   const as = named("amount");
   const amountMsat = as.length === 1 ? parsePositiveBig(as[0]![1]) : undefined; // by length before converting (P3F11-1)
-  if (amountMsat === undefined) return no("not exactly one amount, a positive number of msat");
+  if (amountMsat === undefined || amountMsat > MAX_ZAP_MSAT) return no("not exactly one amount, a positive number of msat at most 922337203685477580");
   const rs = named("relays");
   if (rs.length !== 1 || rs[0]!.length < 2 || rs[0]!.length - 1 > MAX_ZAP_RELAYS || !rs[0]!.slice(1).every(isWssUrl)) return no("relays tag missing or out of bounds");
   if (canonicalZapRequest(e) === undefined) return no("no canonical serialization");
@@ -322,7 +329,9 @@ function payoutRequest(zr: unknown): { zap: ZapRequest; reason?: undefined } | {
 /**
  * {@link checkInvoice} for a payout (SNP-05 §Zaps, Paying, and §Settling): a request every reader counts
  * ({@link checkPayoutRequest}: {@link parseZapRequest}'s refusal, then {@link PAYOUT_UNREADABLE}), then every check of
- * {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT pay, and the payout is held.
+ * {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT pay, and the payout is held. A refusal of
+ * {@link checkInvoice}'s checks is a hold at the payee's destination, shown as SNP-08 `no-pay-address`; only
+ * {@link PAYOUT_UNREADABLE} (and {@link parseZapRequest}'s refusals), the payer's own refusal, carries no flag (P3F13-2).
  */
 export function checkPayoutInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
   const z = payoutRequest(zr);
@@ -385,16 +394,18 @@ export function isPaymentHash(h: unknown): h is string {
 
 /**
  * Where a payout to `payee` is paid (SNP-05 §Zaps, Paying, P3F11-5): the first pay destination of method lightning of
- * its lightning Pay announcement version (d = lightning, signed by the payee's key), and only that one — never a later
- * one when it does not answer, so a reader learns exactly one server key per announcement version, the one the payer
- * used. `undefined` when the payee has no such announcement or it has no lightning destination. When that
- * destination's server is not zappable, or fails any other check of Paying ({@link checkPayoutInvoice}), the payout
- * is held as well: still owed, paid once the payee publishes a usable one. `pay` is the payee's current valid
- * version (SNP-03: the newest version at the address, not expired, not withdrawn — snp03 resolves it, and an
- * announcement snp03 `parsePay` refuses is none), which this function does not check (P3R12-COR-03); an older, expired
- * or withdrawn one is never paid by, so pass `undefined` and the payout is held.
+ * its Pay announcement version (signed by the payee's key; its `d` is lightning, the only one snp03 `parsePay` reads,
+ * P3F13-3), and only that one — never a later one when it does not answer, so a reader learns the one server key of
+ * each version it holds, the one the payer used; a reader that never saw a version never learns its key, and counts
+ * no payout paid by it (P3R13-MON-03). `undefined` when the payee has no such announcement or it has no lightning
+ * destination. When that destination's server is not zappable, or its callback or the invoice it answers fails any
+ * other check of Paying ({@link checkPayoutInvoice}), the payout is held as well (SNP-08 `no-pay-address`, P3F13-2):
+ * still owed, paid once the payee publishes a usable one. `pay` is the payee's current valid version, parsed by snp03
+ * `parsePay` (SNP-03: the newest version at the address, not expired, not withdrawn — snp03 resolves it), which this
+ * function does not check (P3R12-COR-03); an older, expired or withdrawn one is never paid by, so pass `undefined` and
+ * the payout is held.
  */
 export function payoutDestination(payee: string, pay: (Pay & { readonly event: NostrEvent }) | undefined): string | undefined {
-  if (!pay || pay.event.pubkey !== payee || pay.d !== LIGHTNING) return undefined;
+  if (!pay || pay.event.pubkey !== payee) return undefined;
   return pay.pay.find((d) => d.method === LIGHTNING)?.destination;
 }

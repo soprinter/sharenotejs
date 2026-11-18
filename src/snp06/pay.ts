@@ -5,7 +5,7 @@
  * @module
  */
 import type { NostrEvent } from "../nostr.js";
-import { LIGHTNING, type Pay, type ProviderAnnouncement, lightningDestination, providerZap } from "../snp03/index.js";
+import { type Pay, type ProviderAnnouncement, lightningDestination, providerZap } from "../snp03/index.js";
 import { type ZapRequest, zapRelays } from "../snp05/zap.js";
 import type { Quote } from "./quote.js";
 
@@ -21,14 +21,14 @@ export interface PayTo {
 /**
  * Where to pay a quote for an order relying on announcement version `ann` (SNP-06 §Pricing, §Paying): the first
  * payment entry of `ann` whose case the customer knows (v1: zap), its receipts to that entry's relays; with none, the
- * first lightning destination of `pay` — the provider key's own `kind:31726` with `d` = lightning, any other ignored —
- * its receipts to that announcement's relays. `undefined` when the provider names nowhere to pay it: it can take only
+ * first lightning destination of `pay` — the provider key's own `kind:31726` (its `d` lightning, the only one
+ * `parsePay` reads, P3F13-3), any other key's ignored — its receipts to that announcement's relays. `undefined` when the provider names nowhere to pay it: it can take only
  * orders with nothing due.
  */
 export function whereToPay(ann: ProviderAnnouncement, pay?: Pay & { readonly event: NostrEvent }): PayTo | undefined {
   const z = providerZap(ann);
   if (z) return { payee: ann.event.pubkey, address: z.address!, relays: [...(z.relays ?? [])], announcement: ann.event.id };
-  if (pay && pay.event.pubkey === ann.event.pubkey && pay.d === LIGHTNING) {
+  if (pay && pay.event.pubkey === ann.event.pubkey) {
     const d = lightningDestination(pay);
     if (d) return { payee: ann.event.pubkey, address: d.destination, relays: [...pay.relays], announcement: pay.event.id };
   }

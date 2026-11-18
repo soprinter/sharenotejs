@@ -15,7 +15,7 @@ const REG = undefined; // each SDK call's default registry: every algorithm this
  * the reference reads a `zap_receipt` from its JSON text (P3R12-ATT-03), never from what JSON.parse made of it. Of a
  * key written twice the last counts, as JSON.parse and the reference's decoder do.
  */
-function receiptTexts(text) {
+export function receiptTexts(text) {
   let i = 0;
   const ws = () => {
     while (i < text.length && " \t\n\r".includes(text[i])) i++;

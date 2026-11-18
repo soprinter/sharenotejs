@@ -6,7 +6,7 @@
  *
  * @module
  */
-import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
+import { isDecimal, parseNumber } from "../bytes.js";
 import { type EventTemplate, type NostrEvent, type Tag, createdAtOutOfRange, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
@@ -83,11 +83,6 @@ export class RelayListError extends TypeError {
 export function checkRelays(relays: readonly string[]): void {
   if (relays.length > MAX_RELAYS) throw new RelayListError(`${relays.length} relay tags, at most ${MAX_RELAYS}`);
   for (const r of relays) if (!isWssUrl(r)) throw new RelayListError(`relay ${JSON.stringify(r)} is not a wss:// URL`);
-}
-
-/** Whether `s` names a chain as a Pay announcement does: its genesis block id, 64 lowercase hex characters. An NSP announcement names chains by registry ChainId instead (`types.isChainId`). */
-export function isGenesisId(s: string): boolean {
-  return isLowerHexOf(s, 32);
 }
 
 /** The longest Lightning address accepted, in bytes. */
@@ -308,10 +303,9 @@ export interface Destination {
   readonly destination: string;
 }
 
-/** The content of a pay announcement. */
+/** The content of a pay announcement: where to pay its author over Lightning, for anything. Its `d` is always
+ * `lightning` (P3F13-3): an announcement with any other `d` is not valid in v1. */
 export interface Pay {
-  /** A chain genesis id, or `lightning`. */
-  readonly d: string;
   /** Destinations, preferred first. */
   readonly pay: readonly Destination[];
   readonly min?: { readonly amount: bigint; readonly unit: string };
@@ -331,7 +325,7 @@ export interface PayAnnouncement extends Pay {
 
 /** The unsigned pay announcement. Throws when the content would not validate. */
 export function payTemplate(p: Pay, createdAt: number): EventTemplate {
-  const tags: Tag[] = [["d", p.d], ...p.pay.map((x) => ["pay", x.method, x.destination])];
+  const tags: Tag[] = [["d", LIGHTNING], ...p.pay.map((x) => ["pay", x.method, x.destination])];
   if (p.min) tags.push(["min", p.min.amount.toString(), p.min.unit]);
   for (const r of p.relays) tags.push(["relay", r]);
   const t = { kind: KIND_PAY, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content ?? "" };
@@ -340,7 +334,8 @@ export function payTemplate(p: Pay, createdAt: number): EventTemplate {
   return t;
 }
 
-/** Validates a signed pay announcement (SNP-03 §Pay). */
+/** Validates a signed pay announcement (SNP-03 §Pay): its `d` exactly `lightning` (P3F13-3), then its pay, min,
+ * relay and expiration rules. */
 export function parsePay(e: unknown): Parsed<PayAnnouncement> {
   if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
@@ -447,7 +442,7 @@ function lnurlHost(u: string): string {
 function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   if (e.kind !== KIND_PAY) return { ok: false, reason: "kind" };
   const d = one(e.tags, "d");
-  if (d === undefined || (d !== LIGHTNING && !isGenesisId(d))) return { ok: false, reason: "d" };
+  if (d !== LIGHTNING) return { ok: false, reason: "d" }; // P3F13-3: the only v1 d, byte for byte
   const exp = announcementExpiration(e);
   if (!exp.ok) return exp;
   const pay: Destination[] = [];
@@ -481,7 +476,7 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
   if (!validRelays(relays)) return { ok: false, reason: "relay" };
-  return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
+  return { ok: true, value: { pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The first lightning destination: where a payer pays by this announcement; `undefined` ⇒ it pays nothing. */
@@ -495,9 +490,9 @@ export function chooseDestination(p: Pay, supported: Iterable<string>): Destinat
   return p.pay.find((x) => s.has(x.method));
 }
 
-/** The query for where to pay `identity` for work on `chain`, and over Lightning (SNP-03 §Pay). */
-export function payFilter(identity: string, chain: string): Filter {
-  return { kinds: [KIND_PAY], authors: [identity], "#d": [chain, LIGHTNING] };
+/** The query for where to pay `identity`: its `lightning` announcement (SNP-03 §Pay, P3F13-3). */
+export function payFilter(identity: string): Filter {
+  return { kinds: [KIND_PAY], authors: [identity], "#d": [LIGHTNING] };
 }
 
 /** What a payer does with a payment to a pay announcement, by its `min` (SNP-03 §Pay): `pay` it, `carry` it over to
@@ -574,18 +569,13 @@ export function currentAnnouncement(events: Iterable<NostrEvent>, addr: string, 
 }
 
 /**
- * Of an identity's pay announcement events, the one a payer uses (SNP-03 §Pay): for work on a chain, that chain's
- * announcement first, then the `lightning` one; for anything not tied to a chain (`chain` undefined), the
- * `lightning` one. Each is the address's {@link currentAnnouncement}: events by another key or forged are no
- * version, and an address whose newest version is invalid has none (no older version stands in).
+ * Of an identity's pay announcement events, the one a payer uses (SNP-03 §Pay): the {@link currentAnnouncement} at
+ * `31726:<identity>:lightning`, the only v1 Pay address (P3F13-3). Events by another key or forged are no version,
+ * and an address whose newest version is invalid has none (no older version stands in).
  */
-export function selectPayAnnouncement(identity: string, events: Iterable<NostrEvent>, chain?: string): PayAnnouncement | undefined {
-  const all = [...events];
-  for (const d of chain !== undefined ? [chain, LIGHTNING] : [LIGHTNING]) {
-    const cur = currentAnnouncement(all, `${KIND_PAY}:${identity}:${d}`);
-    if (cur?.ok) return cur.value as PayAnnouncement;
-  }
-  return undefined;
+export function selectPayAnnouncement(identity: string, events: Iterable<NostrEvent>): PayAnnouncement | undefined {
+  const cur = currentAnnouncement(events, `${KIND_PAY}:${identity}:${LIGHTNING}`);
+  return cur?.ok ? (cur.value as PayAnnouncement) : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------- withdrawal

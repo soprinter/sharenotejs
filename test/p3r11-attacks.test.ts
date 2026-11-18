@@ -84,12 +84,12 @@ describe("SNP-01 §Decimals: one bounded-decimal helper, the length checked befo
     expect(parseJson("[123]")).toEqual([123]);
   });
 
-  it("zap request amount: 20 digits read exactly, 21 and 4400 refused (not exactly one amount)", () => {
+  it("zap request amount: MAX_ZAP_MSAT read exactly; 20 digits, 21 and 4400 refused (not exactly one amount, P3F13-1)", () => {
     const zr = (amount: string) =>
       signEvent({ kind: S.KIND_ZAP_REQUEST, created_at: 1700000000, tags: [["p", PAYEE], ["amount", amount], ["relays", "wss://r.example"]], content: "" }, ISSUER_SK);
-    const r = S.parseZapRequest(zr("9".repeat(20)));
-    expect(r.ok && r.zap.amountMsat).toBe(10n ** 20n - 1n);
-    for (const a of ["1".padEnd(21, "0"), LONG]) expect(S.parseZapRequest(zr(a))).toEqual({ ok: false, reason: "not exactly one amount, a positive number of msat" });
+    const r = S.parseZapRequest(zr(S.MAX_ZAP_MSAT.toString()));
+    expect(r.ok && r.zap.amountMsat).toBe(S.MAX_ZAP_MSAT);
+    for (const a of ["9".repeat(20), "1".padEnd(21, "0"), LONG]) expect(S.parseZapRequest(zr(a))).toEqual({ ok: false, reason: "not exactly one amount, a positive number of msat at most 922337203685477580" });
   });
 
   it("bolt11 amount: 1 to 19 digits without leading zeros, 0 alone allowed; 20 digits or 4400 leading zeros refused", () => {

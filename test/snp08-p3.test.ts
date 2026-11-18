@@ -8,7 +8,7 @@ import { join } from "node:path";
 import fc from "fast-check";
 import { fromHex, toHex } from "../src/bytes.js";
 import { type NostrEvent, signEvent } from "../src/nostr.js";
-import { parseZBit } from "../src/snp01/index.js";
+import { type ZBit, parseZBit } from "../src/snp01/index.js";
 import { defaultChainRegistry } from "../src/types/index.js";
 import {
   type AuxPoW,
@@ -88,8 +88,8 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/integration writes (193: auxpow cap, report_split, P3 R1 balances, P3 R2 found reasons, P3 R11 digit bounds, the upper-case found sig and the P3 R12 skipped 41- and 4400-digit balances included)", () => {
-    expect(P3.cases.length).toBe(193);
+  it("has the cases go-sharenote p3/integration writes (196: auxpow cap, report_split, P3 R1 balances, P3 R2 found reasons, P3 R11 digit bounds, the upper-case found sig, the P3 R12 skipped 41- and 4400-digit balances and the P3 R13 chain-sat unknown-flag skips included)", () => {
+    expect(P3.cases.length).toBe(196);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });
@@ -236,7 +236,7 @@ describe("snp08 reports: scope rules", () => {
     expect(checkReport({ ...base, balances: [bal] })).toBeUndefined();
     expect(checkReport({ ...base, balances: [{ ...bal, offer: "0F".repeat(32) }] })).toMatch(/offer/);
     expect(checkReport({ ...base, balances: [bal, { ...bal, earned: 2n, unpaid: 2n }] })).toMatch(/two balances/);
-    expect(checkReport({ ...base, balances: [{ ...bal, flags: ["held" as never] }] })).toMatch(/flag/);
+    expect(checkReport({ ...base, balances: [{ ...bal, flags: ["held" as never] }] })).toMatch(/a value no reader knows/); // the reader would skip the tag (P3R13-UX-L03)
   });
 
   it("per-worker tags name a worker of this report, once each; reject once per reason; unknown reasons skipped", () => {
@@ -273,7 +273,7 @@ describe("snp08 reports: scope rules", () => {
       expect(one(["found", "dogecoin", H, "stale", bad]), JSON.stringify(bad)).toEqual([{ chain: "dogecoin", hash: H, state: "stale" }]);
     expect(one(["found", "dogecoin", H, "stale", "untracked", "extra"])).toEqual([{ chain: "dogecoin", hash: H, state: "stale", reason: "untracked" }]);
     // a rig never writes a reason that is not a code
-    expect(checkReport({ scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [], found: [{ chain: "dogecoin", hash: H, state: "stale", reason: "Bad Reason" }] } as Report)).toBe("found");
+    expect(checkReport({ scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [], found: [{ chain: "dogecoin", hash: H, state: "stale", reason: "Bad Reason" }] } as Report)).toBe("found: reason");
   });
 
   it("found: a ChainId, 64 hex, distinct; an unknown state skipped, but still distinct", () => {
@@ -313,7 +313,7 @@ describe("snp08 reports: scope rules", () => {
     fc.assert(
       fc.property(fc.array(fc.array(fc.oneof(fc.constantFrom("e", "state", "work", "d", "queue", "rate", "workers", "worker", "since", "shares", "reject", "diff", "balance", "found", "part", "mining", "w1", "1", "0", E, "chain-sat", "dogecoin"), fc.string()), { maxLength: 7 }), { maxLength: 14 }), fc.constantFrom("owner", "guest"), (tags, scope) => {
         const r = parseReport({ kind: 1730, tags }, scope as "owner");
-        if (r.ok) expect(checkReport({ ...r.report, count: r.report.part && r.report.part.n > 1 ? r.report.count : r.report.workers.length })).toBeUndefined();
+        if (r.ok && r.report.skipped?.length === 0 && r.report.state !== undefined) expect(checkReport({ ...r.report, count: r.report.workers.length }), JSON.stringify(tags)).toBeUndefined();
       }),
     );
   });
@@ -322,27 +322,36 @@ describe("snp08 reports: scope rules", () => {
 describe("snp08 reports: building", () => {
   const W = (i: number, extra: object = {}): RigWorker => ({ identity: i % 2 ? C : "", name: `w${i}`, algorithm: i % 3 ? "scrypt-aux" : "sha256d-aux", rate: BigInt(i), lastShare: NOW + i, ...extra });
 
-  it("checkReport refuses what SNP-08 cannot write; numbers must be numbers and amounts bigints", () => {
+  it("checkReport refuses what SNP-08 cannot write: the rumor it writes must read back (P3R13-UX-L03, COR-02)", () => {
     const base: Report = { scope: "owner", e: E, state: "mining", since: 1, work: "usual", queue: 0, rates: [], workers: [] };
     expect(checkReport(base)).toBeUndefined();
-    expect(checkReport({ ...base, d: D })).toBe("d names a running ask");
-    expect(checkReport({ ...base, state: "idle" as "mining" })).toBe("state");
-    expect(checkReport({ ...base, since: 1n as unknown as number })).toBe("state");
-    expect(checkReport({ ...base, queue: 2 ** 53 })).toMatch(/owner/);
-    expect(checkReport({ ...base, rates: [{ algorithm: "scrypt-aux", rate: 5 as unknown as bigint }] })).toBe("rate");
+    // the reader's refusals, from the read-back
+    expect(checkReport({ ...base, d: D })).toBe("d with no ask running");
+    expect(checkReport({ ...base, state: "idle" as "mining" })).toMatch(/a value no reader knows/); // the reader skips it
+    expect(checkReport({ ...base, queue: 2 ** 53 })).toBe("queue");
     expect(checkReport({ ...base, rates: [{ algorithm: "scrypt-aux", rate: 1n }, { algorithm: "scrypt-aux", rate: 2n }] })).toBe("rate");
-    expect(checkReport({ ...base, workers: [W(1), W(1)] })).toMatch(/worker/);
-    expect(checkReport({ ...base, workers: [{ ...W(1), lastShare: -1 }] })).toMatch(/worker/);
-    expect(checkReport({ ...base, workers: [{ ...W(1), rejects: [{ reason: "x", count: 1n as unknown as number }] }] })).toBe("reject");
+    expect(checkReport({ ...base, rates: [{ algorithm: "scrypt-aux", rate: 1.5 as unknown as bigint }] })).toBe("rate");
+    expect(checkReport({ ...base, workers: [W(1), W(1)] })).toBe("two workers of one name");
+    expect(checkReport({ ...base, workers: [{ ...W(1), lastShare: -1 }] })).toBe("worker last share");
     expect(checkReport({ ...base, workers: [{ ...W(1), shares: { accepted: 1, rejected: 2 ** 53, stale: 0 } }] })).toBe("shares");
-    expect(checkReport({ ...base, balances: [{ offer: OF, unit: "lightning-msat", chain: "", earned: 1n, paid: 0n, unpaid: 1n, flags: [] }] })).toMatch(/owner/);
+    // a value written as the same decimal reads back: the rumor is what counts, not the JS type it came from
+    expect(checkReport({ ...base, since: 1n as unknown as number })).toBeUndefined();
+    expect(checkReport({ ...base, workers: [{ ...W(1), rejects: [{ reason: "x", count: 1n as unknown as number }] }] })).toBeUndefined();
+    // what the rumor cannot show
+    expect(checkReport({ ...base, balances: [{ offer: OF, unit: "lightning-msat", chain: "", earned: 1n, paid: 0n, unpaid: 1n, flags: [] }] })).toBe("an owner's report: no balance");
+    expect(checkReport({ ...base, workers: [{ ...W(1), since: -1 }] })).toMatch(/since/);
+    expect(checkReport({ ...base, workers: [{ ...W(1), since: Number.NaN }] })).toMatch(/since/); // never written: refused, not dropped
+    expect(checkReport({ ...base, workers: [W(1), W(2)], count: 1 })).toBe("workers count");
+    // a shape no tag is written from
+    expect(checkReport({ ...base, rates: null as unknown as [] })).toBe("report");
+    expect(checkReport({ ...base, workers: [{ ...W(1), diff: { z: "x" } as unknown as ZBit }] })).toBe("report");
     const g: Report = { scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [] };
     const bal = (b: Partial<Balance>): Report => ({ ...g, balances: [{ offer: OF, unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [], ...b }] });
     expect(checkReport(bal({}))).toBeUndefined();
-    expect(checkReport(bal({ earned: 3 as unknown as bigint }))).toMatch(/balance/);
-    expect(checkReport(bal({ unpaid: 1n }))).toMatch(/balance/);
-    expect(checkReport({ ...g, work: "usual" })).toMatch(/guest/);
-    expect(checkReport({ ...g, workers: Array.from({ length: 257 }, (_, i) => W(i)) })).toMatch(/guest/);
+    expect(checkReport(bal({ unpaid: 1n }))).toBe("balance: unpaid is earned less paid");
+    expect(checkReport(bal({ earned: 10n ** 40n, paid: 0n, unpaid: 10n ** 40n }))).toBe("balance: amounts are numbers of at most 40 digits");
+    expect(checkReport({ ...g, work: "usual" })).toBe("a guest's report: no work, d or queue");
+    expect(checkReport({ ...g, workers: Array.from({ length: 257 }, (_, i) => W(i)) })).toBe("a guest's report lists at most 256 workers");
   });
 
   it("property: reportRumors then parseReport gives the report back, whole or split for size", () => {

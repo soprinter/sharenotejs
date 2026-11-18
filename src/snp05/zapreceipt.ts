@@ -11,16 +11,13 @@ import { bech32Words } from "../bech32.js";
 import { isDecimalN, toHex } from "../bytes.js";
 import { type NostrEvent, isEventShape, readEvent, verifyEvent } from "../nostr.js";
 import type { PaidZap } from "./settles.js";
-import { canonicalZapRequest, parseZapRequest } from "./zap.js";
+import { MAX_ZAP_MSAT, canonicalZapRequest, parseZapRequest } from "./zap.js";
 
 /** The NIP-57 zap receipt kind. */
 export const KIND_ZAP_RECEIPT = 9735;
 
 /** The most characters of a `bolt11` a reader reads (SNP-05 §Settling, Reading the `bolt11`). */
 export const MAX_BOLT11 = 7089;
-
-/** The largest invoice amount a reader reads: ⌊(2^63 − 1) / 10⌋ msat, so a pico amount's digits fit a signed 64-bit integer. */
-export const MAX_ZAP_MSAT = 922337203685477580n;
 
 /**
  * The most digits of a `bolt11` amount (SNP-05, P3F11-1): any longer amount without leading zeros is past

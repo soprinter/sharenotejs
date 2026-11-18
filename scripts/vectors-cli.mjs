@@ -158,7 +158,6 @@ function payOut(ev) {
   return {
     valid: true,
     address: snp03.address(ev),
-    d: x.d,
     pay: x.pay.map((d) => [d.method, d.destination]),
     min: x.min ? [x.min.amount.toString(), x.min.unit] : null,
     relays: [...x.relays],
@@ -186,7 +185,6 @@ function snp03File(v) {
     provider: providerOut(v.provider),
     nsp: nspOut(v.nsp),
     pay: payOut(v.pay),
-    pay_lightning: payOut(v.pay_lightning),
     withdrawal: v.withdrawal.map((c) => ({ case: c.case, ...withdrawalOut(c.announcement, c.deletions, c.now) })),
     expiration_edges: v.expiration_edges.map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
     provider_url: (v.provider_url ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),

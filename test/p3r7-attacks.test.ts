@@ -23,7 +23,7 @@ const OP = id(0xf01);
 // ---------------------------------------------------------------------------------------------- SNP-03 Pay (P3F7-1)
 
 describe("Pay destinations: every element after the method at most 2048 bytes, escapes decoded once (P3F7-1)", () => {
-  const D = "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2";
+  const D = "lightning"; // P3F13-3: the only v1 d
   const pay = (...tags: string[][]) => parsePay(signEvent({ kind: 31726, created_at: NOW, tags: [["d", D], ["pay", "lightning", "alice@ln.example"], ...tags], content: "" }, sk(SK.ALICE)));
 
   it("the bound counts UTF-8 bytes, under any method, before any decoding", () => {

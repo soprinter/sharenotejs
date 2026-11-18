@@ -4,9 +4,9 @@
  *
  * @module
  */
-import { MAX_DIGITS, isDecimal, isLowerHexOf, parseBig, parseNumber } from "../bytes.js";
+import { isDecimal, isLowerHexOf, parseBig, parseNumber } from "../bytes.js";
 import { MALFORMED, type Rumor, type Tag, createdAtOutOfRange, isCreatedAt, makeRumor, rumorSize } from "../nostr.js";
-import { type ZBit, formatZBit, isLowercaseAscii, isZBit, parseZBit } from "../snp01/index.js";
+import { type ZBit, formatZBit, isLowercaseAscii, parseZBit } from "../snp01/index.js";
 import { MAX_AMOUNT_DIGITS, isChainId } from "../types/index.js";
 import { KIND_REPORT } from "./rumors.js";
 
@@ -29,8 +29,11 @@ export type RigState = "mining" | "standby";
 /** A report's `work` (owners only). */
 export type Work = "ask" | "usual";
 /**
- * Why some of a balance is not paid yet (SNP-08 §Amounts): `no-pay-address` — the guest has no usable Pay
- * announcement (SNP-05 §Zaps), its pay waits until it publishes one; `cap-reached` — the current period's cap is
+ * Why some of a balance is not paid yet (SNP-08 §Amounts): `no-pay-address` — every payout SNP-05 §Zaps, Paying holds
+ * at the guest's destination (P3F13-2): no lightning Pay announcement, or its first lightning destination fails a
+ * check of Paying — the server, the callback or the invoice it answers (amount, range, description hash, network, a
+ * payment hash answered again); its pay waits until it publishes a usable one, and only a request the payer refuses
+ * as `payout-unreadable` carries no flag; `cap-reached` — the current period's cap is
  * spent, notes until its end are not paid (SNP-04 §Per note); `below-min` — some unpaid amount is below the guest's
  * Pay min (SNP-03) and carried to a later zap (SNP-05); `period-open` — some unpaid amount is from a period not yet
  * ended, or whose final part is not yet published: it is paid after that part (SNP-05 §Settling) — routine settlement
@@ -155,8 +158,6 @@ export interface Report {
 export type ReportResult = { ok: true; report: Report } | { ok: false; reason: string };
 
 const num = (v: unknown, min = 0): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= MAX;
-/** A decimal a reader reads back (SNP-01 §Decimals, P3F11-1): at least 0 and at most `digits` digits (20 unless named). */
-const nat = (v: unknown, digits = MAX_DIGITS): v is bigint => typeof v === "bigint" && v >= 0n && v < 10n ** BigInt(digits);
 const hex64 = (s: unknown): s is string => typeof s === "string" && isLowerHexOf(s, 32);
 
 /** Whether `s` is a refusal code of the rig: lowercase a-z0-9-, not empty. */
@@ -164,85 +165,54 @@ export function isRejectReason(s: unknown): s is string {
   return typeof s === "string" && /^[a-z0-9-]+$/.test(s);
 }
 
+/** The reader's rule on a balance whose amounts it parsed (at most 40 digits each, not negative) and flags it knows. */
 function checkBalance(b: Balance): string | undefined {
-  if (typeof b !== "object" || b === null) return "balance";
-  if (!hex64(b.offer)) return "balance: the offer is an event id, 64 lowercase hex";
   if (b.unit === "lightning-msat") {
     if (b.chain !== "") return "balance: lightning-msat names no chain";
-  } else if (b.unit === "chain-sat" || b.unit === "chain-msat") {
-    if (!isChainId(b.chain)) return "balance: a chain unit names a ChainId";
-  } else return "balance: unit";
-  if (!nat(b.earned, MAX_AMOUNT_DIGITS) || !nat(b.paid, MAX_AMOUNT_DIGITS) || !nat(b.unpaid, MAX_AMOUNT_DIGITS)) return "balance: amounts are numbers of at most 40 digits";
+  } else if (!isChainId(b.chain)) return "balance: a chain unit names a ChainId";
   if (b.paid + b.unpaid !== b.earned) return "balance: unpaid is earned less paid";
-  if (!Array.isArray(b.flags)) return "balance: flag";
-  const seen = new Set<string>();
-  for (const f of b.flags) {
-    if (!isFlag(f) || seen.has(f)) return "balance: flag";
-    seen.add(f);
-  }
+  if (new Set(b.flags).size !== b.flags.length) return "balance: flag";
   return undefined;
 }
 
+/** Why rumor `r` does not read back by {@link parseReport} for `scope` with nothing skipped, or `undefined`. */
+function readsBack(r: { kind: number; tags: Tag[]; created_at?: number }, scope: Scope): string | undefined {
+  const got = parseReport(r, scope);
+  if (!got.ok) return got.reason;
+  const skipped = got.report.skipped ?? [];
+  return skipped.length > 0 ? `a value no reader knows: ${JSON.stringify(skipped[0])}` : undefined;
+}
+
 /**
- * Why `rp` cannot be written as SNP-08 defines it for its scope, or `undefined` when it can: known state and work,
- * `d` only for a running ask, no work/d/queue for a guest, balances only for a guest (at most 256 workers), names
- * and rates well formed, one rate per algorithm, worker names unique, a balance's unpaid its earned less its paid.
+ * Why `rp` cannot be written as SNP-08 defines it for its scope, or `undefined` when it can (P3R13-UX-L03, COR-02:
+ * one list of bounds, the reader's): what the written rumor cannot show — a workers count below the workers listed;
+ * for a guest no work, d or queue; for an owner no balance; no worker `since` that is not a number of at least 0; no
+ * found reason that is not a code — then the whole report, written as one rumor, must read back by
+ * {@link parseReport} for its scope with nothing skipped (every value one a reader knows: a builder writes only what
+ * every reader reads, so no report a rig writes is one a reader refuses or drops a tag of).
  */
 export function checkReport(rp: Report): string | undefined {
-  if (typeof rp !== "object" || rp === null) return "report";
-  const workers = Array.isArray(rp.workers) ? rp.workers : undefined;
-  const rates = Array.isArray(rp.rates) ? rp.rates : undefined;
-  const balances = rp.balances ?? [];
-  const found = rp.found ?? [];
-  if (!workers || !rates || !Array.isArray(balances) || !Array.isArray(found)) return "report";
-  const count = rp.count ?? workers.length;
-  if (!hex64(rp.e)) return "e";
-  if ((rp.state !== "mining" && rp.state !== "standby") || !num(rp.since)) return "state";
-  if (!num(count) || count < workers.length) return "workers count";
-  if (rp.scope === "owner") {
-    if ((rp.work !== "ask" && rp.work !== "usual") || !num(rp.queue ?? 0) || balances.length > 0) return "an owner's report: work, queue, no balance";
-    if (rp.d !== undefined && rp.d !== "" && (rp.work !== "ask" || !hex64(rp.d))) return "d names a running ask";
-  } else if (rp.scope === "guest") {
-    if (rp.work !== undefined || (rp.d !== undefined && rp.d !== "") || (rp.queue ?? 0) !== 0 || count > MAX_GUEST_WORKERS)
-      return "a guest's report: no work, d or queue; at most 256 workers";
-  } else return "scope";
-  const algs = new Set<string>();
-  for (const r of rates) {
-    if (!algorithmId(r?.algorithm) || r.algorithm === "" || algs.has(r.algorithm) || !nat(r.rate)) return "rate";
-    algs.add(r.algorithm);
-  }
-  const names = new Set<string>();
-  for (const w of workers) {
-    if (typeof w?.name !== "string" || w.name === "" || names.has(w.name) || !algorithmId(w.algorithm) || !nat(w.rate) || !num(w.lastShare) || !num(w.since ?? 0))
-      return `worker ${JSON.stringify(w?.name)}`;
-    names.add(w.name);
-    const reasons = new Set<string>();
-    const rejects = w.rejects ?? [];
-    if (!Array.isArray(rejects)) return "reject";
-    for (const r of rejects) {
-      if (!isRejectReason(r?.reason) || reasons.has(r.reason) || !num(r.count)) return "reject";
-      reasons.add(r.reason);
+  if (typeof rp !== "object" || rp === null || !Array.isArray(rp.workers)) return "report";
+  const count = rp.count ?? rp.workers.length;
+  if (typeof count !== "number" || count < rp.workers.length) return "workers count";
+  if (rp.scope === "guest" && (rp.work !== undefined || (rp.d !== undefined && rp.d !== "") || (rp.queue ?? 0) !== 0)) return "a guest's report: no work, d or queue";
+  if (rp.scope === "owner" && (rp.balances ?? []).length > 0) return "an owner's report: no balance";
+  let tags: Tag[];
+  try {
+    const items: Tag[] = [];
+    for (const w of rp.workers) {
+      if (w?.since !== undefined && !num(w.since)) return `worker ${JSON.stringify(w.name)}: since`; // 0 and NaN are not written
+      items.push(...workerTags(w));
     }
-    const s = w.shares;
-    if (s !== undefined && (typeof s !== "object" || s === null || !num(s.accepted) || !num(s.rejected) || !num(s.stale))) return "shares";
-    if (w.diff !== undefined && (typeof w.diff !== "object" || w.diff === null || !isZBit(w.diff))) return "diff";
+    for (const f of rp.found ?? []) {
+      if (f?.reason !== undefined && !isFoundReason(f.reason)) return "found: reason"; // a reader drops it silently, keeping the state alone
+      items.push(foundTag(f));
+    }
+    tags = [...globalTags(rp, count), ...items];
+  } catch {
+    return "report"; // a shape no tag can be written from (a list that is not one, an object that is no ZBit)
   }
-  const tags = new Set<string>();
-  for (const b of balances) {
-    const why = checkBalance(b);
-    if (why) return why;
-    const k = `${b.offer}\u0000${b.unit}\u0000${b.chain}`;
-    if (tags.has(k)) return "two balances of one offer, unit and chain";
-    tags.add(k);
-  }
-  const blocks = new Set<string>();
-  for (const f of found) {
-    if (!isChainId(f?.chain) || !hex64(f.hash) || !isBlockState(f.state) || (f.reason !== undefined && !isFoundReason(f.reason))) return "found";
-    const k = `${f.chain}\u0000${f.hash}`;
-    if (blocks.has(k)) return "found";
-    blocks.add(k);
-  }
-  return undefined;
+  return readsBack({ kind: KIND_REPORT, tags }, rp.scope);
 }
 
 function globalTags(rp: Report, count: number): Tag[] {
@@ -273,14 +243,20 @@ function workerTags(w: Worker): Tag[] {
  * workers. When one rumor's JSON would exceed `maxBytes` (absent or 0: no limit), the workers and found blocks are
  * spread over several reports with the same `e`, each carrying `["part", i, n]` and the other tags repeated, every tag
  * of a worker in the part of its worker tag; no part exceeds `maxBytes`. Throws a TypeError for a report
- * {@link checkReport} refuses, and a {@link ReportItemSizeError} (`report-item-size`) when one worker or block fits
- * in no part alone, in any position.
+ * {@link checkReport} refuses or for a rumor that does not read back by {@link parseReport} (its `created_at`
+ * included, P3R13-UX-L03), and a {@link ReportItemSizeError} (`report-item-size`) when one worker or block fits in no
+ * part alone, in any position.
  */
 export function reportRumors(rp: Report, rig: string, createdAt: number, maxBytes = 0): Rumor[] {
   const why = checkReport({ ...rp, count: undefined });
   if (why) throw new TypeError(`snp08: malformed report: ${why}`);
   const items: Tag[][] = [...rp.workers.map(workerTags), ...(rp.found ?? []).map((f) => [foundTag(f)])];
   const global = globalTags(rp, rp.workers.length);
+  const readBack = (r: Rumor): Rumor => {
+    const why = readsBack(r, rp.scope); // each part as a reader reads it, created_at included
+    if (why) throw new TypeError(`snp08: malformed report: ${why}`);
+    return r;
+  };
   const build = (group: Tag[][], part: number, parts: number): Rumor => {
     const tags: Tag[] = global.map((t) => [...t]);
     for (const it of group) for (const t of it) tags.push([...t]);
@@ -288,7 +264,7 @@ export function reportRumors(rp: Report, rig: string, createdAt: number, maxByte
     return makeRumor({ kind: KIND_REPORT, created_at: createdAt, tags, content: "" }, rig);
   };
   const whole = build(items, 1, 1);
-  if (maxBytes <= 0 || rumorSize(whole) <= maxBytes) return [whole];
+  if (maxBytes <= 0 || rumorSize(whole) <= maxBytes) return [readBack(whole)];
   // greedy packing; part numbers are written once the count is known (the trial's 99999 is never shorter)
   const fits = (group: Tag[][]) => rumorSize(build(group, 99999, 99999)) <= maxBytes;
   const groups: Tag[][][] = [];
@@ -307,7 +283,7 @@ export function reportRumors(rp: Report, rig: string, createdAt: number, maxByte
   groups.push(cur);
   const out = groups.map((g, i) => build(g, i + 1, groups.length));
   for (const r of out) if (rumorSize(r) > maxBytes) throw new ReportItemSizeError(maxBytes);
-  return out;
+  return out.map(readBack);
 }
 
 /** The stable name of {@link ReportItemSizeError}. */

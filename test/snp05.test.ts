@@ -5,12 +5,18 @@
 import fc from "fast-check";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { fromHex, toHex } from "../src/bytes.js";
-import { type NostrEvent, signEvent } from "../src/nostr.js";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type NostrEvent, readEvent, signEvent } from "../src/nostr.js";
 import { type OfferEvent, contributions, validateOffer } from "../src/snp04/index.js";
 import * as S from "../src/snp05/index.js";
-import { NOW, SK, dueLedger, vector, pk, sk } from "./helpers.js";
+import { FIXTURES, NOW, SK, dueLedger, vector, pk, sk } from "./helpers.js";
+// @ts-expect-error -- a plain .mjs script without types
+import { receiptTexts } from "../scripts/vectors-cli-p3.mjs";
 
 const P = vector("snp05.json");
+// a zap_receipt case's receipt as its text (P3R13-ATT-01): read by the strict SNP-01 reader, as a relay delivers it
+const RECEIPT_TEXTS: (string | undefined)[] = receiptTexts(readFileSync(join(FIXTURES, "snp05.json"), "utf8"));
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const cases = (kind: string): any[] => P.cases.filter((c: { kind: string }) => c.kind === kind);
 const mustOffer = (e: unknown): OfferEvent => {
@@ -236,7 +242,7 @@ describe("snp05 zaps (snp05.json)", () => {
         const e = signEvent(S.zapRequestTemplate({ payee: pk(SK.ALICE), amountMsat: a, relays: ["wss://r.example"], tags: [], content: "", createdAt: NOW }), sk(SK.BOB));
         const r = S.parseZapRequest(e);
         if (a.toString().length <= 20) expect(r.ok && r.zap.amountMsat).toBe(a);
-        else expect(r).toEqual({ ok: false, reason: "not exactly one amount, a positive number of msat" });
+        else expect(r).toEqual({ ok: false, reason: "not exactly one amount, a positive number of msat at most 922337203685477580" });
       }),
       { numRuns: 25 },
     );
@@ -311,7 +317,8 @@ describe("snp05 settles (snp05.json)", () => {
   });
 
   it.each(cases("zap_receipt"))("$case", (c) => {
-    const r = S.readZapReceipt(c.receipt);
+    const t = readEvent(RECEIPT_TEXTS[P.cases.indexOf(c)]!);
+    const r = t.ok ? S.readZapReceipt(t.event) : ({ ok: false, reason: "receipt-invalid" } as const);
     const z = r.ok ? r.paid.zap : undefined;
     const out = r.ok
       ? { paid: { id: z!.id, created_at: z!.createdAt, signer: z!.signer, p: z!.payee, amount: z!.amountMsat.toString(), tags: z!.tags, payment_hash: r.paid.paymentHash, receipt_id: r.paid.receiptId, receipt_pubkey: r.paid.receiptPubkey, receipt_created_at: r.paid.receiptCreatedAt }, error: null }

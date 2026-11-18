@@ -330,8 +330,10 @@ export interface PayoutVerdict {
  * One payment of a payout zap as a reader holds it (SNP-05 §Settling, P3F7-4, P3F8-2): the zap request, and the zap
  * receipt (kind:9735) published for that payment — the receipt whose `description` tag is the zap request — with its
  * id, its signer, its `created_at` and the payment hash of its bolt11, read from the receipt event by
- * {@link readZapReceipt} (P3F9-1), which checks its signature, its one description and its one bolt11 — a `PaidZap`
- * built from the event's fields by hand checks none of this. The receipt's
+ * {@link readZapReceipt} (P3F9-1), which checks its signature, its one description and its one bolt11. The judges
+ * trust a `PaidZap`'s fields as {@link readZapReceipt} reads them (a payment hash of 64 lowercase hex, a `created_at`
+ * at most 2^53 − 1) and check neither: a `PaidZap` built from the event's fields by hand checks none of this
+ * (P3F12F-1, P3R13-AUD-02). The receipt's
  * `created_at` and id place the payment in the judging order ({@link paidBefore}). The payee holds the payments its
  * wallet received, each with the receipt whose bolt11 carries that payment hash; anyone else the receipts it holds, as
  * claims. A payment whose receipt the reader has not seen yet is not judged (P3F7O-2). An issuer judges its own payouts
@@ -356,12 +358,11 @@ export interface PaidZap {
  * Why a zap receipt does not count, in the order checked (SNP-05 §Settling, P3F8-2, P3F9-1); `receipt-invalid` is
  * {@link readZapReceipt}'s only refusal, of an event that does not read as a zap receipt at all.
  */
-export type ReceiptReason = "receipt-invalid" | "payment-hash" | "receipt-signer" | "receipt-duplicate";
+export type ReceiptReason = "receipt-invalid" | "receipt-signer" | "receipt-duplicate";
 
 /**
  * A payment whose zap receipt does not count (SNP-05 §Settling, P3F8-2, P3F9-1): the payment is not judged, settles
- * nothing and blocks nothing. `reason`, checked in this order: `payment-hash` (its bolt11's payment hash not 64 lowercase hex;
- * only a hand-built {@link PaidZap} has one), `receipt-signer` (not signed by a key the ledger's `serverKey` names —
+ * nothing and blocks nothing. `reason`, checked in this order: `receipt-signer` (not signed by a key the ledger's `serverKey` names —
  * the key is the ledger's, learned from the payee's Lightning address, never the zap request's `p`, which its signer
  * chooses: P3F10-4); then a zap request the issuer did not sign is refused at zap level ({@link PayoutSignerError}) and never
  * takes its payment hash's one receipt; then `receipt-duplicate` (another counting receipt of an issuer-signed zap
@@ -385,7 +386,6 @@ interface Readers {
  * issuer did not sign (`receipt-duplicate` is decided over the others).
  */
 function receiptError(pz: PaidZap, l: Readers): ReceiptError | PayoutSignerError | undefined {
-  if (typeof pz.paymentHash !== "string" || !isLowerHexOf(pz.paymentHash, 32)) return new ReceiptError("payment-hash");
   if (!pz.zap || !pz.receiptPubkey || !l.serverKey(pz.receiptPubkey)) return new ReceiptError("receipt-signer");
   if (!pz.zap.signer || pz.zap.signer !== l.issuer()) return new PayoutSignerError();
   return undefined;
@@ -450,7 +450,8 @@ class Settled {
  * ({@link paidBefore}, P3F7-4), never in the order they arrived, and the verdicts come back in that order; a reader
  * that learns a payment or a receipt judges again, so every reader holding the same payments and receipts gives the
  * same verdicts and the same `<paid>`. A payment counts only through its zap receipt (P3F8-2, P3F9-1), read by
- * {@link readZapReceipt} (`created_at` at most 2^53 − 1, P3F12-1): a payment hash (`payment-hash`), signed by a key the ledger's `serverKey` names
+ * {@link readZapReceipt} (`created_at` at most 2^53 − 1, P3F12-1; a payment hash of 64 lowercase hex, P3R13-AUD-02):
+ * signed by a key the ledger's `serverKey` names
  * (`receipt-signer`), its zap request signed by the issuer (else {@link PayoutSignerError},
  * before any receipt competes for its hash), and the first such receipt of its payment hash in (created_at, id)
  * (`receipt-duplicate`); a payment whose receipt does not count is not judged ({@link ReceiptError}).
