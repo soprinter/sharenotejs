@@ -102,6 +102,24 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   text that is no key is refused; `ln:` addresses are ASCII-lowercased; the rig secret rides in `!rig=<secret>`
   (`checkRig`, `rig-auth`), `authorizeError` builds the stratum error; a pot pays over Lightning only in sat or msat
   (`potMsat`, `pays`).
+- P3 R1 snp05: `checkPayout` requires the one `["payee", id]` tag of the ledger's payee (`PayeeError`) and a range
+  only over published final parts (`Ledger.payee`, `Ledger.allFinal`); `planSettles` returns `{ tags, rest }`,
+  folding only a contiguous run; `ln:` guest payouts with `["period", offer, start, end, msat]` tags
+  (`parseLnPeriods`, `lnGuestPayout`, `checkLnGuestPayout`, never a period twice); `Settled.paymentHash` is
+  required (`received` refuses a payment without it). Parity CLI: `check_invoice` fails the file on a non-canonical
+  harness decimal or description hash (PAR-06); `plan_settles` `rest`; `check_payout` `payee` / `not_final`; new
+  kind `ln_payout`.
+- P3 R1 snp03: `usable` names a stable kebab reason code (`UNUSABLE_TEXT`, `group-id-taken` included) and a
+  `detail` (the capability, or the `TypesError` code of a refused fee script); `ASK_TEXT` for `autoAccept`'s codes;
+  an unknown top-level key of NspTerms is ignored and kept in `Nsp.unknowns` (no longer invalid); capability names
+  follow `^snp[0-9]{2}\.[a-z][a-z0-9-]{0,31}$` (`isCapability`) and a required list holds at most 32
+  (`MAX_CAPABILITIES`); an hourly price above 2^64 − 1 msat is unusable (`MAX_HOURLY_PRICE_MSAT`); `minDue` of an
+  amount of 0 is `none`. Parity CLI: `reason` on `nsp_group` and `auto_accept`, `unknowns` on `nsp`.
+- P3 R1 snp04: `checkUsername` names the `why` of `bad-username` (worker, length, forbidden-char, whitespace, key,
+  nip05-domain, scheme, ln-address, nip05-local, rig-name); rig names are 1–64 of ASCII `A-Za-z0-9._-`; key-looking
+  text that is no key is refused; `ln:` addresses are ASCII-lowercased; the rig secret rides in `!rig=<secret>`
+  (`checkRig`, `rig-auth`), `authorizeError` builds the stratum error; a pot pays over Lightning only in sat or msat
+  (`potMsat`, `pays`).
 - P3 R1 snp03: `usable` names a stable kebab reason code (`UNUSABLE_TEXT`, `group-id-taken` included) and a
   `detail` (the capability, or the `TypesError` code of a refused fee script); `ASK_TEXT` for `autoAccept`'s codes;
   an unknown top-level key of NspTerms is ignored and kept in `Nsp.unknowns` (no longer invalid); capability names

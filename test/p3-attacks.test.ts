@@ -305,7 +305,8 @@ describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () 
     await b.receive(c.order, c.now, () => BigInt(c.price));
     return b;
   };
-  const settle = (s: { zap_request: unknown; amount: string; settled_at: number }) => ({
+  const settle = (s: { zap_request: unknown; amount: string; settled_at: number; payment_hash?: string }) => ({
+    paymentHash: s.payment_hash ?? "ab".repeat(32),
     amountMsat: BigInt(s.amount),
     descriptionHash: snp05.descriptionHash(s.zap_request as never) ?? "00".repeat(32),
     settledAt: s.settled_at,

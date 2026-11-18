@@ -32,6 +32,12 @@ function ev(e) {
   return { id: "", pubkey: "", created_at: 0, kind: 0, tags: [], content: "", sig: "", ...e };
 }
 
+/** A harness input number (what an LNURL server or a decoded invoice said): a canonical decimal, else the file fails. */
+function harnessDecimal(name, s) {
+  if (typeof s !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(s)) throw new Error(`${name}: not a canonical decimal: ${JSON.stringify(s)}`);
+  return BigInt(s);
+}
+
 const big = (s) => {
   if (s === undefined || s === null || s === "") return 0n;
   if (!/^-?[0-9]+$/.test(s)) throw new Error(`not a decimal: ${JSON.stringify(s)}`);
@@ -178,9 +184,14 @@ async function outcome(c) {
       return { valid: r.ok, error: r.ok ? null : r.reason };
     }
     case "check_invoice": {
-      if (!bytes.isLowerHexOf(c.invoice.description_hash, 32)) throw new Error("description hash");
-      const server = { minSendable: big(c.server.min_sendable), maxSendable: big(c.server.max_sendable), allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey ?? "" };
-      const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", ...(c.invoice.amount === null || c.invoice.amount === undefined ? {} : { amountMsat: big(c.invoice.amount) }) };
+      // The LNURL-pay server and the invoice are harness inputs, not SDK inputs: their numbers must be canonical
+      // decimals and the description hash 64 lowercase hex, else the harness fails (as in every SDK's CLI).
+      const minSendable = harnessDecimal("min_sendable", c.server.min_sendable);
+      const maxSendable = harnessDecimal("max_sendable", c.server.max_sendable);
+      const server = { minSendable, maxSendable, allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey ?? "" };
+      const amount = c.invoice.amount === null || c.invoice.amount === undefined ? undefined : harnessDecimal("invoice amount", c.invoice.amount);
+      if (!bytes.isLowerHexOf(c.invoice.description_hash, 32)) throw new Error("description_hash: not 64 lowercase hex");
+      const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network ?? "", ...(amount === undefined ? {} : { amountMsat: amount }) };
       const err = snp05.checkInvoice(ev(c.zap_request), server, inv, c.network ?? "");
       return { pay: err === undefined, error: err ?? null };
     }
@@ -199,16 +210,18 @@ async function outcome(c) {
     }
     case "plan_settles": {
       try {
-        const ss = snp05.planSettles((c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })));
-        return { tags: ss.map(snp05.settlesTag) };
+        const p = snp05.planSettles((c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period, msat: big(d.msat) })));
+        return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period) };
       } catch (e) {
-        if (e instanceof snp05.SettlesError) return { tags: null };
+        if (e instanceof snp05.SettlesError) return { tags: null, rest: null };
         throw e;
       }
     }
     case "check_payout": {
       const receipts = c.receipts ?? {};
       const ledger = {
+        payee: () => c.payee ?? "",
+        allFinal: (s) => !(c.not_final ?? []).some((p) => p >= s.from && p <= s.to),
         receipt: (id) => (Object.hasOwn(receipts, id) ? { offer: receipts[id].offer ?? "", pot: Boolean(receipts[id].pot), period: receipts[id].period ?? 0, final: Boolean(receipts[id].final) } : undefined),
         owed: (s) => (s.pot ? big(c.pot_owed) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + big(v) : sum), 0n)),
         paid: (s) => (c.paid ?? []).some((p) => !s.pot && p >= s.from && p <= s.to),
@@ -218,6 +231,16 @@ async function outcome(c) {
         return { ok: true, spans: spans.map((s) => [s.pot, s.from, s.to]) };
       } catch (e) {
         if (e instanceof snp05.SettlesError) return { ok: false, spans: null };
+        throw e;
+      }
+    }
+    case "ln_payout": {
+      const paid = (offer, start) => (c.ln_paid ?? []).some((p) => p.length === 2 && p[0] === offer && String(p[1]) === String(start));
+      try {
+        const ps = snp05.checkLnGuestPayout({ amountMsat: big(c.amount), tags: c.tags ?? [] }, c.guest ?? "", paid);
+        return { ok: true, periods: ps.map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
+      } catch (e) {
+        if (e instanceof snp05.SettlesError) return { ok: false, periods: null };
         throw e;
       }
     }
@@ -272,7 +295,9 @@ async function outcome(c) {
           if (!bytes.isLowerHexOf(s.description_hash, 32)) throw new Error("hash");
           hash = s.description_hash;
         } else hash = snp05.descriptionHash(zr) ?? hash;
-        const r = book.payment(zr, { amountMsat: big(s.amount), descriptionHash: hash, settledAt: s.settled_at ?? 0 }, s.now ?? 0);
+        // the payment hash as the wallet reported it: 32 bytes of hex (either case), else none (the zero hash)
+        const ph = typeof s.payment_hash === "string" && /^(?:[0-9a-fA-F]{2}){32}$/.test(s.payment_hash) ? s.payment_hash.toLowerCase() : "0".repeat(64);
+        const r = book.payment(zr, { paymentHash: ph, amountMsat: big(s.amount), descriptionHash: hash, settledAt: s.settled_at ?? 0 }, s.now ?? 0);
         const m = r.messages[0];
         outcomes.push([r.outcome, m && m.type === "status" ? m.status.state : null]);
       }

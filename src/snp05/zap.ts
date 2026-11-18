@@ -30,7 +30,8 @@ export type ZapRefusal =
   | "amount outside the server's minSendable and maxSendable"
   | "invoice description hash is not the SHA-256 of the canonical serialization"
   | "invoice on another network"
-  | "the LNURL-pay server does not answer allowsNostr with a nostrPubkey";
+  | "the LNURL-pay server does not answer allowsNostr with a nostrPubkey"
+  | "a settled payment without its payment hash";
 
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
@@ -204,8 +205,15 @@ export function checkInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, n
   return undefined;
 }
 
-/** What the payee's own wallet confirms of an incoming payment. */
+/**
+ * What the payee's own wallet confirms of an incoming payment: `paymentHash` settled, for an invoice of `amountMsat`
+ * with `descriptionHash`, at `settledAt`. The payment hash is the payment's identity everywhere: the same hash seen
+ * again — a re-delivered notification, a lookup after a restart — is the same payment and changes nothing; a second
+ * payment is one with another hash, even for the same zap request.
+ */
 export interface Settled {
+  /** 64 lowercase hex, not all zero; anything else is a payment without its hash, which never counts. */
+  readonly paymentHash: string;
   readonly amountMsat: bigint;
   /** 64 lowercase hex. */
   readonly descriptionHash: string;
@@ -214,16 +222,23 @@ export interface Settled {
 }
 
 /**
- * Whether a settled payment counts as received for zap request `zr` (SNP-05 §Zaps, Received): the request validly
+ * Whether a settled payment counts as received for zap request `zr` (SNP-05 §Zaps, Received): a payment hash, the
+ * request validly
  * signed with exactly one amount equal to the invoice's, and the invoice's description hash the SHA-256 of its
  * canonical serialization. Returns the parsed request, or why not.
  */
 export function received(zr: unknown, s: Settled): { ok: true; zap: ZapRequest } | { ok: false; reason: ZapRefusal } {
+  if (!isPaymentHash(s.paymentHash)) return { ok: false, reason: "a settled payment without its payment hash" };
   const z = parseZapRequest(zr);
   if (!z.ok) return z;
   if (s.amountMsat !== z.zap.amountMsat) return { ok: false, reason: "invoice amount is not the zap request's amount" };
   if (descriptionHash(zr as NostrEvent) !== s.descriptionHash) return { ok: false, reason: "invoice description hash is not the SHA-256 of the canonical serialization" };
   return z;
+}
+
+/** Whether `h` is a payment hash a wallet reported: 64 lowercase hex, not all zero (the zero hash is none). */
+export function isPaymentHash(h: unknown): h is string {
+  return typeof h === "string" && /^[0-9a-f]{64}$/.test(h) && /[^0]/.test(h);
 }
 
 /**

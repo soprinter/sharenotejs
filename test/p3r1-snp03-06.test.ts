@@ -178,3 +178,97 @@ describe("snp04 P3 R1: username why, rig names and secrets, pot units", () => {
     expect(snp04.pays({ ...pot("sat"), reward: undefined } as unknown as Parameters<typeof snp04.pays>[0])).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------------------------- SNP-05
+
+describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () => {
+  const id = (n: number) => n.toString(16).padStart(64, "0");
+  const OFFER = "ab".repeat(32);
+  const PAYEE = "cd".repeat(32);
+  // periods 1..5, receipt id(k) the final part of period k unless notFinal lists it
+  const ledger = (o: { paid?: number[]; notFinal?: number[]; payee?: string } = {}): snp05.Ledger => ({
+    payee: () => o.payee ?? PAYEE,
+    allFinal: (s) => !(o.notFinal ?? []).some((p) => p >= s.from && p <= s.to),
+    receipt: (r) => {
+      const k = parseInt(r, 16);
+      return k >= 1 && k <= 5 ? { offer: OFFER, pot: false, period: k, final: true } : undefined;
+    },
+    owed: (s) => BigInt(s.to - s.from + 1) * 10n,
+    paid: (s) => (o.paid ?? []).some((p) => p >= s.from && p <= s.to),
+  });
+  const zap = (tags: string[][], amount: bigint) => ({ amountMsat: amount, tags });
+
+  it("a forged or missing payee tag never pays: another key, two tags, an empty value", () => {
+    const settles = ["settles", id(1), "10"];
+    expect(snp05.checkPayout(zap([["payee", PAYEE], settles], 10n), ledger())).toHaveLength(1);
+    for (const tags of [[settles], [["payee", "ef".repeat(32)], settles], [["payee", PAYEE], ["payee", PAYEE], settles], [["payee", ""], settles], [["payee"], settles]])
+      expect(() => snp05.checkPayout(zap(tags, 10n), ledger()), JSON.stringify(tags)).toThrow(snp05.PayeeError);
+  });
+
+  it("a range only over final parts: one period without its final part refuses the whole range", () => {
+    const range = zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n);
+    expect(snp05.checkPayout(range, ledger())).toEqual([{ offer: OFFER, pot: false, from: 1, to: 3 }]);
+    expect(() => snp05.checkPayout(range, ledger({ notFinal: [2] }))).toThrow(snp05.SettlesError);
+    expect(snp05.checkPayout(range, ledger({ notFinal: [4] }))).toHaveLength(1); // outside the range
+  });
+
+  it("a replayed payout never pays a period twice, inside a range included", () => {
+    const range = zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n);
+    expect(() => snp05.checkPayout(range, ledger({ paid: [3] }))).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkPayout(zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n), ledger({ paid: [2] }))).toThrow(snp05.SettlesError);
+  });
+
+  it("settles: a 5th element is ignored; a 4th that is not an id is not in form", () => {
+    expect(snp05.parseSettles([["settles", id(1), "30", id(3), "junk"]], 30n)).toEqual([{ first: id(1), msat: 30n, last: id(3) }]);
+    for (const last of ["", "x", "AB".repeat(32), `${id(3)}0`]) expect(() => snp05.parseSettles([["settles", id(1), "30", last]], 30n), last).toThrow(snp05.SettlesError);
+  });
+
+  it("planSettles folds only a contiguous run; a gap leaves the rest for a later zap", () => {
+    const owed = (periods: number[]) => periods.map((p) => ({ receipt: id(p + 1), period: p, msat: 1n }));
+    const contiguous = snp05.planSettles(owed(Array.from({ length: 30 }, (_, i) => i)));
+    expect(contiguous.tags).toHaveLength(snp05.MAX_SETTLES);
+    expect(contiguous.tags[0]).toEqual({ first: id(1), msat: 7n, last: id(7) });
+    expect(contiguous.rest).toEqual([]);
+    // a gap after the first period: a run of one is no range, the 24 oldest one tag each, 6 left
+    const gap = snp05.planSettles(owed([0, ...Array.from({ length: 29 }, (_, i) => i + 2)]));
+    expect(gap.tags.every((t) => t.last === undefined)).toBe(true);
+    expect(gap.tags).toHaveLength(snp05.MAX_SETTLES);
+    expect(gap.rest.map((d) => d.period)).toEqual([25, 26, 27, 28, 29, 30]);
+    // the run stops at a gap: the range never spans it
+    const run = snp05.planSettles(owed([0, 1, 2, 4, ...Array.from({ length: 26 }, (_, i) => i + 5)]));
+    expect(run.tags[0]).toEqual({ first: id(1), msat: 3n, last: id(3) });
+    expect(run.tags.slice(1).every((t) => t.last === undefined)).toBe(true);
+    expect(run.rest.length).toBe(30 - 3 - (snp05.MAX_SETTLES - 1));
+  });
+
+  it("ln: payouts — the payee is ln:<guest>, one period tag per (offer, start), never paid twice, no settles beside them", () => {
+    const tags = (ps: snp05.LnPeriod[]) => [["payee", "ln:alice@example.com"], ...ps.map(snp05.lnPeriodTag)];
+    const p1 = { offer: OFFER, start: 0, end: 3600, msat: 5n };
+    const p2 = { offer: OFFER, start: 3600, end: 7200, msat: 7n };
+    const z = snp05.lnGuestPayout("alice@example.com", [p1, p2]);
+    expect(z.amountMsat).toBe(12n);
+    expect(snp05.checkLnGuestPayout(z, "alice@example.com", () => false)).toEqual([p1, p2]);
+    expect(() => snp05.checkLnGuestPayout(z, "alice@example.com", (o, s) => o === OFFER && s === 3600)).toThrow(snp05.SettlesError); // replayed
+    expect(() => snp05.checkLnGuestPayout(z, "bob@example.com", () => false)).toThrow(snp05.PayeeError); // forged payee
+    expect(() => snp05.checkLnGuestPayout({ amountMsat: 10n, tags: tags([p1, { ...p1, msat: 5n }]) }, "alice@example.com", () => false)).toThrow(snp05.SettlesError); // one period twice
+    expect(() => snp05.checkLnGuestPayout({ amountMsat: 5n, tags: [...tags([p1]), ["settles", id(1), "5"]] }, "alice@example.com", () => false)).toThrow(snp05.SettlesError);
+    expect(() => snp05.checkLnGuestPayout({ amountMsat: 0n, tags: tags([{ ...p1, msat: 0n }]) }, "alice@example.com", () => false)).toThrow(snp05.SettlesError); // a zero zap
+  });
+
+  it("ln: period bounds: start < end, both at most 2^53 − 1, canonical decimals", () => {
+    const one = (t: string[], amount = 5n) => () => snp05.parseLnPeriods([t], amount);
+    const max = String(Number.MAX_SAFE_INTEGER);
+    expect(one(["period", OFFER, String(Number.MAX_SAFE_INTEGER - 1), max, "5"])()).toHaveLength(1);
+    for (const t of [
+      ["period", OFFER, max, "9007199254740992", "5"],
+      ["period", OFFER, "10", "10", "5"],
+      ["period", OFFER, "10", "9", "5"],
+      ["period", OFFER, "01", "10", "5"],
+      ["period", OFFER, "0", "10", "05"],
+      ["period", OFFER, "-1", "10", "5"],
+      ["period", OFFER.toUpperCase(), "0", "10", "5"],
+      ["period", OFFER, "0", "10"],
+    ])
+      expect(one(t), JSON.stringify(t)).toThrow(snp05.SettlesError);
+  });
+});
