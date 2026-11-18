@@ -35,13 +35,13 @@ export function adjustmentBytes(b: AdjustmentBody): Uint8Array {
   }
 }
 
-/** Whether seconds = until − prev exactly (as int64, no wrap) and its sign fits reason. */
+/** Whether seconds = until − prev exactly (as int64, no wrap) and its sign fits reason, one of the closed set decrease | transfer. */
 export function deltaFits(until: bigint, prev: bigint, seconds: bigint, reason: string): boolean {
   const d = until - prev;
   if (d > (1n << 63n) - 1n || d < -(1n << 63n) || d !== seconds) return false;
   if (reason === "decrease") return seconds < 0n;
   if (reason === "transfer") return seconds !== 0n;
-  return true;
+  return false; // a reason outside the closed set {decrease, transfer} has no canonical form
 }
 
 /** The unsigned kind:27235 event of an adjustment: u = snp07-adjust:<announcer>, POST, payload = SHA-256 of the body. */

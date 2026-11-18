@@ -657,13 +657,14 @@ function receipt07(j) {
         ),
       ),
       journalSeq: BigInt(j.journal_seq),
+      templateDigest: fromHex(j.template_digest ?? ""),
     }), j.unknown),
     sig: fromHex(j.sig),
   });
 }
 
 const versions07 = (js) =>
-  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), receiptKeys: (v.receipt_keys ?? []).map((k) => fixedHex(k, 32)) }));
+  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), groups: v.groups ?? [], receiptKeys: (v.receipt_keys ?? []).map((k) => fixedHex(k, 32)) }));
 
 function prepaid07(j) {
   return snp07.pb.Prepaid.create({
@@ -725,6 +726,7 @@ function account07(j) {
     carry: BigInt(j.carry),
     zaps: (j.zaps ?? []).map((z) => ({ settledAt: BigInt(z.settled_at), seconds: BigInt(z.seconds) })),
     graceUsed: Object.fromEntries(Object.entries(j.grace_used ?? {}).map(([k, v]) => [k, BigInt(v)])),
+    payments: (j.payments ?? []).map((r) => ({ hash: fixedHex(r.hash, 32), settledAt: BigInt(r.settled_at) })),
   };
 }
 
@@ -736,6 +738,7 @@ function account07Json(a) {
     carry: dec(a.carry),
     zaps: a.zaps.map((z) => ({ settled_at: dec(z.settledAt), seconds: dec(z.seconds) })),
     grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, dec(v)])),
+    payments: (a.payments ?? []).map((r) => ({ hash: toHex(r.hash), settled_at: dec(r.settledAt) })),
   };
 }
 
@@ -751,7 +754,7 @@ function varint(v) {
   return out;
 }
 
-const HELD_NAMES = { 0: "unspecified", 1: "version-superseded", 2: "over-cap", 3: "next-pending", 4: "unmappable" };
+const HELD_NAMES = { 0: "unspecified", 1: "version-superseded", 2: "over-cap", 3: "next-pending", 4: "unmappable", 5: "overpaid" };
 
 const SNP07_SECTIONS = {
   job(i) {
@@ -786,7 +789,7 @@ const SNP07_SECTIONS = {
     }
   },
   decode(i) {
-    const s = new snp07.Stream();
+    const s = new snp07.Stream(i.requested ?? []);
     return i.messages.map((m) => {
       let msg;
       try {
@@ -855,6 +858,8 @@ const SNP07_SECTIONS = {
         return { reaction: snp07.creditReasonReaction(i.reason, true) };
       case "block-reason":
         return { reaction: snp07.blockReasonReaction(i.reason) };
+      case "feature-list": // list: a signed WorkRequest.features
+        return { reaction: snp07.parseFeatureList(i.list ?? []) };
       case "features":
         return { reaction: snp07.parseFeatures(i.code) };
     }
@@ -896,8 +901,10 @@ const SNP07_SECTIONS = {
       announcer: fixedHex(s.announcer ?? "", 32),
       group: s.group ?? "",
       templateId: fromHex(s.template_id),
+      templateDigest: fixedHex(s.template_digest ?? "", 32),
       token: fromHex(s.token),
-      blocks: (s.blocks ?? []).map((b) => ({ chain: b.chain, block: fixedHex(b.block, 32) })),
+      blocks: (s.blocks ?? []).map((b) => ({ chain: b.chain, block: fixedHex(b.block, 32), height: BigInt(b.height ?? 0), reason: b.reason ?? "" })),
+      refusal: s.refusal ?? "",
       sentAt: BigInt(s.sent_at ?? 0),
       answeredAt: BigInt(s.answered_at ?? 0),
     };
@@ -920,20 +927,27 @@ const SNP07_SECTIONS = {
   },
   reports(i) {
     const versions = versions07(i.versions);
+    // the event as SNP-01 §Reading an event reads its JSON text
+    const read = (ev) => {
+      const r = nostr.readEvent(JSON.stringify(ev));
+      if (!r.ok) throw new Error(`report event: ${r.error}`);
+      return { id: "", sig: "", ...r.event };
+    };
     const one = (ev) => {
       try {
-        const r = snp07.verifyBlockReport(ev, versions);
+        const r = snp07.verifyBlockReport(read(ev), versions);
         const o = {
           valid: true,
           claim_backed: true,
           claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
           receipt_digest: toHex(r.receiptDigest),
           author_is_submitter: r.authorIsSubmitter,
+          unknown_version: false,
         };
         return [o, r];
       } catch (e) {
         if (snp07.errName(e) !== "report") throw e;
-        return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null }, undefined];
+        return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) }, undefined];
       }
     };
     if (i.events === undefined || i.events === null) return one(i.event)[0];
@@ -968,7 +982,7 @@ const SNP07_SECTIONS = {
     let acc = account07(i.account);
     return i.steps.map((s) => {
       const p = s.payment;
-      const r = snp07.credit(acc, { hash: fromHex(p.hash), msat: BigInt(p.msat), settledAt: BigInt(p.settled_at), version: p.version }, book, BigInt(s.now), BigInt(s.cap_seconds));
+      const r = snp07.credit(acc, { hash: fixedHex(p.hash, 32), msat: BigInt(p.msat), receivedMsat: BigInt(p.received_msat ?? 0), settledAt: BigInt(p.settled_at), version: p.version }, book, BigInt(s.now), BigInt(s.cap_seconds));
       acc = r.account;
       const h = r.held;
       return {
@@ -977,6 +991,7 @@ const SNP07_SECTIONS = {
         uncredited_msat: dec(r.uncreditedMsat),
         error: snp07.errName(r.error),
         held: h ? { reason: HELD_NAMES[h.reason], msat: dec(h.msat), superseded_by: h.supersededBy ? h.supersededBy.id : null, cap_seconds: dec(h.capSeconds), listed: h.listed, whole: h.whole } : null,
+        excess: r.excess ? { reason: HELD_NAMES[r.excess.reason], msat: dec(r.excess.msat), listed: r.excess.listed } : null,
         account: account07Json(r.account),
       };
     });
@@ -1035,7 +1050,8 @@ const SNP07_SECTIONS = {
     if (!back) throw new Error("refusal did not round-trip");
     const o = { class: snp07.classOf(i.code, md), grpc: r.grpcCode(), downgrade: snp07.downgrade(i.code, i.features ?? []), round_trip: back.code === i.code };
     if (i.method) {
-      const re = snp07.reactionOf(i.method, i.code, md);
+      // own: SubmitBlock's own check's refusal code ("" none), when given
+      const re = i.own !== undefined && i.own !== null ? snp07.submitReactionOf(i.code, md, i.own) : snp07.reactionOf(i.method, i.code, md);
       o.reaction = { class: re.class, resubmit: re.resubmit, retry_after: num(re.retryAfter) };
     }
     return o;

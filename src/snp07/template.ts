@@ -229,8 +229,20 @@ function checkIdToken(m: TemplateMsg): void {
 
 /** Whether a delivery error asks the client to discard the template and reopen the stream. */
 export function reopens(err: unknown): boolean {
-  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain", "stream-chains"].includes(err.code);
+  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain", "stream-chains", "features"].includes(err.code);
 }
+
+/** Bounds a feature's part after "snpNN.". */
+export const MAX_FEATURE_NAME = 32;
+
+/**
+ * Whether `s` is a feature name (SNP-07 §Negotiation): "snp", two digits, ".", then a lowercase ASCII letter and at
+ * most 31 more of [a-z0-9-] — case-sensitive, ASCII only.
+ */
+export function featureName(s: string): boolean {
+  return s.length <= 6 + MAX_FEATURE_NAME && /^snp[0-9]{2}\.[a-z][a-z0-9-]*$/.test(s);
+}
+
 
 /**
  * A client's view of one WorkStream (SNP-07 §Templates, Delivery): the template last written on it and, per chain,
@@ -241,6 +253,27 @@ export function reopens(err: unknown): boolean {
 export class Stream {
   private last: Template | undefined;
   private written: Map<ChainId, AuxCommit> | undefined;
+  private inEffect: string[] = [];
+
+  /**
+   * `requested`: the features the stream's WorkRequest listed, as `parseFeatureList` reads them; absent for a v1
+   * client. The first Full may name only these (Template.features), and only it; the client applies {@link features}.
+   */
+  constructor(private readonly requested: readonly string[] = []) {}
+
+  /** The features in effect on the stream: those the request and the stream's first Full both name; empty before it and for a v1 stream. */
+  features(): string[] {
+    return [...this.inEffect];
+  }
+
+  /** SNP-07 §Negotiation on Template.features: only on the stream's first Full, each a name of the grammar the request listed, none twice. */
+  private checkFeatures(first: boolean, list: readonly string[]): void {
+    if (list.length === 0) return;
+    if (!first) throw new Snp07Error("features", "on a Full that is not the stream's first");
+    list.forEach((f, i) => {
+      if (!featureName(f) || !this.requested.includes(f) || list.slice(0, i).includes(f)) throw new Snp07Error("features", JSON.stringify(f));
+    });
+  }
 
   /** The template last written on the stream, undefined before the first or after one that did not decode. */
   lastTemplate(): Template | undefined {
@@ -286,6 +319,7 @@ export class Stream {
 
   private full(m: TemplateMsg, f: Full): Template {
     const first = this.written === undefined;
+    this.checkFeatures(first, f.features);
     const t = decodeParent(m, f);
     const written: AuxCommit[] = [];
     const seen = new Set<ChainId>();
@@ -305,6 +339,7 @@ export class Stream {
       t.aux.push(a);
     }
     this.remember(written);
+    if (first) this.inEffect = [...t.features];
     return t;
   }
 

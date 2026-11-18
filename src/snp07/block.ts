@@ -113,20 +113,9 @@ export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, r
     r.afterPoW = true;
     return { check: bc, refusal: r };
   };
-  const version = (hdr[0]! | (hdr[1]! << 8) | (hdr[2]! << 16) | (hdr[3]! << 24)) | 0;
-  const time = (hdr[68]! | (hdr[69]! << 8) | (hdr[70]! << 16) | (hdr[71]! << 24)) >>> 0;
-  if (((version ^ t.version) & ~t.versionMask) >>> 0 !== 0) return after("block-malformed", "header version outside version_mask");
-  try {
-    checkTime(t, time);
-  } catch {
-    return after("block-malformed", "header time outside the rolling range");
-  }
-  if (!bytesEqual(hdr.subarray(4, 36), t.prevBlock)) return after("block-malformed", "header prev_block is not the template's");
-  if (m.coinbaseBranch.length > 30) return after("block-malformed", "a branch holds more than 30 hashes");
-  if (m.coinbaseBranch.some((b) => b.length !== 32)) return after("block-malformed", "a branch hash is not 32 bytes");
   const cb = m.coinbase;
-  if (!bytesEqual(branchRoot(sha256d(cb), m.coinbaseBranch, 0), hdr.subarray(36, 68))) return after("block-malformed", "coinbase and branch do not reach the header's merkle root");
-  if (!branchesEqual(m.coinbaseBranch, t.coinbaseBranch) || !coinbaseMatches(t, cb)) return after("coinbase-mismatch", "coinbase differs from the template's");
+  const parent = checkParent(t, hdr, m.coinbaseBranch, cb);
+  if (parent) return after(parent.code, parent.message);
   // Each aux chain.
   let rootOK: boolean;
   try {
@@ -142,6 +131,30 @@ export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, r
     if (!rootOK || !submittedAux(m, auxOf(t, ch.chain)!)) ch.reason = REASON_AUX_ROOT_MISMATCH;
   }
   return { check: bc };
+}
+
+/**
+ * Step 4's parent part (SNP-07 §Blocks): the header's version within version_mask of t's, its time within the rolling
+ * range, its prev_block t's, the coinbase and branch reaching the header's merkle root (block-malformed); the branch
+ * t's and the coinbase t's byte for byte except the aux root and the extra-nonce (coinbase-mismatch). Returns the
+ * refusal code and message, `undefined` when the parent part passes.
+ */
+export function checkParent(t: Template, hdr: Uint8Array, branch: readonly Uint8Array[], cb: Uint8Array): { code: "block-malformed" | "coinbase-mismatch"; message: string } | undefined {
+  const malformed = (message: string) => ({ code: "block-malformed" as const, message });
+  const version = (hdr[0]! | (hdr[1]! << 8) | (hdr[2]! << 16) | (hdr[3]! << 24)) | 0;
+  const time = (hdr[68]! | (hdr[69]! << 8) | (hdr[70]! << 16) | (hdr[71]! << 24)) >>> 0;
+  if (((version ^ t.version) & ~t.versionMask) >>> 0 !== 0) return malformed("header version outside version_mask");
+  try {
+    checkTime(t, time);
+  } catch {
+    return malformed("header time outside the rolling range");
+  }
+  if (!bytesEqual(hdr.subarray(4, 36), t.prevBlock)) return malformed("header prev_block is not the template's");
+  if (branch.length > 30) return malformed("a branch holds more than 30 hashes");
+  if (branch.some((b) => b.length !== 32)) return malformed("a branch hash is not 32 bytes");
+  if (!bytesEqual(branchRoot(sha256d(cb), [...branch], 0), hdr.subarray(36, 68))) return malformed("coinbase and branch do not reach the header's merkle root");
+  if (!branchesEqual(branch, t.coinbaseBranch) || !coinbaseMatches(t, cb)) return { code: "coinbase-mismatch", message: "coinbase differs from the template's" };
+  return undefined;
 }
 
 const branchesEqual = (a: readonly Uint8Array[], b: readonly Uint8Array[]) => a.length === b.length && a.every((x, i) => bytesEqual(x, b[i]!));

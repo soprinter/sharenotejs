@@ -96,19 +96,22 @@ function receipt(j: Any): snp07.SubmitReceipt {
         withUnknown(pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered, tipHeight: BigInt(c.tip_height) }), c.unknown),
       ),
       journalSeq: BigInt(j.journal_seq),
+      templateDigest: fromHex(j.template_digest ?? ""),
     }), j.unknown),
     sig: fromHex(j.sig),
   });
 }
 const versions = (js: Any[]): snp07.AnnouncedVersion[] =>
-  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), receiptKeys: (v.receipt_keys ?? []).map((k: string) => fixedHex(k, 32)) }));
+  (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), groups: v.groups ?? [], receiptKeys: (v.receipt_keys ?? []).map((k: string) => fixedHex(k, 32)) }));
 const submitted = (s: Any): snp07.Submitted => ({
   submitter: fixedHex(s.submitter, 32),
   announcer: fixedHex(s.announcer, 32),
   group: s.group,
   templateId: fromHex(s.template_id),
+  templateDigest: fixedHex(s.template_digest ?? "", 32),
   token: fromHex(s.token),
-  blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32) })),
+  blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32), height: BigInt(b.height ?? 0), reason: b.reason ?? "" })),
+  refusal: s.refusal ?? "",
   sentAt: BigInt(s.sent_at),
   answeredAt: BigInt(s.answered_at),
 });
@@ -117,12 +120,12 @@ function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp0
   try {
     const r = snp07.verifyBlockReport(ev, vs);
     return [
-      { valid: true, claim_backed: true, claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })), receipt_digest: toHex(r.receiptDigest), author_is_submitter: r.authorIsSubmitter },
+      { valid: true, claim_backed: true, claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })), receipt_digest: toHex(r.receiptDigest), author_is_submitter: r.authorIsSubmitter, unknown_version: false },
       r,
     ];
   } catch (e) {
     expect(snp07.errName(e)).toBe("report");
-    return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null }, undefined];
+    return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) }, undefined];
   }
 }
 
@@ -212,7 +215,7 @@ describe("snp07 vectors through the source", () => {
       const back = snp07.parseRefusal(r.statusBytes())!;
       const got: Any = { class: snp07.classOf(c.input.code, c.input.metadata ?? {}), grpc: r.grpcCode(), downgrade: snp07.downgrade(c.input.code, c.input.features ?? []), round_trip: back.code === c.input.code };
       if (c.input.method) {
-        const re = snp07.reactionOf(c.input.method, c.input.code, c.input.metadata ?? {});
+        const re = c.input.own !== undefined ? snp07.submitReactionOf(c.input.code, c.input.metadata ?? {}, c.input.own) : snp07.reactionOf(c.input.method, c.input.code, c.input.metadata ?? {});
         got.reaction = { class: re.class, resubmit: re.resubmit, retry_after: Number(re.retryAfter) };
       }
       expect(got, c.case).toEqual(c.expect);
@@ -221,7 +224,7 @@ describe("snp07 vectors through the source", () => {
 
   it("decode: a stream's messages in order, each resolved or refused as the vector says", () => {
     for (const c of V.decode) {
-      const s = new snp07.Stream();
+      const s = new snp07.Stream(c.input.requested ?? []);
       c.input.messages.forEach((m: string, k: number) => {
         const want = c.expect[k];
         let msg: snp07.TemplateMsg;
@@ -269,7 +272,7 @@ function freshBody(over: Partial<snp07.ReceiptBody> = {}): snp07.ReceiptBody {
   const b = receipt(validReceiptCase.receipt).body!;
   return { ...b, receiptPubkey: schnorr.getPublicKey(RSK), ...over };
 }
-const myKeys = (b: snp07.ReceiptBody): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt: b.receivedAt / 1000n, receiptKeys: [b.receiptPubkey] }];
+const myKeys = (b: snp07.ReceiptBody): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt: b.receivedAt / 1000n, groups: [b.group], receiptKeys: [b.receiptPubkey] }];
 
 // ---------------------------------------------------------------------------------------------- wire, canonical (D7-1)
 
@@ -490,14 +493,17 @@ describe("snp07 bigint precision (no float anywhere)", () => {
     expect(r.seconds * 7n + h.msat * 3600n + r.account.carry).toBe(U64 * 3600n + 3599n);
   });
 
-  it("protojson integers: exact past 2^53 as numbers or strings, exponents only when integral, ranges enforced", () => {
+  it("protojson integers (P3R2-ATT-05): a uint64 is an exact decimal string only, never rounded; a uint32 a number or an exact string", () => {
     const j = (v: string) => `{"receipt":{"body":{"received_at":${v}}}}`;
     const read = (v: string) => (snp07.fromProtoJson(pb.BlockReport.def, j(v)) as Any).receipt.body.receivedAt;
-    expect(read("9007199254740993")).toBe(9007199254740993n);
+    expect(read('"9007199254740993"')).toBe(9007199254740993n);
     expect(read('"18446744073709551615"')).toBe(U64);
-    expect(read("1.8e3")).toBe(1800n);
-    expect(read('"1e2"')).toBe(100n);
-    for (const bad of ["18446744073709551616", "-1", "1.5", '" 1"', '"0x10"', "true"]) expect(() => read(bad), bad).toThrow(snp07.ProtoJsonError);
+    for (const bad of ["9007199254740993", "1800", "1.8e3", '"1e2"', '"18446744073709551616"', '"-1"', '"+5"', '"05"', '"-0"', '" 1"', '"0x10"', "true", "1.5"]) expect(() => read(bad), bad).toThrow(snp07.ProtoJsonError);
+    const j32 = (v: string) => `{"template":{"time":${v}}}`;
+    const time = (v: string) => (snp07.fromProtoJson(pb.BlockReport.def, j32(v)) as Any).template.time;
+    expect(time("4294967295")).toBe(4294967295);
+    expect(time('"4294967295"')).toBe(4294967295);
+    for (const bad of ["4294967296", '"4294967296"', "-1", '"+1"', '"01"', "1e3", "1.0"]) expect(() => time(bad), bad).toThrow(snp07.ProtoJsonError);
   });
 
   it("order fit compares exactly at cap − 60 s with prices past 2^53", () => {
@@ -622,7 +628,7 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
     expect(errOf(() => snp07.signReceipt(freshBody({ receiptPubkey: new Uint8Array(32) }), RSK))).toBe("receipt-shape");
     const b = freshBody({ receivedAt: 1_800_000_000_000n });
     const r = signed(b);
-    const at = (createdAt: bigint): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt, receiptKeys: [b.receiptPubkey] }];
+    const at = (createdAt: bigint): snp07.AnnouncedVersion[] => [{ announcer: b.announcer, service: "nsp1", id: "11".repeat(32), createdAt, groups: [b.group], receiptKeys: [b.receiptPubkey] }];
     expect(errOf(() => snp07.verifyReceipt(r, at(1_800_000_000n)))).toBeNull();
     expect(errOf(() => snp07.verifyReceipt(signed({ ...b, receivedAt: 1_799_999_999_999n }), at(1_800_000_000n)))).toBe("receipt-key");
     expect(errOf(() => snp07.verifyReceipt(r, [{ ...at(0n)[0]!, announcer: new Uint8Array(32) }]))).toBe("receipt-key");
@@ -670,21 +676,25 @@ describe("snp07 block report content: JSON duplicate keys and spellings", () => 
     expect(snp07.verifyBlockReport(resign(ev.content), ks).authorIsSubmitter).toBe(false);
   });
 
-  it("a field named twice — the same spelling, or proto and JSON names — is refused at any depth", () => {
+  it("a field named twice is refused at any depth; a JSON (lowerCamel) name inside the signed receipt makes the content invalid (P3R2-EXT-01)", () => {
     const c = ev.content;
     expect(claimOf(c.replace('{"receipt":', '{"parent":{"chain":"x"},"receipt":'))).toBe("report");
     expect(claimOf(c.replace('"group":"scrypt-regtest"', '"group":"scrypt-regtest","group":"other"'))).toBe("report");
     expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"42","journalSeq":"42"'))).toBe("report");
-    expect(claimOf(c.replace('"instance_id":"nsp1-a"', '"instanceId":"nsp1-a"'))).toBe("withheld"); // the JSON name alone is fine
+    expect(claimOf(c.replace('"instance_id":"nsp1-a"', '"instanceId":"nsp1-a"'))).toBe("report"); // an unknown key in the receipt
   });
 
-  it("unknown fields are discarded; uint64 as a number; URL-safe base64; enum by number", () => {
+  it("outside the receipt unknown keys are ignored; one value form each: uint64 a string, canonical base64, enums by name (P3R2-ATT-05)", () => {
     const c = ev.content;
     expect(claimOf(c.replace('{"receipt":', '{"extra":{"a":[1,{"b":null}]},"receipt":'))).toBe("withheld");
-    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":42'))).toBe("withheld");
-    expect(claimOf(c.replaceAll('"state":"STATE_ACCEPTED"', '"state":2'))).toBe("withheld");
+    expect(claimOf(c.replace('{"receipt":', '{"extra":1.5,"receipt":'))).toBe("report"); // a number not an integer literal, anywhere
+    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":42'))).toBe("report");
+    expect(claimOf(c.replaceAll('"state":"STATE_ACCEPTED"', '"state":2'))).toBe("report");
+    expect(claimOf(c.replaceAll('"state":"STATE_ACCEPTED"', '"state":"STATE_FROM_THE_FUTURE"'))).toBe("report"); // unknown inside the receipt
     const urlSafe = c.replace(/"sig":"([^"]+)"/, (_, s: string) => `"sig":"${s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}"`);
-    expect(claimOf(urlSafe)).toBe("withheld");
+    if (urlSafe !== c) expect(claimOf(urlSafe)).toBe("report");
+    const unpadded = c.replace(/"sig":"([^"]+)"/, (_, s: string) => `"sig":"${s.replace(/=+$/, "")}"`);
+    if (unpadded !== c) expect(claimOf(unpadded)).toBe("report");
     expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"43"'))).toBe("report"); // a signed field altered
     expect(claimOf(`${c} x`)).toBe("report");
     expect(claimOf(c.replace(/"sig":"([^"]+)"/, '"sig":"a+b_"'))).toBe("report"); // mixed base64 alphabets
@@ -816,7 +826,13 @@ describe("snp07 access: properties", () => {
         fc.bigInt({ min: 0n, max: 20_000n }),
         (msat, carry, cap, older, settled) => {
           const e = book.versions[older ? 0 : 1]!;
-          const r = snp07.credit({ creditSeq: 0n, carry, zaps: [{ settledAt: 0n, seconds: 3600n }], graceUsed: {} }, { hash: new Uint8Array(32), msat, settledAt: settled, version: e.id }, book, settled, cap);
+          const acc = { creditSeq: 0n, carry, zaps: [{ settledAt: 0n, seconds: 3600n }], graceUsed: {} };
+          const r = snp07.credit(acc, { hash: new Uint8Array(32), msat, settledAt: settled, version: e.id }, book, settled, cap);
+          if (r.error) {
+            expect(r.account).toBe(acc); // refused (a cap of 0 s: the payment past its own horizon): the account unchanged
+            expect(r.credited).toBe(false);
+            return;
+          }
           if (r.held?.whole && !r.credited && r.account.carry === carry) return; // held whole before any seconds
           const held = r.held ? r.held.msat : 0n;
           expect(r.seconds * e.priceMsat + held * 3600n + r.account.carry).toBe(msat * 3600n + carry);
@@ -855,8 +871,16 @@ describe("snp07 access: properties", () => {
     const v = book.versions[0]!;
     const pay = (msat: bigint) => ({ hash: new Uint8Array(32), msat, settledAt: 200n, version: v.id });
     const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-    const horizon = snp07.credit(acc, pay(50_000n), book, U64 - 10n, 31n * 86400n);
+    const horizon = snp07.credit(acc, pay(50_000n), book, U64 - 10n, U64 - 100n); // settled + cap past 2^64 − 1: inside its horizon
     expect([horizon.credited, snp07.errName(horizon.error), horizon.account]).toEqual([false, "overflow", acc]);
+    // P3R2-MON-03: a version priced above 2^64 − 1 msat is refused, never a carry no Prepaid can encode
+    const pricey = { ...book, versions: book.versions.map((x, i) => (i === 0 ? { ...x, priceMsat: U64 + 1n } : x)) };
+    const huge = snp07.credit(acc, { ...pay(10n ** 19n) }, pricey, 200n, 40n * 86400n);
+    expect([huge.credited, snp07.errName(huge.error), huge.account]).toEqual([false, "overflow", acc]);
+    const most = { ...book, versions: book.versions.map((x, i) => (i === 0 ? { ...x, priceMsat: U64 } : x)) };
+    const atMost = snp07.credit(acc, { ...pay(10n ** 19n) }, most, 200n, 40n * 86400n);
+    expect(atMost.error).toBeUndefined();
+    expect(atMost.account.carry <= U64).toBe(true);
     const seq = snp07.credit({ ...acc, creditSeq: U64 }, pay(50_000n), book, 200n, 31n * 86400n);
     expect([seq.credited, snp07.errName(seq.error), seq.account.creditSeq]).toEqual([false, "overflow", U64]);
     const ok = snp07.credit({ ...acc, creditSeq: U64 - 1n }, pay(50_000n), book, 200n, 31n * 86400n);

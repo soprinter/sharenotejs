@@ -6,7 +6,7 @@
  * @module
  */
 import { type AccountInfo, type CreditEntry, type ErrorInfo, type Status, type SubmitReceipt, State, EventKind, HeldReason, pb } from "./messages.js";
-import { MAX_FEATURES, OMITTED_CODES, OMITTED_REASONS, type Omitted } from "./template.js";
+import { MAX_FEATURES, OMITTED_CODES, OMITTED_REASONS, type Omitted, featureName } from "./template.js";
 import { WireError } from "./wire.js";
 
 /** The google.rpc.ErrorInfo domain of every SNP-07 refusal. */
@@ -211,15 +211,15 @@ export function parseRefusal(st: Status | Uint8Array): Refusal | undefined {
   return r;
 }
 
-/** Bounds a feature's part after "snpNN.". */
-export const MAX_FEATURE_NAME = 32;
-
 /**
- * Whether `s` is a feature name (SNP-07 §Negotiation): "snp", two digits, ".", then a lowercase ASCII letter and at
- * most 31 more of [a-z0-9-] — case-sensitive, ASCII only.
+ * Reads a signed list of feature names (WorkRequest.features, SNP-07 §Negotiation): each element is one name, never
+ * split or trimmed; an element outside the grammar ({@link featureName}) is skipped, a repeat counts once, and only
+ * the first {@link MAX_FEATURES} elements are read (skipped ones count).
  */
-export function featureName(s: string): boolean {
-  return s.length <= 6 + MAX_FEATURE_NAME && /^snp[0-9]{2}\.[a-z][a-z0-9-]*$/.test(s);
+export function parseFeatureList(list: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const f of list.slice(0, MAX_FEATURES)) if (featureName(f) && !out.includes(f)) out.push(f);
+  return out;
 }
 
 /**
@@ -319,7 +319,7 @@ export function creditSourceReaction(c: Pick<CreditEntry, "source">): AccountRea
 
 /** The reaction to a HeldPayment's reason: the v1 values but UNSPECIFIED and the reserved UNMAPPABLE (never sent) are known. */
 export function heldReasonReaction(r: number): AccountReaction {
-  return r === HeldReason.VERSION_SUPERSEDED || r === HeldReason.OVER_CAP || r === HeldReason.NEXT_PENDING ? "accept" : "show-unknown-not-paid";
+  return r === HeldReason.VERSION_SUPERSEDED || r === HeldReason.OVER_CAP || r === HeldReason.NEXT_PENDING || r === HeldReason.OVERPAID ? "accept" : "show-unknown-not-paid";
 }
 
 /** The credit reasons of ManualCredit and AdjustmentCredit a v1 reader knows. */

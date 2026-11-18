@@ -13,7 +13,8 @@ import { type ChainId, type ChainRegistry, blockHash, defaultChainRegistry } fro
 import { headerBits } from "./check.js";
 import { Snp07Error } from "./errors.js";
 import { type BlockReportMsg, type ChainHeader, type ChainResult, type ReceiptBody, type SubmitReceipt, State, pb } from "./messages.js";
-import { fromProtoJson, toProtoJson } from "./protojson.js";
+import { ProtoJsonError, fromProtoJson, toProtoJson } from "./protojson.js";
+import { parentPasses, templateDigest } from "./falserefusal.js";
 import type { Msg } from "./wire.js";
 import { displayHex } from "./template.js";
 import type { ChainBlock } from "./block.js";
@@ -51,8 +52,8 @@ const cmpBytes = (a: Uint8Array, b: Uint8Array) => {
 
 /**
  * A receipt body's canonical encoding: the domain tag, then each field in number order — strings and template_id as
- * u16 length + bytes, keys and digests as 32 bytes, integers as big-endian u64, chains as a u16 count then each
- * chain, sorted by its chain bytes. A body without one (a field of the wrong size or too long, a chain twice)
+ * u16 length + bytes, keys and digests (template_digest included) as 32 bytes, integers as big-endian u64, chains as
+ * a u16 count then each chain, sorted by its chain bytes. A body without one (a field of the wrong size or too long, a chain twice)
  * throws `receipt-shape`.
  *
  * The body never gains a field under the tag: one carrying an unknown field, at any depth, has no v1 encoding and is
@@ -72,7 +73,7 @@ export function receiptBytes(b: ReceiptBody | undefined): Uint8Array {
     if (!Number.isInteger(c.state) || c.state < -0x80000000 || c.state > 0x7fffffff) throw new Snp07Error("receipt-shape");
     parts.push(str(key), fixed(c.block), u64be(c.height), u64be(BigInt.asUintN(64, BigInt(c.state))), str(utf8(c.reason)), u64be(c.delivered ? 1n : 0n), u64be(c.tipHeight));
   });
-  parts.push(u64be(b.journalSeq));
+  parts.push(u64be(b.journalSeq), fixed(b.templateDigest));
   return concatBytes(...parts);
 }
 
@@ -106,14 +107,15 @@ export function signReceipt(body: ReceiptBody, secretKey: Uint8Array, aux?: Uint
 
 /**
  * One kind:31725 version of an NSP's terms as a receipt reader needs it: its author (the announcer), its service
- * (d), its event id, its signed created_at (unix seconds) and every Endpoint.receipt_pubkey it lists. A reader lists
- * the versions it holds, those of ChainInfo with_events, and relays.
+ * (d), its event id, its signed created_at (unix seconds), the ids of its groups and every Endpoint.receipt_pubkey it
+ * lists. A reader lists the versions it holds, those of ChainInfo with_events, and relays.
  */
 export interface AnnouncedVersion {
   readonly announcer: Uint8Array;
   readonly service: string;
   readonly id: string;
   readonly createdAt: bigint;
+  readonly groups: readonly string[];
   readonly receiptKeys: readonly Uint8Array[];
 }
 
@@ -121,30 +123,34 @@ export interface AnnouncedVersion {
 const newer = (a: AnnouncedVersion, b: AnnouncedVersion) => a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.id < b.id);
 
 /**
- * Whether receipt key `k` counts for `announcer` at `receivedAt` (unix ms): for some service of the announcer, the
- * newest of its versions created at or before receivedAt (created_at × 1000 ≤ receivedAt) lists k. A key an
- * announcer dropped in a later version stops counting for receipts dated after that version.
+ * Whether receipt key `k` counts for a receipt of `announcer`'s `group` at `receivedAt` (unix ms): for some service
+ * of the announcer, the newest of its versions created at or before receivedAt (created_at × 1000 ≤ receivedAt) holds
+ * the group and lists k. A key an announcer dropped in a later version stops counting for receipts dated after that
+ * version — whatever its other services list.
  */
-export function receiptKeyListed(versions: readonly AnnouncedVersion[], announcer: Uint8Array, k: Uint8Array, receivedAt: bigint): boolean {
+export function receiptKeyListed(versions: readonly AnnouncedVersion[], announcer: Uint8Array, group: string, k: Uint8Array, receivedAt: bigint): boolean {
   const newest = new Map<string, AnnouncedVersion>();
   for (const v of versions) {
     if (!bytesEqual(v.announcer, announcer) || v.createdAt > receivedAt / 1000n) continue;
     const n = newest.get(v.service);
     if (!n || newer(v, n)) newest.set(v.service, v);
   }
-  for (const v of newest.values()) if (v.receiptKeys.some((rk) => bytesEqual(rk, k))) return true;
+  for (const v of newest.values()) if (v.groups.includes(group) && v.receiptKeys.some((rk) => bytesEqual(rk, k))) return true;
   return false;
 }
 
 /**
- * Checks a receipt is valid: the body has its canonical encoding, the key is listed ({@link receiptKeyListed} —
- * checked first, it costs no signature check) and the signature verifies under receipt_pubkey over the canonical
- * encoding (a strict 64-byte BIP-340 signature). Throws `receipt-shape`, `receipt-key` or `receipt-sig`.
+ * Checks a receipt is valid: its tag `""` or `snp07-receipt-v1` (any other tag is a newer encoding this reader does
+ * not know: `receipt-version`, checked first — neither valid nor forged to this reader), the body has its canonical
+ * encoding, the key is listed ({@link receiptKeyListed} — checked first, it costs no signature check) and the
+ * signature verifies under receipt_pubkey over the canonical encoding (a strict 64-byte BIP-340 signature). Throws
+ * `receipt-version`, `receipt-shape`, `receipt-key` or `receipt-sig`.
  */
 export function verifyReceipt(r: SubmitReceipt, versions: readonly AnnouncedVersion[]): void {
+  if (r.tag !== "" && r.tag !== RECEIPT_TAG) throw new Snp07Error("receipt-version");
   const b = r.body;
   const d = receiptDigest(b);
-  if (!receiptKeyListed(versions, fixed32(b!.announcer), fixed32(b!.receiptPubkey), b!.receivedAt)) throw new Snp07Error("receipt-key");
+  if (!receiptKeyListed(versions, fixed32(b!.announcer), b!.group, fixed32(b!.receiptPubkey), b!.receivedAt)) throw new Snp07Error("receipt-key");
   let ok = false;
   if (r.sig.length === 64 && b!.receiptPubkey.length === 32) {
     try {
@@ -168,26 +174,36 @@ function fixed32(b: Uint8Array): Uint8Array {
 export const RECEIPT_SLACK = 2000n;
 
 /**
- * What a client sent in one SubmitBlock: the client key that signed the call, the announcer (the author of the
- * version the submission names) and the group, the template id and token, every chain the header clears, and when
- * it sent the call and got the answer — unix ms on the NSP's clock (local time + the endpoint's clock offset).
+ * What a client sent in one SubmitBlock and its own check of it ({@link ownCheck}): the client key that signed the
+ * call, the announcer (the author of the version the submission names) and the group, the template id, its digest
+ * ({@link templateDigestOf}) and token, every chain the header clears with its block hash, height and aux reason, the
+ * refusal code its own check gives (`""` none), and when it sent the call and got the answer — unix ms on the NSP's
+ * clock (local time + the endpoint's clock offset).
  */
 export interface Submitted {
   readonly submitter: Uint8Array;
   readonly announcer: Uint8Array;
   readonly group: string;
   readonly templateId: Uint8Array;
+  readonly templateDigest: Uint8Array;
   readonly token: Uint8Array;
-  readonly blocks: readonly Pick<ChainBlock, "chain" | "block">[];
+  readonly blocks: readonly Pick<ChainBlock, "chain" | "block" | "height" | "reason">[];
+  readonly refusal: string;
   readonly sentAt: bigint;
   readonly answeredAt: bigint;
 }
 
 /**
  * Checks a receipt counts for a submission: its submitter is the client key that sent it, announcer and group are
- * the submission's, template_id and token_digest match it, its chains are exactly the chains the header clears, each
- * with its block hash, and received_at lies in [sentAt − 2 s, answeredAt + 2 s]. Throws `receipt-other` or
+ * the submission's, template_id, template_digest and token_digest match it, its chains are exactly the chains the
+ * header clears, each with its block hash and the template's height for that chain and a tip_height of at least
+ * that height − 1, and received_at lies in [sentAt − 2 s, answeredAt + 2 s]. Throws `receipt-other` or
  * `receipt-time` (a receipt for another submission counts as missing).
+ *
+ * Last, the signed reasons against the client's own check: a chain answered with a refusal reason (block-malformed,
+ * coinbase-mismatch, aux-root-mismatch) the client's check does not give is a false refusal — `false-refusal`: the
+ * receipt names the submission and is evidence (it backs a false-refusal claim), but the submission is unanswered
+ * (the resubmit rule).
  */
 export function receiptNames(r: SubmitReceipt, s: Submitted): void {
   const b = r.body;
@@ -197,20 +213,24 @@ export function receiptNames(r: SubmitReceipt, s: Submitted): void {
     !bytesEqual(b.announcer, s.announcer) ||
     b.group !== s.group ||
     !bytesEqual(b.templateId, s.templateId) ||
+    !bytesEqual(b.templateDigest, s.templateDigest) ||
     !bytesEqual(b.tokenDigest, sha256Bytes(s.token)) ||
     b.chains.length !== s.blocks.length
   )
     throw new Snp07Error("receipt-other");
-  const want = new Map<string, Uint8Array>();
-  for (const w of s.blocks) want.set(w.chain, w.block);
+  const want = new Map<string, Submitted["blocks"][number]>();
+  for (const w of s.blocks) want.set(w.chain, w);
+  let falseRefusal = false;
   for (const c of b.chains) {
-    const blk = want.get(c.chain);
-    if (!blk || !bytesEqual(c.block, blk)) throw new Snp07Error("receipt-other");
+    const w = want.get(c.chain);
+    if (!w || !bytesEqual(c.block, w.block) || c.height !== w.height || (w.height > 0n && c.tipHeight < w.height - 1n)) throw new Snp07Error("receipt-other");
     want.delete(c.chain);
+    if (refusalReason(c.reason) && c.reason !== s.refusal && c.reason !== w.reason) falseRefusal = true;
   }
   const lo = s.sentAt > RECEIPT_SLACK ? s.sentAt - RECEIPT_SLACK : 0n;
   const hi = s.answeredAt + RECEIPT_SLACK > U64 ? U64 : s.answeredAt + RECEIPT_SLACK;
   if (b.receivedAt < lo || b.receivedAt > hi) throw new Snp07Error("receipt-time");
+  if (falseRefusal) throw new Snp07Error("false-refusal");
 }
 
 /** Whether a SubmitBlock answer settles the submission for the resubmit rule: its receipt present, valid, naming it. */
@@ -227,7 +247,8 @@ export const KIND_BLOCK_REPORT = 1736;
 /** Bounds a block report's content, in bytes, checked before it is parsed. */
 export const MAX_REPORT_CONTENT = 1 << 20;
 /** The claims of a block report. */
-export type Claim = "withheld" | "late";
+export type Claim = "withheld" | "late" | "false-refusal";
+const knownClaim = (c: unknown): c is Claim => c === "withheld" || c === "late" || c === "false-refusal";
 
 /** One chain a block report accuses: its block (raw byte order) and the claim. */
 export interface ReportClaim {
@@ -236,7 +257,10 @@ export interface ReportClaim {
   readonly claim: Claim;
 }
 
-/** A block report the receipt does not back (a `report` error): a refused chain, withheld never delivered, late not at the tip. */
+/**
+ * A block report the receipt does not back (a `report` error): withheld or late on a refused chain, late not at the
+ * tip, a false-refusal claim on a chain not refused or whose refusal the report's evidence reproduces.
+ */
 export class ReportClaimError extends Snp07Error {
   constructor(detail: string) {
     super("report", `the receipt does not back the claim: ${detail}`);
@@ -246,9 +270,11 @@ export class ReportClaimError extends Snp07Error {
 
 /**
  * The unsigned kind:1736 block report for a receipt: tags p = the announcer, one x per chain of the receipt (its
- * block hash in display order) and one claim per accused chain (["claim", chain, withheld|late], sorted by chain);
- * content the BlockReport in compact protojson with the proto field names — the submitted parent header and each aux
- * chain's header and AuxPoW proof. The miner signs it — with the submitter key for the report to name the miner.
+ * block hash in display order) and one claim per accused chain (["claim", chain, withheld|late|false-refusal], sorted
+ * by chain); content the BlockReport in compact protojson with the proto field names — the submitted parent header
+ * and each aux chain's header and AuxPoW proof. The miner signs it — with the submitter key for the report to name
+ * the miner. A false-refusal claim on a parent refusal also needs the template's parent part and the submitted
+ * coinbase: {@link newBlockReportOf}.
  */
 export function newBlockReport(
   receipt: SubmitReceipt,
@@ -257,9 +283,18 @@ export function newBlockReport(
   claims: Readonly<Record<ChainId, Claim>> | ReadonlyMap<ChainId, Claim>,
   createdAt: number,
 ): EventTemplate {
+  return newBlockReportOf(pb.BlockReport.create({ receipt, parent, aux: [...aux] }), claims, createdAt);
+}
+
+/**
+ * {@link newBlockReport} over a whole BlockReport content: with `template` (`templateParentOf`) and the submitted
+ * parent `coinbase` set for a false-refusal claim on a block-malformed or coinbase-mismatch refusal.
+ */
+export function newBlockReportOf(rep: BlockReportMsg, claims: Readonly<Record<ChainId, Claim>> | ReadonlyMap<ChainId, Claim>, createdAt: number): EventTemplate {
   const entries = claims instanceof Map ? [...claims.entries()] : Object.entries(claims as Record<string, Claim>);
   if (entries.length === 0) throw new Snp07Error("report", "no claim");
-  const content = toProtoJson(pb.BlockReport.def, pb.BlockReport.create({ receipt, parent, aux: [...aux] }) as unknown as Msg);
+  const receipt = rep.receipt ?? pb.SubmitReceipt.create();
+  const content = toProtoJson(pb.BlockReport.def, rep as unknown as Msg);
   const b = receipt.body;
   const tags: string[][] = [["p", toHex(b?.announcer ?? new Uint8Array())]];
   const inReceipt = new Set<string>();
@@ -270,7 +305,7 @@ export function newBlockReport(
   }
   entries.sort(([a], [z]) => cmpBytes(utf8(a), utf8(z)));
   for (const [chain, claim] of entries) {
-    if (!inReceipt.has(chain) || (claim !== "withheld" && claim !== "late")) throw new Snp07Error("report", `claim ${JSON.stringify(claim)} on ${chain}`);
+    if (!inReceipt.has(chain) || !knownClaim(claim)) throw new Snp07Error("report", `claim ${JSON.stringify(claim)} on ${chain}`);
     tags.push(["claim", chain, claim]);
   }
   return { kind: KIND_BLOCK_REPORT, created_at: createdAt, tags, content };
@@ -288,17 +323,89 @@ export interface VerifiedReport {
   readonly authorIsSubmitter: boolean;
 }
 
-/** Whether a ChainResult reason is a refusal of the submission itself: the receipt backs no claim on that chain. */
-const refusalReason = (r: string) => r === "block-malformed" || r === "coinbase-mismatch" || r === "aux-root-mismatch";
+/**
+ * Whether a ChainResult reason is a refusal of the submission itself — block-malformed, coinbase-mismatch (the parent
+ * part), aux-root-mismatch (one aux chain): the NSP's check found the block not submittable.
+ */
+export function refusalReason(r: string): boolean {
+  return r === "block-malformed" || r === "coinbase-mismatch" || r === "aux-root-mismatch";
+}
 
 /**
- * Whether the receipt's answer for one chain backs a claim: never a refused chain; withheld only on a chain answered
- * delivered or STATE_ACCEPTED; late only on a block at the NSP's tip + 1 when the request arrived.
+ * Whether the receipt's answer for one chain backs a claim: withheld on any chain not answered with a refusal
+ * (pending, delivered or accepted alike: the reader shows the receipt's own answer); late only on a chain not refused
+ * whose block was at the NSP's tip + 1 when the request arrived; false-refusal only on a refused chain, whose
+ * disproof is checked apart ({@link falseRefusalBacked}).
  */
 function backs(c: ChainResult, claim: Claim): boolean {
-  if (refusalReason(c.reason)) return false;
-  if (claim === "withheld") return c.delivered || c.state === State.ACCEPTED;
-  return c.height === c.tipHeight + 1n;
+  const refused = refusalReason(c.reason);
+  if (claim === "withheld") return !refused;
+  if (claim === "late") return !refused && c.height === c.tipHeight + 1n;
+  return refused;
+}
+
+/**
+ * Whether a report disproves the refusal its receipt signed for chain `c`: for aux-root-mismatch, the chain's AuxPoW
+ * (checked with the headers) links the aux block to the report's parent header, so the aux root was committed — true
+ * here, the link is checked later; for a parent refusal (block-malformed, coinbase-mismatch), the report's template
+ * hashes to the receipt's template_digest and step 4's parent part re-run on it, the parent header and the submitted
+ * coinbase passes.
+ */
+function falseRefusalBacked(rep: BlockReportMsg, c: ChainResult): boolean {
+  if (c.reason === "aux-root-mismatch") return c.chain !== (rep.parent?.chain ?? "");
+  let d: Uint8Array;
+  try {
+    d = templateDigest(rep.template);
+  } catch {
+    return false;
+  }
+  const hdr = rep.parent?.header ?? new Uint8Array();
+  if (!bytesEqual(d, rep.receipt?.body?.templateDigest ?? new Uint8Array()) || hdr.length !== 80) return false;
+  try {
+    return parentPasses(rep.template!, hdr, rep.coinbase);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads a block report's content the one way every SDK reads it: SNP-01 §Reading JSON (strict JSON, each key once
+ * and compared exactly, nesting at most 64, every number an integer literal) and SNP-03 §Encoding's protojson form
+ * (proto field names only, integers canonical, bytes canonical padded standard base64, enums by name). A key or enum
+ * value the BlockReport descriptor lacks is ignored — except inside `receipt`, whose subtree is signed: a receipt
+ * whose tag this reader does not know is `receipt-version` (a newer version: its fields are not this reader's to
+ * judge); under a known tag an unknown inside the receipt (a lowerCamel spelling of a receipt field included) makes
+ * the content invalid, so no unsigned value rides beside a valid signature. Throws `report` (with `receipt-version`
+ * as its cause for an unknown tag).
+ */
+export function decodeReportContent(content: string): BlockReportMsg {
+  let inReceipt = "";
+  let rep: BlockReportMsg;
+  try {
+    rep = fromProtoJson(pb.BlockReport.def, content, (path) => {
+      if (inReceipt === "" && (path.startsWith("receipt.") || path.startsWith("receipt["))) inReceipt = path;
+    }) as unknown as BlockReportMsg;
+  } catch (e) {
+    if (e instanceof ProtoJsonError) throw new Snp07Error("report", `content: ${e.message}`);
+    throw e;
+  }
+  const tag = rep.receipt?.tag ?? "";
+  if (tag !== "" && tag !== RECEIPT_TAG) throw new ReceiptVersionReport();
+  if (inReceipt !== "") throw new Snp07Error("report", `content: ${inReceipt} is not a field of the signed receipt`);
+  return rep;
+}
+
+/** A block report whose receipt is signed under a tag this reader does not know: not valid here (`report`), and `unknown-version`. */
+export class ReceiptVersionReport extends Snp07Error {
+  constructor() {
+    super("report", "the receipt's tag names a receipt version this reader does not know (unknown-version)");
+    this.name = "ReceiptVersionReport";
+  }
+}
+
+/** Whether a {@link verifyBlockReport} error is a receipt of a version this reader does not know (`unknown-version`). */
+export function isUnknownVersion(err: unknown): boolean {
+  return err instanceof ReceiptVersionReport;
 }
 
 /**
@@ -307,15 +414,18 @@ function backs(c: ChainResult, claim: Claim): boolean {
  *
  * - a kind:1736 with content of at most 1 MiB, exactly one p (the receipt's announcer), x tags listing exactly the
  *   receipt's chains, and one or more claims, at most one per chain, each on a chain of the receipt;
- * - the receipt valid ({@link verifyReceipt}) and backing each claim (a refused chain backs none; withheld needs
- *   delivered or STATE_ACCEPTED; late needs the block at tip_height + 1) — {@link ReportClaimError} otherwise;
+ * - the content read by {@link decodeReportContent};
+ * - the receipt valid ({@link verifyReceipt}) and backing each claim (withheld and late never on a refused chain, late
+ *   needs the block at tip_height + 1; false-refusal only on a refused chain the report disproves) —
+ *   {@link ReportClaimError} otherwise;
  * - the event signed;
  * - each header hashing to its chain's block: the parent header when the parent is a chain of the receipt, its own
  *   work meeting its bits; and each aux chain of the receipt carrying its header and an AuxPoW proof whose parent
  *   header is the report's parent, linking the aux block to it, the parent's work meeting the aux header's bits.
  *
- * Readers count reports by distinct (receipt digest, chain, block) — {@link ReportCounter} — never by event: anyone
- * can re-sign a published report. Throws `report`.
+ * Readers count reports by distinct (announcer, chain, block) — {@link ReportCounter} — never by event or receipt:
+ * anyone can re-sign a published report, and one block resubmitted earns many receipts. Throws `report`
+ * ({@link isUnknownVersion} tells a receipt of a newer version).
  */
 export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVersion[], reg: ChainRegistry = defaultChainRegistry()): VerifiedReport {
   const bad = (why: string): never => {
@@ -333,7 +443,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
       if (t.length < 2) bad("p tag");
       p.push(t[1]!);
     } else if (t[0] === "claim") {
-      if (t.length < 3 || (t[2] !== "withheld" && t[2] !== "late")) bad("claim tag");
+      if (t.length < 3 || !knownClaim(t[2])) bad("claim tag");
       if (claims.has(t[1]!)) bad(`two claims on ${t[1]}`);
       claims.set(t[1]!, t[2] as Claim);
     } else if (t[0] === "x") {
@@ -343,12 +453,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
     }
   }
   if (p.length !== 1 || claims.size === 0) bad("exactly one p and at least one claim");
-  let rep: BlockReportMsg;
-  try {
-    rep = fromProtoJson(pb.BlockReport.def, ev.content) as unknown as BlockReportMsg;
-  } catch (e) {
-    return bad(`content: ${(e as Error).message}`);
-  }
+  const rep = decodeReportContent(ev.content);
   const r = rep.receipt ?? pb.SubmitReceipt.create();
   const b = r.body ?? pb.ReceiptBody.create();
   if (p[0] !== toHex(b.announcer)) bad("p is not the receipt's announcer");
@@ -361,7 +466,10 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
   }
   const sorted = [...claims.entries()].sort(([a], [z]) => cmpBytes(utf8(a), utf8(z)));
   for (const [chain] of sorted) if (!results.has(chain)) bad(`a claim on ${chain}, not a chain of the receipt`);
-  for (const [chain, claim] of sorted) if (!backs(results.get(chain)!, claim)) throw new ReportClaimError(`${claim} ${chain}`);
+  for (const [chain, claim] of sorted) {
+    const c = results.get(chain)!;
+    if (!backs(c, claim) || (claim === "false-refusal" && !falseRefusalBacked(rep, c))) throw new ReportClaimError(`${claim} ${chain}`);
+  }
   // The receipt: its key listed, then its signature; then the event's.
   try {
     verifyReceipt(r, versions);
@@ -423,8 +531,9 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
 }
 
 /**
- * Counts valid block reports against NSPs by distinct (receipt digest, chain, block), never by event (SNP-07 §Block
- * report): the same receipt re-published under other keys counts once.
+ * Counts valid block reports against NSPs by distinct (announcer, chain, block), never by event or receipt (SNP-07
+ * §Block report): the same receipt re-published under other keys counts once, and so do the many receipts one block
+ * earns by resubmission, a joined duplicate or another endpoint.
  */
 export class ReportCounter {
   private readonly seen = new Set<string>();
@@ -434,7 +543,7 @@ export class ReportCounter {
   add(r: VerifiedReport): number {
     let n = 0;
     for (const c of r.claims) {
-      const k = `${toHex(r.receiptDigest)}|${toHex(c.block)}|${c.chain}`;
+      const k = `${toHex(r.announcer)}|${toHex(c.block)}|${c.chain}`;
       if (this.seen.has(k)) continue;
       this.seen.add(k);
       const a = toHex(r.announcer);

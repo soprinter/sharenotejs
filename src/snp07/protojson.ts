@@ -1,12 +1,12 @@
 /**
  * protojson (the proto3 JSON mapping) over the schemas of `wire.ts`, as protobuf-go writes and reads it: writing with
  * the proto field names, compact, defaults omitted, `uint64`/`sint64` as decimal strings, bytes as padded standard
- * base64, enums by name; reading with unknown fields discarded (their values still JSON), either field spelling,
- * a field named twice refused, integers from JSON numbers or strings (exactly, never through a float), bytes in
- * standard or URL base64 with or without padding, enums by name or number.
+ * base64, enums by name; reading as every SDK reads SNP protojson (SNP-01 §Reading JSON, SNP-03 §Encoding): strict
+ * JSON, every number an integer literal, proto field names only, one form per value — see {@link fromProtoJson}.
  *
  * @module
  */
+import { type JsonValue, JsonNumber, JsonObject, StrictJsonError, allIntegers, isIntLiteral, isUintLiteral, parseStrictJson } from "../json.js";
 import { type FieldDef, type MessageDef, type Msg, create } from "./wire.js";
 
 /** Not protojson of the message. */
@@ -108,252 +108,154 @@ export function toProtoJson(def: MessageDef, m: Msg): string {
 
 // ---------------------------------------------------------------------------------------------- reading
 
-type J = { t: "obj"; e: [string, J][] } | { t: "arr"; v: J[] } | { t: "str"; v: string } | { t: "num"; v: string } | { t: "bool"; v: boolean } | { t: "null" };
+/**
+ * Called for a key, enum value name or oneof case the descriptor lacks, at its path (`a.b[0].c`): it is dropped; the
+ * callback may throw to refuse the whole content.
+ */
+export type OnUnknown = (path: string) => void;
 
-const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+const join = (path: string, k: string) => (path === "" ? k : `${path}.${k}`);
 
-/** A strict RFC 8259 reader keeping every object's entries in order (duplicates included) and number tokens. */
-class Reader {
-  i = 0;
-  depth = 0;
-  constructor(readonly s: string) {}
-  fail(): ProtoJsonError {
-    return new ProtoJsonError(`not JSON at position ${this.i}`);
-  }
-  ws(): void {
-    for (let c = this.s.charCodeAt(this.i); c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d; c = this.s.charCodeAt(++this.i));
-  }
-  value(): J {
-    this.ws();
-    const c = this.s[this.i];
-    if (c === "{" || c === "[") {
-      if (++this.depth > 100) throw new ProtoJsonError("nested too deeply");
-      const v = c === "{" ? this.object() : this.array();
-      this.depth--;
-      return v;
-    }
-    if (c === '"') return { t: "str", v: this.string() };
-    for (const [w, v] of [
-      ["true", { t: "bool", v: true }],
-      ["false", { t: "bool", v: false }],
-      ["null", { t: "null" }],
-    ] as const) {
-      if (this.s.startsWith(w, this.i)) {
-        this.i += w.length;
-        return v;
-      }
-    }
-    NUMBER.lastIndex = this.i;
-    const m = NUMBER.exec(this.s);
-    if (!m) throw this.fail();
-    this.i += m[0].length;
-    return { t: "num", v: m[0] };
-  }
-  string(): string {
-    const start = this.i++;
-    for (;;) {
-      const c = this.s[this.i++];
-      if (c === undefined) throw this.fail();
-      if (c === "\\") this.i++;
-      else if (c === '"') break;
-    }
-    try {
-      return JSON.parse(this.s.slice(start, this.i)) as string;
-    } catch {
-      throw this.fail();
-    }
-  }
-  object(): J {
-    const e: [string, J][] = [];
-    this.i++;
-    this.ws();
-    if (this.s[this.i] === "}") {
-      this.i++;
-      return { t: "obj", e };
-    }
-    for (;;) {
-      this.ws();
-      if (this.s[this.i] !== '"') throw this.fail();
-      const k = this.string();
-      this.ws();
-      if (this.s[this.i++] !== ":") throw this.fail();
-      e.push([k, this.value()]);
-      this.ws();
-      const c = this.s[this.i++];
-      if (c === "}") return { t: "obj", e };
-      if (c !== ",") throw this.fail();
-    }
-  }
-  array(): J {
-    const v: J[] = [];
-    this.i++;
-    this.ws();
-    if (this.s[this.i] === "]") {
-      this.i++;
-      return { t: "arr", v };
-    }
-    for (;;) {
-      v.push(this.value());
-      this.ws();
-      const c = this.s[this.i++];
-      if (c === "]") return { t: "arr", v };
-      if (c !== ",") throw this.fail();
-    }
-  }
+/** A 32-bit integer: a JSON number or a string holding exactly an integer literal (unsigned for uint32), in range. */
+function readInt32(f: FieldDef, v: JsonValue, path: string): number {
+  const tok = v instanceof JsonNumber ? v.source : typeof v === "string" ? v : undefined;
+  const ok = tok !== undefined && (f.kind === "uint32" ? isUintLiteral(tok) : isIntLiteral(tok));
+  if (!ok) throw new ProtoJsonError(`${path}: not an integer literal`);
+  const n = BigInt(tok!);
+  const [min, max] = f.kind === "uint32" ? [0n, 0xffffffffn] : [-(1n << 31n), (1n << 31n) - 1n];
+  if (n < min || n > max) throw new ProtoJsonError(`${path}: out of range`);
+  return Number(n);
 }
 
-/** The exact integer a JSON number token denotes; undefined when it is not an integer. */
-function integerOf(tok: string): bigint | undefined {
-  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(tok);
-  if (!m) return undefined;
-  const digits = m[2]! + (m[3] ?? "");
-  let exp = (m[4] ? Number(m[4]) : 0) - (m[3]?.length ?? 0);
-  if (!Number.isSafeInteger(exp) || exp > 400 || exp < -400) {
-    // a huge exponent: zero stays zero, anything else is out of every range
-    return /^0+$/.test(digits) ? 0n : undefined;
-  }
-  let d = digits;
-  if (exp < 0) {
-    const cut = d.length + exp;
-    const frac = cut <= 0 ? d : d.slice(cut);
-    if (!/^0*$/.test(frac)) return undefined;
-    d = cut <= 0 ? "0" : d.slice(0, cut);
-    exp = 0;
-  }
-  const v = BigInt(d) * 10n ** BigInt(exp);
-  return m[1] === "-" ? -v : v;
+/** A 64-bit integer: a string holding exactly an integer literal (unsigned for uint64), in range — never a JSON number. */
+function readInt64(f: FieldDef, v: JsonValue, path: string): bigint {
+  if (typeof v !== "string") throw new ProtoJsonError(`${path}: a 64-bit integer is not a decimal string`);
+  const ok = f.kind === "uint64" ? isUintLiteral(v) : isIntLiteral(v);
+  if (!ok) throw new ProtoJsonError(`${path}: not an integer literal`);
+  const n = BigInt(v);
+  const [min, max] = f.kind === "uint64" ? [0n, (1n << 64n) - 1n] : [-(1n << 63n), (1n << 63n) - 1n];
+  if (n < min || n > max) throw new ProtoJsonError(`${path}: out of range`);
+  return n;
 }
 
-function readInt(f: FieldDef, j: J): bigint {
-  let tok: string;
-  if (j.t === "num") tok = j.v;
-  else if (j.t === "str") {
-    if (j.v.trim() !== j.v) throw new ProtoJsonError(`${f.proto}: invalid integer`);
-    NUMBER.lastIndex = 0;
-    const m = NUMBER.exec(j.v);
-    if (!m || m[0].length !== j.v.length) throw new ProtoJsonError(`${f.proto}: invalid integer`);
-    tok = j.v;
-  } else throw new ProtoJsonError(`${f.proto}: invalid integer`);
-  const v = integerOf(tok);
-  if (v === undefined) throw new ProtoJsonError(`${f.proto}: not an integer`);
-  const [min, max] =
-    f.kind === "uint32" ? [0n, 0xffffffffn] : f.kind === "uint64" ? [0n, (1n << 64n) - 1n] : f.kind === "sint64" ? [-(1n << 63n), (1n << 63n) - 1n] : [-(1n << 31n), (1n << 31n) - 1n];
-  if (v < min || v > max) throw new ProtoJsonError(`${f.proto}: out of range`);
-  return v;
-}
+const B64_INDEX = new Map<string, number>([...B64].map((c, i) => [c, i]));
 
-const B64_INDEX = (() => {
-  const m = new Map<string, number>();
-  for (let i = 0; i < 64; i++) m.set(B64[i]!, i);
-  m.set("-", 62);
-  m.set("_", 63);
-  return m;
-})();
-
-function readBytes(f: FieldDef, s: string): Uint8Array {
-  const url = /[-_]/.test(s);
-  if (url && /[+/]/.test(s)) throw new ProtoJsonError(`${f.proto}: invalid base64`);
-  let body = s;
-  if (s.length % 4 === 0) body = s.replace(/={1,2}$/, "");
-  if (/[=]/.test(body) || body.length % 4 === 1) throw new ProtoJsonError(`${f.proto}: invalid base64`);
+/** Bytes: canonical padded standard base64, the only form (no URL alphabet, newline, or missing or extra padding). */
+function readBytes(v: JsonValue, path: string): Uint8Array {
+  const bad = () => new ProtoJsonError(`${path}: not canonical standard base64`);
+  if (typeof v !== "string" || v.length % 4 !== 0) throw bad();
+  const pad = v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0;
   const out: number[] = [];
   let acc = 0;
   let bits = 0;
-  for (const c of body) {
-    const v = B64_INDEX.get(c);
-    if (v === undefined || (!url && (c === "-" || c === "_")) || (url && (c === "+" || c === "/"))) throw new ProtoJsonError(`${f.proto}: invalid base64`);
-    acc = (acc << 6) | v;
+  for (const c of v.slice(0, v.length - pad)) {
+    const d = B64_INDEX.get(c);
+    if (d === undefined) throw bad();
+    acc = ((acc << 6) | d) & 0xffffff;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
       out.push((acc >> bits) & 0xff);
     }
   }
-  if (bits > 0 && (acc & ((1 << bits) - 1)) !== 0) throw new ProtoJsonError(`${f.proto}: invalid base64 (trailing bits)`);
-  return Uint8Array.from(out);
+  const b = Uint8Array.from(out);
+  if (base64(b) !== v) throw bad();
+  return b;
 }
 
-function readScalar(f: FieldDef, j: J): unknown {
+/** One value of field `f` (not a list); `undefined` when dropped as unknown (an enum name the descriptor lacks). */
+function readOne(f: FieldDef, v: JsonValue, path: string, unknown: OnUnknown): unknown {
   switch (f.kind) {
     case "string":
-      if (j.t !== "str") throw new ProtoJsonError(`${f.proto}: not a string`);
-      return j.v;
+      if (typeof v !== "string") throw new ProtoJsonError(`${path}: not a string`);
+      return v;
     case "bytes":
-      if (j.t !== "str") throw new ProtoJsonError(`${f.proto}: not a string`);
-      return readBytes(f, j.v);
+      return readBytes(v, path);
     case "bool":
-      if (j.t !== "bool") throw new ProtoJsonError(`${f.proto}: not a bool`);
-      return j.v;
+      if (typeof v !== "boolean") throw new ProtoJsonError(`${path}: not a bool`);
+      return v;
     case "uint32":
     case "int32":
-      return Number(readInt(f, j));
+      return readInt32(f, v, path);
     case "uint64":
     case "sint64":
-      return readInt(f, j);
+      return readInt64(f, v, path);
     case "enum": {
-      if (j.t === "str") {
-        const e = Object.entries(f.enumNames ?? {}).find(([, n]) => n === j.v);
-        if (!e) return undefined; // an unknown name, discarded with the unknown fields
-        return Number(e[0]);
+      // an enum by its value name only: a number is the wrong JSON type; a name the descriptor lacks is an unknown
+      if (typeof v !== "string") throw new ProtoJsonError(`${path}: not an enum value name`);
+      const e = Object.entries(f.enumNames ?? {}).find(([, n]) => n === v);
+      if (!e) {
+        unknown(path);
+        return undefined;
       }
-      return Number(readInt({ ...f, kind: "int32" }, j));
+      return Number(e[0]);
     }
     case "message":
-      if (j.t !== "obj") throw new ProtoJsonError(`${f.proto}: not an object`);
-      return readMsg(f.msg!(), j);
+      return readMsg(f.msg!(), v, path, unknown);
     case "map": {
-      if (j.t !== "obj") throw new ProtoJsonError(`${f.proto}: not an object`);
+      if (!(v instanceof JsonObject)) throw new ProtoJsonError(`${path}: not an object`);
       const out: Record<string, string> = {};
-      for (const [k, v] of j.e) {
-        if (Object.hasOwn(out, k)) throw new ProtoJsonError(`${f.proto}: duplicate map key`);
-        if (v.t !== "str") throw new ProtoJsonError(`${f.proto}: map value not a string`);
-        out[k] = v.v;
+      for (const [k, x] of v.vals) {
+        if (typeof x !== "string") throw new ProtoJsonError(`${path}: map value not a string`);
+        Object.defineProperty(out, k, { value: x, writable: true, enumerable: true, configurable: true });
       }
       return out;
     }
   }
 }
 
-function readMsg(def: MessageDef, j: J & { t: "obj" }): Msg {
+function readMsg(def: MessageDef, v: JsonValue, path: string, unknown: OnUnknown): Msg {
+  if (!(v instanceof JsonObject)) throw new ProtoJsonError(`${path === "" ? "the content" : path}: not an object`);
   const m = create(def);
-  const seen = new Set<number>();
   const oneofs = new Set<string>();
-  for (const [k, v] of j.e) {
-    const f = def.fields.find((x) => x.proto === k || x.name === k);
-    if (!f) continue; // discarded: its value was read as JSON
-    if (seen.has(f.no)) throw new ProtoJsonError(`duplicate field ${k}`);
-    seen.add(f.no);
-    if (v.t === "null") continue;
+  for (const [k, x] of v.vals) {
+    const p = join(path, k);
+    const f = def.fields.find((y) => y.proto === k); // proto field names only: a lowerCamel name is an unknown key
+    if (!f) {
+      unknown(p);
+      continue;
+    }
+    if (x === null) continue;
     if (f.oneof) {
       if (oneofs.has(f.oneof)) throw new ProtoJsonError(`oneof ${f.oneof} set twice`);
       oneofs.add(f.oneof);
-      m[f.oneof] = { case: f.name, value: readScalar(f, v) };
+      const y = readOne(f, x, p, unknown);
+      if (y !== undefined) m[f.oneof] = { case: f.name, value: y };
       continue;
     }
     if (f.repeated) {
-      if (v.t !== "arr") throw new ProtoJsonError(`${k}: not a list`);
-      const one = { ...f, repeated: false };
+      if (!Array.isArray(x)) throw new ProtoJsonError(`${p}: not a list`);
       const out: unknown[] = [];
-      for (const x of v.v) {
-        if (x.t === "null") throw new ProtoJsonError(`${k}: null in a list`);
-        const y = readScalar(one, x);
+      x.forEach((e, i) => {
+        if (e === null) throw new ProtoJsonError(`${p}: null in a list`);
+        const y = readOne(f, e, `${p}[${i}]`, unknown);
         if (y !== undefined) out.push(y);
-      }
+      });
       m[f.name] = out;
       continue;
     }
-    const y = readScalar(f, v);
+    const y = readOne(f, x, p, unknown);
     if (y !== undefined) m[f.name] = y;
   }
   return m;
 }
 
-/** Reads protojson text as a message of `def` (unknown fields discarded); throws {@link ProtoJsonError}. */
-export function fromProtoJson(def: MessageDef, text: string): Msg {
-  const r = new Reader(text);
-  const j = r.value();
-  r.ws();
-  if (r.i !== text.length) throw r.fail();
-  if (j.t !== "obj") throw new ProtoJsonError("not an object");
-  return readMsg(def, j);
+/**
+ * Reads protojson content as a message of `def` the one way every SDK reads it (SNP-01 §Reading JSON, SNP-03
+ * §Encoding): strict JSON (one value, each key once and compared exactly, nesting at most 64) with every number an
+ * integer literal; proto field names only (a lowerCamel spelling is an unknown key); a 32-bit integer a canonical
+ * literal as a number or a string holding exactly it, a 64-bit one that string only; bytes canonical padded standard
+ * base64; enums by value name only. What the descriptor lacks is handed to `unknown` (default: dropped). Throws
+ * {@link ProtoJsonError}.
+ */
+export function fromProtoJson(def: MessageDef, text: string, unknown: OnUnknown = () => {}): Msg {
+  let v: JsonValue;
+  try {
+    v = parseStrictJson(text);
+  } catch (e) {
+    if (e instanceof StrictJsonError) throw new ProtoJsonError(e.message);
+    throw e;
+  }
+  if (!allIntegers(v)) throw new ProtoJsonError("a number that is not an integer literal");
+  return readMsg(def, v, "", unknown);
 }

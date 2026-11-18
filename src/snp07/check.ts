@@ -5,7 +5,7 @@
  */
 import { bytesEqual, concatBytes, occurrences } from "../bytes.js";
 import { sha256d } from "../snp01/index.js";
-import { COMMITMENT_SIZE, MARKER, type TxOutput, branchRoot, commitment, compactTarget, parseCoinbase, slot as slotOf } from "../snp02/index.js";
+import { COMMITMENT_SIZE, type Coinbase, MARKER, type TxOutput, branchRoot, commitment, compactTarget, parseCoinbase, slot as slotOf } from "../snp02/index.js";
 import { type ChainId, type ChainRegistry, blockHash, checkGroup, defaultChainRegistry, subsidy } from "../types/index.js";
 import { CheckError, Snp07Error } from "./errors.js";
 import { MergeScheme } from "./messages.js";
@@ -46,15 +46,39 @@ export interface TipView {
 export const MAX_COINBASE_FREE = 16;
 
 /**
- * The length of a script's first push when it can be a BIP34 height (OP_0, OP_1…OP_16, or a push of 1 to 8 bytes):
- * the bytes check 1 does not count as the NSP's own. 0 for any other first opcode.
+ * The BIP34 height push a coinbase's first input script starts with (SNP-07 client check 1), as a node builds it
+ * (`CScript() << height`): OP_0 for 0, OP_1…OP_16 for 1…16, else one push of the height's minimal little-endian
+ * script number (a 0x00 byte appended when the top bit is set), 1 to 8 bytes. A height of 2^63 or more has no push:
+ * `undefined`.
  */
-export function heightPushLen(script: Uint8Array): number {
-  if (script.length === 0) return 0;
-  const op = script[0]!;
-  if (op === 0x00 || (op >= 0x51 && op <= 0x60)) return 1;
-  if (op >= 0x01 && op <= 0x08 && script.length > op) return 1 + op;
-  return 0;
+export function heightPush(height: bigint): Uint8Array | undefined {
+  if (height < 0n || height >= 1n << 63n) return undefined;
+  if (height === 0n) return Uint8Array.of(0x00);
+  if (height <= 16n) return Uint8Array.of(0x50 + Number(height));
+  const num: number[] = [];
+  for (let h = height; h > 0n; h >>= 8n) num.push(Number(h & 0xffn));
+  if (num[num.length - 1]! & 0x80) num.push(0x00);
+  return Uint8Array.of(num.length, ...num);
+}
+
+/**
+ * Client check 1's fixed coinbase structure: exactly one input, its previous output null (32 zero bytes, index
+ * ffffffff) and lock time 0 — a coinbase as consensus has it, so no second input's script carries bytes past the
+ * 16-byte bound and no parent block is invalid by its shape.
+ */
+function checkCoinbaseShape(p: Coinbase, chain?: string): void {
+  const ok = p.inputs.length === 1 && p.lockTime === 0 && p.inputs[0]!.prevout.subarray(0, 32).every((b) => b === 0) && p.inputs[0]!.prevout.subarray(32, 36).every((b) => b === 0xff);
+  if (!ok) fail(1, "coinbase-shape", chain);
+}
+
+/**
+ * That a coinbase's first input script starts with {@link heightPush}(height): the push a BIP34 node enforces, so the
+ * subsidy floor of check 4 reads a height the NSP cannot change without invalidating the block. Returns its length.
+ */
+function checkHeightPush(script: Uint8Array, height: bigint, chain?: string): number {
+  const push = heightPush(height);
+  if (!push || script.length < push.length || !push.every((b, i) => script[i] === b)) return fail(1, "height-push", chain);
+  return push.length;
 }
 
 /** What a client checks every template of a stream against. */
@@ -98,6 +122,7 @@ export function check(t: Template, terms: Terms): VersionTerms {
   const cb = assembleCoinbase(t, zeroCommitment(t.tree), new Uint8Array(t.extranonceSize));
   const parsed = parseCoinbase(cb);
   if (!parsed) return fail(1, "coinbase");
+  checkCoinbaseShape(parsed);
   const start = firstScriptOffset(cb);
   const end = start + parsed.inputs[0]!.script.length;
   const ca = commitAt(t);
@@ -105,11 +130,14 @@ export function check(t: Template, terms: Terms): VersionTerms {
   if (ca < start || ca + COMMITMENT_SIZE > end) fail(1, "commit-place");
   if (ea < start || ea + t.extranonceSize > end) fail(1, "extranonce-place");
   const first = parsed.inputs[0]!.script;
-  if (first.length - heightPushLen(first) - COMMITMENT_SIZE - t.extranonceSize > MAX_COINBASE_FREE) fail(1, "script-sig");
+  const pushLen = checkHeightPush(first, t.height);
+  if (first.length - pushLen - COMMITMENT_SIZE - t.extranonceSize > MAX_COINBASE_FREE) fail(1, "script-sig");
   const auxOuts: (readonly TxOutput[])[] = [];
   for (const a of t.aux) {
     const p = parseCoinbase(a.coinbase);
     if (!p) return fail(1, "coinbase", a.chain);
+    checkCoinbaseShape(p, a.chain);
+    checkHeightPush(p.inputs[0]!.script, a.height, a.chain);
     auxOuts.push(p.outputs);
   }
 

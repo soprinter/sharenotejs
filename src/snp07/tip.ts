@@ -79,7 +79,11 @@ export class TipTracker implements TipView {
       Object.assign(t, { block: prev, prev: new Uint8Array(32), header: undefined, checked: true, confirmed: true, since: nowMs, height: h > 0n ? h - 1n : 0n, hasHeight: h > 0n });
       return;
     }
-    Object.assign(t, { block, prev: ev.prevBlock.slice(), since: nowMs, height: h, hasHeight: true, header: ev.header.slice(), checked: false, confirmed: false });
+    // since: when the chain's view became unchecked — set when a tip replaces a checked one (or is the first), never
+    // moved by later unchecked tips, so a churning stream of fabricated tips still ages into the lazy check: at most
+    // one proof-of-work hash per chain per UNCONFIRMED_REOPEN_MS
+    const since = t.checked ? nowMs : t.since;
+    Object.assign(t, { block, prev: ev.prevBlock.slice(), since, height: h, hasHeight: true, header: ev.header.slice(), checked: false, confirmed: false });
   }
 
   /** Whether `header` hashes to `block` and links to `prev` — and, for the parent, meets its own bits. */

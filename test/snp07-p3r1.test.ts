@@ -55,6 +55,7 @@ function body(over: Partial<snp07.ReceiptBody> = {}): snp07.ReceiptBody {
       pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered, tipHeight: BigInt(c.tip_height) }),
     ),
     journalSeq: BigInt(j.journal_seq),
+    templateDigest: fromHex(j.template_digest),
     ...over,
   });
 }
@@ -64,6 +65,7 @@ const version = (b: snp07.ReceiptBody, createdAt: bigint, keys: Uint8Array[] = [
   service,
   id,
   createdAt,
+  groups: [b.group],
   receiptKeys: keys,
 });
 const sub = (b: snp07.ReceiptBody, over: Partial<snp07.Submitted> = {}): snp07.Submitted => ({
@@ -71,8 +73,10 @@ const sub = (b: snp07.ReceiptBody, over: Partial<snp07.Submitted> = {}): snp07.S
   announcer: b.announcer,
   group: b.group,
   templateId: b.templateId,
+  templateDigest: b.templateDigest,
   token: fromHex(VALID.submitted.token),
-  blocks: b.chains.map((c) => ({ chain: c.chain, block: c.block })),
+  blocks: b.chains.map((c) => ({ chain: c.chain, block: c.block, height: c.height, reason: "" })),
+  refusal: "",
   sentAt: b.receivedAt - 10n,
   answeredAt: b.receivedAt + 10n,
   ...over,
@@ -155,7 +159,7 @@ describe("receipts: unknown fields, tip_height, the key rule", () => {
             const newest = live.reduce((x, y) => (y.at > x.at || (y.at === x.at && y.id < x.id) ? y : x));
             return vs.filter((v) => v.service === s && v.at === newest.at && v.id === newest.id).some((v) => v.lists) && newest.lists;
           });
-          const got = snp07.receiptKeyListed(list, b.announcer, RPK, BigInt(receivedMs));
+          const got = snp07.receiptKeyListed(list, b.announcer, b.group, RPK, BigInt(receivedMs));
           // equal (at, id) duplicates are ambiguous: only check lists without them
           const keys = vs.map((v) => `${v.service}|${v.at}|${v.id}`);
           if (new Set(keys).size === keys.length) expect(got).toBe(want);
@@ -228,6 +232,7 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
     service: v.service,
     id: v.id,
     createdAt: BigInt(v.created_at),
+    groups: v.groups ?? [],
     receiptKeys: v.receipt_keys.map((k: string) => fixedHex(k, 32)),
   }));
   const MINER = sk(0x3141n);
@@ -379,18 +384,24 @@ describe("outputs: segwit zero-value outputs and the subsidy floor", () => {
 // ---------------------------------------------------------------------------------------------- client check 1 and 7
 
 describe("client checks: the script-sig bound and the height on the viewed tip", () => {
-  it("heightPushLen: OP_0, OP_1…OP_16, a push of 1 to 8 bytes; nothing else, nothing past the script", () => {
-    expect(snp07.heightPushLen(new Uint8Array())).toBe(0);
-    expect(snp07.heightPushLen(Uint8Array.of(0x00))).toBe(1);
-    expect(snp07.heightPushLen(Uint8Array.of(0x51))).toBe(1);
-    expect(snp07.heightPushLen(Uint8Array.of(0x60))).toBe(1);
-    expect(snp07.heightPushLen(Uint8Array.of(0x61))).toBe(0);
-    expect(snp07.heightPushLen(Uint8Array.of(0x4f))).toBe(0); // OP_1NEGATE
-    expect(snp07.heightPushLen(Uint8Array.of(0x03, 1, 2, 3))).toBe(4);
-    expect(snp07.heightPushLen(Uint8Array.of(0x03, 1, 2))).toBe(0); // a push past the end
-    expect(snp07.heightPushLen(Uint8Array.of(0x08, ...new Uint8Array(8)))).toBe(9);
-    expect(snp07.heightPushLen(Uint8Array.of(0x09, ...new Uint8Array(9)))).toBe(0); // 9 bytes: no height, all the NSP's
-    expect(snp07.heightPushLen(Uint8Array.of(0x4c, 1, 0))).toBe(0); // OP_PUSHDATA1
+  it("heightPush: CScript() << h — OP_0, OP_1…OP_16, else the minimal script number; none from 2^63 (P3F2-3)", () => {
+    const hex = (h: bigint) => {
+      const p = snp07.heightPush(h);
+      return p === undefined ? undefined : Buffer.from(p).toString("hex");
+    };
+    expect(hex(0n)).toBe("00");
+    expect(hex(1n)).toBe("51");
+    expect(hex(16n)).toBe("60");
+    expect(hex(17n)).toBe("0111");
+    expect(hex(127n)).toBe("017f");
+    expect(hex(128n)).toBe("028000"); // the top bit set: a 0x00 appended (a positive script number)
+    expect(hex(255n)).toBe("02ff00");
+    expect(hex(256n)).toBe("020001");
+    expect(hex(0x7fffffn)).toBe("03ffff7f");
+    expect(hex(0x800000n)).toBe("0400008000");
+    expect(hex((1n << 63n) - 1n)).toBe("08ffffffffffffff7f");
+    expect(hex(1n << 63n)).toBeUndefined();
+    expect(hex(-1n)).toBeUndefined();
     expect(snp07.MAX_COINBASE_FREE).toBe(16);
   });
 
@@ -533,8 +544,8 @@ describe("feature names and the account unknowns", () => {
     expect(snp07.entitlementReaction(pb.AccountInfo.create())).toBe("needs-newer-client");
     expect(snp07.entitlementReaction(pb.AccountInfo.decode(Uint8Array.of(0x2a, 0)))).toBe("accept"); // fee_only
     expect(snp07.creditSourceReaction(pb.CreditEntry.decode(Uint8Array.of(0x42, 0)))).toBe("show-unknown-not-paid");
-    for (const r of [0, 4, 5, -1]) expect(snp07.heldReasonReaction(r), String(r)).toBe("show-unknown-not-paid");
-    for (const r of [1, 2, 3]) expect(snp07.heldReasonReaction(r), String(r)).toBe("accept");
+    for (const r of [0, 4, 6, -1]) expect(snp07.heldReasonReaction(r), String(r)).toBe("show-unknown-not-paid");
+    for (const r of [1, 2, 3, 5]) expect(snp07.heldReasonReaction(r), String(r)).toBe("accept"); // 5: OVERPAID (P3R2-MON-05)
     expect(snp07.creditReasonReaction("own", false)).toBe("accept");
     expect(snp07.creditReasonReaction("own", true)).toBe("display-only");
     expect(snp07.creditReasonReaction("Outage", false)).toBe("display-only");
@@ -594,19 +605,19 @@ describe("order fit with a pending next, adjustment deltas, a payment that fits 
     expect(() => snp07.orderFit({ ...o, nextFrom: U64 + 1n })).toThrow(RangeError);
   });
 
-  it("deltaFits: seconds = paid_until − previous exactly, within int64; a decrease negative, a transfer non-zero", () => {
+  it("deltaFits: seconds = paid_until − previous exactly, within int64; a decrease negative, a transfer non-zero; no other reason (P3R2-AUD-07)", () => {
     const I63 = (1n << 63n) - 1n;
-    expect(snp07.deltaFits(100n, 50n, 50n, "")).toBe(true);
-    expect(snp07.deltaFits(100n, 50n, 49n, "")).toBe(false);
+    expect(snp07.deltaFits(100n, 50n, 50n, "transfer")).toBe(true);
+    expect(snp07.deltaFits(100n, 50n, 49n, "transfer")).toBe(false);
     expect(snp07.deltaFits(100n, 50n, 50n, "decrease")).toBe(false);
     expect(snp07.deltaFits(50n, 100n, -50n, "decrease")).toBe(true);
     expect(snp07.deltaFits(50n, 50n, 0n, "transfer")).toBe(false);
-    expect(snp07.deltaFits(50n, 50n, 0n, "outage")).toBe(true);
-    expect(snp07.deltaFits(I63, 0n, I63, "")).toBe(true);
-    expect(snp07.deltaFits(I63 + 1n, 0n, I63 + 1n, "")).toBe(false); // past int64
+    for (const reason of ["", "outage", "Decrease", "decrease ", "refund"]) expect(snp07.deltaFits(100n, 50n, 50n, reason), JSON.stringify(reason)).toBe(false);
+    expect(snp07.deltaFits(I63, 0n, I63, "transfer")).toBe(true);
+    expect(snp07.deltaFits(I63 + 1n, 0n, I63 + 1n, "transfer")).toBe(false); // past int64
     expect(snp07.deltaFits(0n, I63 + 1n, -(I63 + 1n), "decrease")).toBe(true);
     expect(snp07.deltaFits(0n, I63 + 2n, -(I63 + 2n), "decrease")).toBe(false);
-    expect(snp07.deltaFits(U64, 0n, U64, "")).toBe(false);
+    expect(snp07.deltaFits(U64, 0n, U64, "transfer")).toBe(false);
   });
 
   it("adjustmentBytes refuses a body whose seconds do not match, and the sint64 wire form round-trips negative seconds", () => {

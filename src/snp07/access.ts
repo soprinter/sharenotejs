@@ -5,6 +5,7 @@
  *
  * @module
  */
+import { bytesEqual } from "../bytes.js";
 import { Snp07Error } from "./errors.js";
 import { HeldReason } from "./messages.js";
 
@@ -157,6 +158,16 @@ export interface ZapRecord {
   readonly seconds: bigint;
 }
 
+/**
+ * A payment an account took — credited, or held whole — by its hash (SNP-07 §Crediting: a payment is credited once, by
+ * payment hash). It is kept while settled_at + the cap lies ahead of the time of crediting.
+ */
+export interface PaymentRecord {
+  /** 32 bytes. */
+  readonly hash: Uint8Array;
+  readonly settledAt: bigint;
+}
+
 /** The crediting state of one (key, group). Immutable: {@link credit} returns a new one. */
 export interface Account {
   readonly entitlement?: Entitlement;
@@ -166,12 +177,19 @@ export interface Account {
   readonly zaps: readonly ZapRecord[];
   /** Seconds credited in the grace of each superseding version. */
   readonly graceUsed: Readonly<Record<string, bigint>>;
+  /** The hashes taken, over the cap horizon (absent: none). */
+  readonly payments?: readonly PaymentRecord[];
 }
 
-/** A settled zap for access. */
+/**
+ * A settled zap for access: its hash, its amount — the zap request's amount, which the invoice is for — what the
+ * payee wallet received (at least `msat`; absent or 0n meaning exactly `msat`; any more is held for refund,
+ * HELD_REASON_OVERPAID), the wallet's settlement time and the version its zap request's e names.
+ */
 export interface Payment {
   readonly hash: Uint8Array;
   readonly msat: bigint;
+  readonly receivedMsat?: bigint;
   readonly settledAt: bigint;
   /** The version its zap request's e names. */
   readonly version: string;
@@ -197,8 +215,15 @@ export interface CreditOutcome {
   readonly seconds: bigint;
   readonly uncreditedMsat: bigint;
   readonly held?: Held;
+  /** The part received above the zap request's amount, HELD_REASON_OVERPAID; absent when none. */
+  readonly excess?: Held;
   readonly account: Account;
-  /** `unmappable` when the payment names no hourly version of the group; `overflow` when a value would pass 2^64 − 1. */
+  /**
+   * `unmappable` when the payment names no hourly version of the group; `overflow` when a value would pass 2^64 − 1
+   * (a version price included); `duplicate` for a hash the account already took; `payment-horizon` for a payment
+   * settled a cap or more before now; `received` when less was received than the amount. All but `unmappable` leave
+   * the account unchanged.
+   */
   readonly error?: Snp07Error;
 }
 
@@ -218,12 +243,19 @@ export interface CreditOutcome {
  *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
  * 5. A held part is listed when worth at least one hour at e's price.
  *
+ * A payment is taken once, by payment hash: a hash the account holds is `duplicate`, a payment settled a cap or more
+ * before now is `payment-horizon` (the account keeps hashes only that long), each with the account unchanged.
+ * Received msat above the zap request's amount is the `excess`, held for refund (overpaid); below it, `received`.
+ *
  * Money math never wraps (B-12): a credit whose now + cap, paid_until, grace seconds, held msat or credit_seq would
- * pass 2^64 − 1 is refused with error `overflow`, the account returned unchanged, the payment left to the operator.
+ * pass 2^64 − 1, or whose version is priced above 2^64 − 1 msat, is refused with error `overflow`, the account
+ * returned unchanged, the payment left to the operator.
  */
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
+  const received = p.receivedMsat === undefined || p.receivedMsat === 0n ? p.msat : p.receivedMsat;
   for (const [k, v] of [
     ["msat", p.msat],
+    ["receivedMsat", received],
     ["settledAt", p.settledAt],
     ["now", now],
     ["capSeconds", capSeconds],
@@ -231,9 +263,16 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
     ["creditSeq", acc0.creditSeq],
   ] as const)
     u64(k, v);
-  const overflow = (): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error("overflow") });
+  const refuse = (code: "overflow" | "duplicate" | "payment-horizon" | "received"): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
+  const overflow = () => refuse("overflow");
+  if (received < p.msat) return refuse("received");
+  if (p.settledAt + capSeconds <= U64 && p.settledAt + capSeconds <= now) return refuse("payment-horizon");
+  const taken = acc0.payments ?? [];
+  if (taken.some((r) => bytesEqual(r.hash, p.hash))) return refuse("duplicate");
+  // the hashes kept: those whose settled_at + cap lies ahead of now, and this payment's
+  const payments = [...taken.filter((r) => !(r.settledAt + capSeconds <= U64 && r.settledAt + capSeconds <= now)), { hash: p.hash.slice(), settledAt: p.settledAt }];
   let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
-  let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed } };
+  let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed }, payments };
   const e = book.versions.find((v) => v.id === p.version);
   if (!e || !e.hourly || e.priceMsat === 0n) {
     return {
@@ -245,13 +284,18 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       error: new Snp07Error("unmappable"),
     };
   }
-  const whole = (reason: number, by?: Version): CreditOutcome => ({
-    credited: false,
-    seconds: 0n,
-    uncreditedMsat: 0n,
-    held: { reason, msat: p.msat, supersededBy: by, capSeconds: 0n, listed: p.msat >= e.priceMsat, whole: true },
-    account: acc,
-  });
+  if (typeof e.priceMsat !== "bigint" || e.priceMsat < 0n || e.priceMsat > U64) return overflow(); // a price no Prepaid can carry
+  const x = received - p.msat;
+  const excess: Held | undefined = x > 0n ? { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: x >= e.priceMsat, whole: false } : undefined;
+  const withExcess = (o: CreditOutcome): CreditOutcome => (excess && !o.error ? { ...o, excess } : o);
+  const whole = (reason: number, by?: Version): CreditOutcome =>
+    withExcess({
+      credited: false,
+      seconds: 0n,
+      uncreditedMsat: 0n,
+      held: { reason, msat: p.msat, supersededBy: by, capSeconds: 0n, listed: p.msat >= e.priceMsat, whole: true },
+      account: acc,
+    });
 
   // 1. Version.
   let superseding: Version | undefined;
@@ -302,16 +346,17 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       reason = HeldReason.VERSION_SUPERSEDED;
     }
   }
-  if (limit === 0n && s > 0n) {
-    // Nothing fits: held whole at the payment's own msat, the carry untouched (as the other whole holds).
+  if (limit === 0n) {
+    // Nothing fits: held whole at the payment's own msat, the carry untouched (as the other whole holds) — whatever
+    // its worth, a payment below price / 3600 msat included (P3F2-6)
     const over = reason === HeldReason.OVER_CAP;
-    return {
+    return withExcess({
       credited: false,
       seconds: 0n,
       uncreditedMsat: 0n,
       held: { reason, msat: p.msat, listed: p.msat >= e.priceMsat, whole: true, capSeconds: over ? capSeconds : 0n, supersededBy: over ? undefined : grace },
       account: acc,
-    };
+    });
   }
   let seconds: bigint;
   let held: Held | undefined;
@@ -358,7 +403,7 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       break;
   }
   acc = { ...acc, entitlement: ent, creditSeq: seq, zaps: [...acc.zaps, { settledAt: p.settledAt, seconds }] };
-  return { credited: true, seconds, uncreditedMsat: uncredited, held, account: acc };
+  return withExcess({ credited: true, seconds, uncreditedMsat: uncredited, held, account: acc });
 }
 
 /** Whether a held payment of `msat` is listed in Prepaid.held[]: worth at least one hour at its version's price. */

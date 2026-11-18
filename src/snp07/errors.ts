@@ -25,6 +25,7 @@ const MESSAGES = {
   "first-not-full": "a stream's first template is not a Full with every AuxCommit in full",
   "delta-chain": "AuxDelta removes a chain the base template lacks, or upserts and removes one chain",
   "stream-chains": "a stream wrote AuxCommits for more than 255 chains",
+  features: "Template.features not a subset of the requested features on the stream's first Full",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
@@ -55,12 +56,16 @@ const MESSAGES = {
   "under-claimed": "a coinbase's value is below the chain's block subsidy at its height",
   "zero-output": "a zero-value output other than one witness commitment on a segwit chain",
   "script-sig": "the parent coinbase's first input script carries more than 16 bytes besides the height push, the commitment and the extra-nonce",
+  "coinbase-shape": "a coinbase has not exactly one input with a null prevout (32 zero bytes, index ffffffff) and lock time 0",
+  "height-push": "a coinbase's first input script does not start with its template height as a minimal BIP34 push",
   // receipts
   "receipt-shape": "receipt body has no canonical encoding (a field of the wrong size, a chain twice, or an unknown field)",
   "receipt-sig": "receipt signature does not verify under receipt_pubkey",
   "receipt-key": "the announcer's newest version at received_at (of any service) does not list receipt_pubkey",
   "receipt-other": "the receipt names another submission",
   "receipt-time": "the receipt's received_at lies outside the client's send-to-answer window",
+  "receipt-version": "the receipt's tag names a receipt version this reader does not know",
+  "false-refusal": "the receipt refuses a block the client's own check passes: a false refusal",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",
   "adjust-event": "adjustment event not a valid kind:27235 over the body",
@@ -68,6 +73,9 @@ const MESSAGES = {
   "access-zap": "an access zap request has exactly one p (the announcer), e and group",
   unmappable: "the payment names no hourly version of the group",
   overflow: "a time or amount of the credit passes 2^64 - 1",
+  duplicate: "a payment hash the account already took: the account is unchanged",
+  "payment-horizon": "the payment settled a cap or more before crediting: left for the operator",
+  received: "less was received than the payment's amount",
   report: "block report not valid",
   // jobs and blocks (no vector name in the reference table: reported as "other")
   "time-roll": "header time outside the template's rolling range (time to time + 600 s)",
