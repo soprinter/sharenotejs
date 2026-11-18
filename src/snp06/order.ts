@@ -200,7 +200,7 @@ export function orderCost(price: Pick<Price, "amount" | "zbit">, z: ZBit, count:
   return (num + den - 1n) / den;
 }
 
-/** An order's cost cap under the terms, in the price's unit; `undefined` when the terms do not price its algorithm (the price is then whatever the invoice asks) or `z` is not a Z-bit. */
+/** An order's cost cap under the terms, in the price's unit; `undefined` when the terms do not price its algorithm (the price is then whatever the quote asks) or `z` is not a Z-bit. */
 export function orderCap(t: Terms, o: Pick<Order, "g" | "z" | "count">): { amount: bigint; unit: string } | undefined {
   const p = t.prices.get(o.g);
   const z = parseZBit(o.z);

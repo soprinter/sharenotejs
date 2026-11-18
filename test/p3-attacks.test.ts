@@ -1,0 +1,330 @@
+// P3 attack, bypass and property cases specific to this SDK (plan-nspd P3, Definition of done): JSON prototype
+// pollution, duplicate keys, numbers past 2^53, Unicode tricks, nesting, crafted registries and groups, and
+// arithmetic properties of the chain-tagged amounts.
+import fc from "fast-check";
+import { signEvent } from "../src/nostr.js";
+import * as snp03 from "../src/snp03/index.js";
+import * as snp05 from "../src/snp05/index.js";
+import * as snp06 from "../src/snp06/index.js";
+import { MAX_DEPTH, ProtoJsonError, canonicalJson, parseStrictJson, strictDecode } from "../src/snp03/protojson.js";
+import { parseUsername } from "../src/snp04/index.js";
+import * as T from "../src/types/index.js";
+import { NOW, SK, p3Vector, sk } from "./helpers.js";
+
+const BASE: string = p3Vector("snp03-nsp.json").cases[0].event.content;
+const sign = (content: string, tags?: string[][]) => {
+  const t = tags ? { kind: snp03.KIND_NSP, created_at: NOW, tags, content } : snp03.nspContentTemplate("main", content, NOW);
+  return signEvent(t, sk(SK.SERVICE));
+};
+const baseTags = sign(BASE).tags;
+const parse = (content: string) => snp03.parseNsp(sign(content, baseTags));
+const edit = (f: (o: Record<string, unknown>) => void) => {
+  const o = JSON.parse(BASE);
+  f(o);
+  return JSON.stringify(o);
+};
+
+describe("protojson reader: JSON abuse", () => {
+  it("__proto__ and constructor keys are data, never a prototype: unknown in a group, invalid at the top", () => {
+    const polluted = BASE.replace('"id":"scrypt-main"', '"id":"scrypt-main","__proto__":{"polluted":true},"constructor":{"prototype":{"x":1}}');
+    const r = parse(polluted);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(r.value.groups[0]!.terms)).toBeNull();
+    expect(r.value.groups[0]!.unknowns.map((u) => u.path)).toEqual(["__proto__", "constructor"]);
+    expect(snp03.usableGroups(r.value)).toEqual(["scrypt-main", "other"]); // an unknown in a group never breaks it
+    expect(parse(BASE.replace("{", '{"__proto__":{},'))).toEqual({ ok: false, reason: "content" }); // unknown in NspTerms itself
+  });
+
+  it("a duplicate key anywhere makes the content not protojson — two readers would disagree", () => {
+    expect(parse(BASE.replace('"id":"scrypt-main"', '"id":"scrypt-main","id":"other"'))).toEqual({ ok: false, reason: "content" });
+    expect(() => parseStrictJson('{"a":1,"a":1}')).toThrow(ProtoJsonError);
+    expect(() => parseStrictJson('{"a":{"b":1,"b":2}}')).toThrow(ProtoJsonError);
+    // two escapes of one lone surrogate decode to the same key (U+FFFD): a duplicate
+    expect(() => parseStrictJson('{"\\ud800":1,"\\udbff":1}')).toThrow(ProtoJsonError);
+    // an escaped key equal to a plain one is a duplicate too
+    expect(() => parseStrictJson('{"id":1,"\\u0069d":2}')).toThrow(ProtoJsonError);
+  });
+
+  it("numbers keep their token: 2^64 + 1 is not 2^64, and a uint32 past 2^32 − 1 is refused", () => {
+    expect(canonicalJson(parseStrictJson("[18446744073709551617, 1.0, 1e2, -0]"))).toBe("[18446744073709551617,1.0,1e2,-0]");
+    const big = (ppm: string) => BASE.replace('"ppm":10000', `"ppm":${ppm}`);
+    const usable = (c: string) => {
+      const r = parse(c);
+      return r.ok ? snp03.usableGroups(r.value) : r.reason;
+    };
+    expect(usable(big("4294967296"))).toEqual(["other"]); // not a uint32: that group malformed
+    expect(usable(big("9007199254740993"))).toEqual(["other"]);
+    expect(usable(big('"10000"'))).toEqual(["scrypt-main", "other"]); // protojson: a uint32 may be a string
+    expect(usable(big("1e4"))).toEqual(["scrypt-main", "other"]); // and an integral exponent form
+    expect(usable(big("10000.5"))).toEqual(["other"]);
+    expect(usable(big('" 10000"'))).toEqual(["other"]);
+    expect(usable(big("-1"))).toEqual(["other"]);
+  });
+
+  it("an hourly price is a decimal string of at most 40 digits, never a JSON number", () => {
+    const priced = (v: string) => {
+      const r = parse(BASE.replace('"value":"50000"', `"value":${v}`));
+      return r.ok ? snp03.usableGroups(r.value) : r.reason;
+    };
+    expect(priced('"' + "9".repeat(40) + '"')).toEqual(["scrypt-main", "other"]);
+    expect(priced('"' + "1" + "0".repeat(40) + '"')).toEqual(["other"]); // 41 digits
+    expect(priced("50000")).toEqual(["other"]); // a number for a string field: malformed
+    expect(priced('"050000"')).toEqual(["other"]);
+  });
+
+  it("nesting past the bound is refused at every depth the same; never a stack overflow", () => {
+    const deep = (d: number) => BASE.replace('"id":"scrypt-main"', `"id":"scrypt-main","deep":${"[".repeat(d - 3)}${"]".repeat(d - 3)}`);
+    expect(parse(deep(MAX_DEPTH)).ok).toBe(true);
+    expect(parse(deep(MAX_DEPTH + 1))).toEqual({ ok: false, reason: "content" });
+    expect(() => parseStrictJson("[".repeat(200_000) + "]".repeat(200_000))).toThrow(ProtoJsonError);
+  });
+
+  it("lowerCamel names are unknowns, never aliases of the proto names", () => {
+    const r = parse(BASE.replace('"lightning_address"', '"lightningAddress"'));
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.payment[0]!.unknowns.map((u) => u.path)).toEqual(["zap.lightningAddress"]);
+      expect(snp03.usableGroups(r.value)).toEqual(["other"]); // hourly without a usable zap
+    }
+  });
+
+  it("two cases of one oneof make the group malformed, not a guess", () => {
+    const c = edit((o) => {
+      const fees = (o.groups as { service: { fees: Record<string, unknown>[] } }[])[0]!.service.fees;
+      fees[1]!.ppm_fee = { ppm: 1, script: fees[0]!.ppm_fee && (fees[0]!.ppm_fee as { script: string }).script };
+    });
+    const r = parse(c);
+    expect(r.ok && r.value.groups[0]!.error).toBeTruthy();
+  });
+
+  it("unknowns compare as canonical JSON: key order and escaping do not matter, values do", () => {
+    const a = strictDecode(parseStrictJson('{"id":"g","x":{"b":1,"a":"\\u00e9"}}'), "Group").unknowns;
+    const b = strictDecode(parseStrictJson('{"x":{"a":"é","b":1},"id":"g"}'), "Group").unknowns;
+    const c = strictDecode(parseStrictJson('{"id":"g","x":{"a":"é","b":1.0}}'), "Group").unknowns;
+    expect(a).toEqual(b);
+    expect(a).not.toEqual(c);
+  });
+
+  it("property: the strict reader never throws anything but ProtoJsonError, and canonical JSON reads back the same", () => {
+    fc.assert(
+      fc.property(fc.json(), (text) => {
+        let v;
+        try {
+          v = parseStrictJson(text);
+        } catch (e) {
+          expect(e).toBeInstanceOf(ProtoJsonError); // fast-check may produce duplicate keys
+          return;
+        }
+        expect(canonicalJson(parseStrictJson(canonicalJson(v)))).toBe(canonicalJson(v));
+      }),
+      { numRuns: 300 },
+    );
+    fc.assert(
+      fc.property(fc.string({ maxLength: 40 }), (text) => {
+        try {
+          parseStrictJson(text);
+        } catch (e) {
+          expect(e).toBeInstanceOf(ProtoJsonError);
+        }
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("fuzz: parseNsp never throws on mutated content", () => {
+    fc.assert(
+      fc.property(fc.nat({ max: BASE.length - 1 }), fc.string({ maxLength: 6 }), (at, ins) => {
+        const r = snp03.parseNsp(sign(BASE.slice(0, at) + ins + BASE.slice(at), baseTags));
+        if (r.ok) snp03.usableGroups(r.value);
+      }),
+      { numRuns: 150 },
+    );
+  });
+});
+
+describe("Unicode tricks", () => {
+  it("chain ids: homoglyphs, full-width, zero-width and bidi characters are never a chain id", () => {
+    for (const s of ["dogecоin", "ｄｏｇｅ", "doge​coin", "‮dogecoin", "dogecoin\u0000", "DOGECOIN", "dogecoin\n"]) expect(T.isChainId(s), JSON.stringify(s)).toBe(false);
+    expect(T.defaultChainRegistry().lookup("__proto__")).toBeUndefined();
+    expect(T.defaultChainRegistry().lookup("constructor")).toBeUndefined();
+  });
+
+  it("usernames: no Unicode case folding; NFC and NFD forms are different names; bidi and controls refused", () => {
+    expect(parseUsername("K@Example.com")).toMatchObject({ kind: "nip05", name: "k@example.com" });
+    expect(parseUsername("Kelvin@example.com")).toBeUndefined(); // Kelvin sign never becomes k
+    expect(parseUsername("İ@example.com")).toBeUndefined(); // dotted capital I never becomes i
+    expect(parseUsername("alice@example.coK")).toBeUndefined();
+    const nfc = parseUsername("café"); // a rig worker name
+    const nfd = parseUsername("café");
+    expect(nfc && nfd && nfc.kind === "rig" && nfd.kind === "rig" && nfc.name !== nfd.name).toBe(true);
+    for (const s of ["al‮ice", "alice\u0007", "ali‏ce", "\ud800x"]) expect(parseUsername(s), JSON.stringify(s)).toBeUndefined();
+  });
+
+  it("addresses: a non-ASCII character is never base58 or bech32", () => {
+    const floki = T.defaultChainRegistry().lookup("flokicoin")!;
+    expect(() => T.parseAddress(floki, "FBsTSCu5Q8HDCboz4emX8iU7g5edvYX2dn".replace("Q", "Ｑ"))).toThrow(T.TypesError);
+    expect(() => T.parseAddress(floki, "fc1qgfpyy" + "é")).toThrow(T.TypesError);
+  });
+});
+
+describe("types: crafted registries and groups", () => {
+  const reg = T.defaultChainRegistry();
+  const base = reg.all();
+  const crafted = (id: string, auxChainId: number, mask: number, p2pkh: number) => ({
+    ...reg.lookup("dogecoin")!,
+    id,
+    name: id,
+    genesis: auxChainId.toString(16).padStart(64, "7"),
+    auxChainId,
+    chainIdMask: mask,
+    addresses: { p2pkh, segwitHrp: "", p2shVersions: [] },
+  });
+
+  it("a chain id reading as a member's under that member's mask is refused, in any order", () => {
+    // bellscoin reads 5 bits (0x10); 0x30 reads as 0x10 under its mask
+    const r = new T.ChainRegistry([...base, crafted("evil", 0x30, 0xffff0000, 99)]);
+    for (const aux of [["bellscoin", "evil"], ["evil", "bellscoin"]]) {
+      expect(() => T.checkGroup(r, "flokicoin", aux)).toThrow(expect.objectContaining({ code: "chain_id_alias" }));
+    }
+  });
+
+  it("ids sharing their lowest 8 bits are refused at the cap; height 8 itself is accepted", () => {
+    const r = new T.ChainRegistry([...base, crafted("x1", 0x0162, 0xffff0000, 98), crafted("x2", 0x0262, 0xffff0000, 97), crafted("x3", 0x80, 0xffff0000, 96)]);
+    expect(() => T.checkGroup(r, "flokicoin", ["x1", "x2"])).toThrow(expect.objectContaining({ code: "aux_separation" }));
+    expect(T.auxHeightFor([0x534e, 0x00, 0x80], 8)).toBe(8);
+    expect(() => T.auxHeightFor([0x534e, 0x00, 0x100], 8)).toThrow(T.SlotCollision);
+  });
+
+  it("the registry refuses inconsistent entries", () => {
+    const d = reg.lookup("dogecoin")!;
+    for (const bad of [
+      { ...d, decimals: 6 },
+      { ...d, id: "dogecoin-regtest" },
+      { ...d, auxChainId: 0x534e },
+      { ...d, auxChainId: 0x10000 },
+      { ...d, algorithm: "scrypt-aux" },
+      { ...d, roles: [2, 2] },
+      { ...d, addresses: { ...d.addresses, p2shVersions: [30] } },
+      { ...d, subsidy: [] },
+    ]) {
+      const others = base.filter((c) => c.id !== "dogecoin");
+      expect(() => new T.ChainRegistry([...others, bad as T.Chain]), JSON.stringify(bad.id)).toThrow(expect.objectContaining({ code: "registry" }));
+    }
+    expect(() => new T.ChainRegistry([...base, crafted("pepe2", 0x77, 0xffff0000, 56)])).toThrow(expect.objectContaining({ code: "registry" })); // pepecoin's P2PKH
+  });
+
+  it("a chain from the registry is frozen: a caller cannot reach another's copy", () => {
+    const c = reg.lookup("dogecoin")!;
+    expect(() => (c.roles as number[]).push(1)).toThrow(TypeError);
+    expect(() => ((c.addresses as { p2pkh: number }).p2pkh = 0)).toThrow(TypeError);
+    expect(reg.lookup("dogecoin")!.addresses.p2pkh).toBe(30);
+  });
+
+  it("property: an accepted group's mask is order-independent, inside BIP320, and no member's id moves under it", () => {
+    const aux = ["dogecoin", "pepecoin", "bellscoin", "trumpow"];
+    fc.assert(
+      fc.property(fc.shuffledSubarray(aux), (sub) => {
+        const g = T.checkGroup(reg, "flokicoin", sub);
+        const g2 = T.checkGroup(reg, "flokicoin", [...sub].reverse());
+        expect(g2.versionMask).toBe(g.versionMask);
+        expect(g2.auxHeight).toBe(g.auxHeight);
+        expect((g.versionMask & ~T.BIP320_VERSION_MASK) >>> 0).toBe(0);
+        for (const m of [g.parent, ...g.aux]) {
+          const v = T.versionField(m);
+          expect(T.readChainId(m, (v | g.versionMask) >>> 0)).toBe(m.auxChainId);
+        }
+      }),
+    );
+  });
+
+  it("property: payout scripts — any bytes are refused or exactly P2PKH/P2WPKH without the marker, and round-trip", () => {
+    const floki = reg.lookup("flokicoin")!;
+    fc.assert(
+      fc.property(fc.uint8Array({ maxLength: 30 }), (b) => {
+        try {
+          T.checkPayoutScript(floki, b);
+        } catch (e) {
+          expect(e).toBeInstanceOf(T.TypesError);
+          return;
+        }
+        expect([22, 25]).toContain(b.length);
+        expect(T.parseAddress(floki, T.addressOf(floki, b))).toEqual(b);
+      }),
+      { numRuns: 300 },
+    );
+  });
+});
+
+describe("types: amounts", () => {
+  const amt = fc.bigInt({ min: 0n, max: T.MAX_AMOUNT });
+  it("property: add and sub are inverse, add commutes, cmp agrees with bigint, overflow refused", () => {
+    fc.assert(
+      fc.property(amt, amt, (a, b) => {
+        const x = T.Amount.chainMsat("dogecoin", a);
+        const y = T.Amount.chainMsat("dogecoin", b);
+        expect(x.cmp(y)).toBe(a < b ? -1 : a > b ? 1 : 0);
+        if (a + b <= T.MAX_AMOUNT) {
+          expect(x.add(y).value).toBe(a + b);
+          expect(x.add(y).sub(y).value).toBe(a);
+          expect(y.add(x).value).toBe(x.add(y).value);
+        } else expect(() => x.add(y)).toThrow(expect.objectContaining({ code: "amount_range" }));
+        if (a < b) expect(() => x.sub(y)).toThrow(expect.objectContaining({ code: "amount_range" }));
+        const { sat, remainder } = x.floorSat();
+        expect(sat.value * 1000n + remainder.value).toBe(a);
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("units and chains never mix; a value is never read through number", () => {
+    const s = T.Amount.sat("dogecoin", 1n);
+    expect(() => s.add(T.Amount.sat("dogecoin-regtest", 1n))).toThrow(expect.objectContaining({ code: "amount_mixed" }));
+    expect(() => s.add(T.Amount.chainMsat("dogecoin", 1n))).toThrow(expect.objectContaining({ code: "amount_mixed" }));
+    expect(() => T.Amount.lightningMsat(1n).toChainMsat()).toThrow(expect.objectContaining({ code: "amount_mixed" }));
+    expect(T.parseAmount({ unit: 3, chain: "", value: "9007199254740993" }).value).toBe(9007199254740993n);
+    for (const v of [9007199254740993, "1e3", "0x10", "+1", "１", "1 ", null]) expect(() => T.parseAmount({ unit: 1, chain: "dogecoin", value: v }), String(v)).toThrow(T.TypesError);
+    expect(() => T.parseAmount({ unit: 1.5, chain: "dogecoin", value: "1" })).toThrow(T.TypesError);
+    expect(() => T.parseAmount({ unit: 1, chain: "__proto__", value: "1" })).toThrow(T.TypesError);
+  });
+});
+
+describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () => {
+  const c = p3Vector("snp06-zap.json").cases.find((x: { case: string }) => x.case.startsWith("payments: settled at the quote's expiration"));
+  const book = async () => {
+    const p = snp03.parseProvider(c.announcement);
+    if (!p.ok) throw new Error(p.reason);
+    const b = new snp06.OrderBook({ pubkey: p.value.event.pubkey, services: new Map([[p.value.d, snp06.termsOf(p.value)]]), quoteTtl: 600 });
+    await b.receive(c.order, c.now, () => BigInt(c.price));
+    return b;
+  };
+  const settle = (s: { zap_request: unknown; amount: string; settled_at: number }) => ({
+    amountMsat: BigInt(s.amount),
+    descriptionHash: snp05.descriptionHash(s.zap_request as never) ?? "00".repeat(32),
+    settledAt: s.settled_at,
+  });
+
+  it("a replayed paid zap is held, never takes the order twice; a held order is kept until refunded", async () => {
+    const b = await book();
+    const outcomes = c.steps.map((s: { zap_request: unknown; amount: string; settled_at: number; now: number }) => b.payment(s.zap_request, settle(s), s.now).outcome);
+    expect(outcomes).toEqual(c.expect.outcomes.map((o: [string, unknown]) => o[0]));
+    const id = c.order.id;
+    expect(b.get(id)!.held!.length).toBe(c.expect.held);
+    b.stop(id, "stopped", NOW);
+    b.forget(Number.MAX_SAFE_INTEGER);
+    expect(b.get(id)).toBeDefined(); // held payments keep the entry
+    b.refunded(id);
+    b.forget(Number.MAX_SAFE_INTEGER);
+    expect(b.get(id)).toBeUndefined();
+  });
+
+  it("a zap receipt alone, a request naming an unknown order or two orders, credits nothing", async () => {
+    const b = await book();
+    const s = c.steps[1];
+    expect(b.payment({ ...s.zap_request, kind: 9735 }, settle(s), s.now).outcome).toBe("none");
+    const other = c.order.id.replace(/^./, (ch: string) => (ch === "0" ? "1" : "0"));
+    expect(b.payment(s.zap_request, { ...settle(s), amountMsat: 1n }, s.now).outcome).toBe("none");
+    expect(b.get(other)).toBeUndefined();
+  });
+});

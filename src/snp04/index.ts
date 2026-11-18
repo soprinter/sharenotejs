@@ -23,13 +23,34 @@ import {
 } from "../snp01/index.js";
 import { REGISTRY } from "../snp02/index.js";
 import { MAX_RELAYS } from "../snp03/index.js";
+import { MIN_PERIOD, parseStratum } from "./pricing.js";
+
+export * from "./pricing.js";
+export * from "./username.js";
 
 /** The offer kind. */
 export const KIND_OFFER = 1726;
-/** Payment methods an offer may name. */
-export const METHODS = ["lightning", "onchain"] as const;
+/**
+ * The one payment method SNP-04 defines: a zap (SNP-05 §Zaps) to each worker's SNP-03 lightning Pay announcement. Its
+ * unit is the Lightning millisatoshi.
+ */
+export const METHOD_LIGHTNING = "lightning";
 /** Largest `via` kind. */
 export const MAX_VIA = 65535;
+/** The most `stratum` tags an offer may carry. */
+export const MAX_STRATUM = 8;
+
+/** An offer's `pricing` tag: `pot`, `per_note` (rate and cap in the method's unit, period in seconds), or a case this reader does not know (its name and remaining elements; it pays this reader nothing). */
+export type Pricing =
+  | { readonly case: "pot" }
+  | { readonly case: "per_note"; readonly rate: bigint; readonly cap: bigint; readonly period: number }
+  | { readonly case: string; readonly rest: readonly string[] };
+
+/** A `stratum` tag: an endpoint of the issuer's mining server and the x-only key (64 lowercase hex) of the rig behind it. */
+export interface Stratum {
+  readonly url: string;
+  readonly rigKey: string;
+}
 
 /** An offer's terms. */
 export interface Offer {
@@ -37,8 +58,11 @@ export interface Offer {
   readonly algorithm: string;
   /** `z`: the minimum denomination accepted. */
   readonly zbit: ZBit;
+  /** `pricing`; absent ⇒ the offer promises no pay. */
+  readonly pricing?: Pricing;
+  /** With `pricing` pot only. */
   readonly reward?: { readonly amount: bigint; readonly unit: string };
-  /** `method` tags, with `reward` only. */
+  /** `method` tags: with `pricing` only, one or more. */
   readonly methods: readonly string[];
   /** Unix seconds; the issuer counts for the reward only notes received strictly before. */
   readonly closes?: number;
@@ -46,6 +70,8 @@ export interface Offer {
   readonly target?: string;
   /** With `target` only: kinds of events referencing the target whose ids the work is bound to. */
   readonly via: readonly number[];
+  /** `stratum` tags, at most 8, only without `target` and `via`. */
+  readonly stratum: readonly Stratum[];
   /** Relays supporting SNP-01, at least one. */
   readonly relays: readonly string[];
   /** `content`: the template the notes commit to through the offer id. */
@@ -64,14 +90,19 @@ export type OfferRule =
   | "z"
   | "relay"
   | "max-relays"
+  | "pricing"
   | "reward"
+  | "stratum"
   | "closes"
   | "target"
   | "well-formed"
   | "method-once"
   | "via-once"
+  | "via"
+  | "stratum-mode"
   | "method"
-  | "via";
+  | "reward-pricing"
+  | "per-note";
 
 /** Each validity condition in the spec's words, as the vectors name it. */
 export const OFFER_RULE_TEXT: Readonly<Record<OfferRule, string>> = Object.freeze({
@@ -80,14 +111,19 @@ export const OFFER_RULE_TEXT: Readonly<Record<OfferRule, string>> = Object.freez
   z: "exactly one z",
   relay: "at least one relay",
   "max-relays": "at most 8 relays",
+  pricing: "at most one pricing",
   reward: "at most one reward",
+  stratum: "at most 8 stratum",
   closes: "at most one closes",
   target: "at most one target",
   "well-formed": "every listed tag well-formed",
   "method-once": "one method tag per method",
   "via-once": "one via tag per kind",
-  method: "method with reward only",
   via: "via with target only",
+  "stratum-mode": "stratum only without target and via",
+  method: "method with pricing only, one or more",
+  "reward-pricing": "reward exactly once with pricing pot, never with per_note or without pricing",
+  "per-note": "per_note with a stratum and exactly one method",
 });
 
 /** What an offer rewards (SNP-04 §Answering an offer): work bound to the offer, to its `target`, or to `via` events. */
@@ -98,17 +134,28 @@ export function rewardMode(offer: Pick<Offer, "target" | "via">): RewardMode {
   return offer.via.length > 0 ? "via" : offer.target !== undefined ? "target" : "offer";
 }
 
-/** The unsigned offer event. Throws when it would not be valid. */
+function pricingTag(p: Pricing): Tag {
+  if (p.case === "pot") return ["pricing", "pot"];
+  if (p.case === "per_note") {
+    const x = p as Extract<Pricing, { case: "per_note" }>;
+    return ["pricing", "per_note", x.rate.toString(), x.cap.toString(), String(x.period)];
+  }
+  return ["pricing", p.case, ...(p as { rest: readonly string[] }).rest];
+}
+
+/** The unsigned offer event: tags g, z, pricing, reward, method…, closes, target, via…, stratum…, relay…. Throws when it would not be valid. */
 export function offerTemplate(o: Offer, createdAt: number): EventTemplate {
   const tags: Tag[] = [
     ["g", o.algorithm],
     ["z", formatZBit(o.zbit)],
   ];
+  if (o.pricing) tags.push(pricingTag(o.pricing));
   if (o.reward) tags.push(["reward", o.reward.amount.toString(), o.reward.unit]);
   for (const m of o.methods) tags.push(["method", m]);
   if (o.closes !== undefined) tags.push(["closes", String(o.closes)]);
   if (o.target !== undefined) tags.push(["target", o.target]);
   for (const v of o.via) tags.push(["via", String(v)]);
+  for (const st of o.stratum) tags.push(["stratum", st.url, st.rigKey]);
   for (const r of o.relays) tags.push(["relay", r]);
   const t = { kind: KIND_OFFER, created_at: createdAt, tags, content: o.template };
   const r = readOffer(t, REGISTRY);
@@ -117,8 +164,11 @@ export function offerTemplate(o: Offer, createdAt: number): EventTemplate {
 }
 
 /**
- * Validates an offer: a signed `kind:1726` event whose tags each appear as many times as stated and are
- * well-formed. Conditions are checked in the order of {@link OfferRule}; the first broken one is returned.
+ * Validates an offer (SNP-04 §The offer): a signed `kind:1726` event; exactly one g and one z; 1 to 8 relays; at
+ * most one pricing, reward, closes and target, at most 8 stratum; every listed tag well-formed, read in tag order;
+ * one method tag per method and one via tag per kind; via with target only; stratum only without target; method tags
+ * with pricing only, one or more; a reward exactly with pricing pot; a per_note offer with a stratum and exactly one
+ * method. The first broken rule is returned.
  */
 export function validateOffer(e: unknown, reg: Registry = REGISTRY): { ok: true; offer: OfferEvent } | { ok: false; rule: OfferRule } {
   if (!verifyEvent(e) || e.kind !== KIND_OFFER) return { ok: false, rule: "signed" };
@@ -126,58 +176,113 @@ export function validateOffer(e: unknown, reg: Registry = REGISTRY): { ok: true;
   return r.ok ? { ok: true, offer: { ...r.offer, event: e } } : r;
 }
 
+function parsePricing(t: string[]): Pricing | undefined {
+  const [name, ...rest] = t;
+  if (!name) return undefined;
+  if (name === "pot") return { case: "pot" };
+  if (name !== "per_note") return { case: name, rest };
+  const [rate, cap, period] = rest;
+  if (rate === undefined || cap === undefined || !isPositiveDecimal(rate) || !isPositiveDecimal(cap)) return undefined;
+  const p = parseNumber(period, MIN_PERIOD);
+  if (p === undefined) return undefined;
+  return { case: "per_note", rate: BigInt(rate), cap: BigInt(cap), period: p };
+}
+
 function readOffer(e: EventTemplate, reg: Registry): { ok: true; offer: Offer } | { ok: false; rule: OfferRule } {
-  const t = (n: string) => tagsNamed(e.tags, n);
   const bad = (rule: OfferRule) => ({ ok: false as const, rule });
   if (e.kind !== KIND_OFFER) return bad("signed");
-  const [g, z, rw, cl, tg, relays] = ["g", "z", "reward", "closes", "target", "relay"].map(t) as string[][][];
-  if (g!.length !== 1) return bad("g");
-  if (z!.length !== 1) return bad("z");
-  if (relays!.length < 1) return bad("relay");
-  if (relays!.length > MAX_RELAYS) return bad("max-relays");
-  if (rw!.length > 1) return bad("reward");
-  if (cl!.length > 1) return bad("closes");
-  if (tg!.length > 1) return bad("target");
-  // every listed tag well-formed
-  const algorithm = g![0]![0] ?? "";
-  const zbit = parseZBit(z![0]![0] ?? "");
-  if (!reg.has(algorithm) || !zbit) return bad("well-formed");
+  const n = (name: string) => tagsNamed(e.tags, name).length;
+  if (n("g") !== 1) return bad("g");
+  if (n("z") !== 1) return bad("z");
+  if (n("relay") < 1) return bad("relay");
+  if (n("relay") > MAX_RELAYS) return bad("max-relays");
+  if (n("pricing") > 1) return bad("pricing");
+  if (n("reward") > 1) return bad("reward");
+  if (n("stratum") > MAX_STRATUM) return bad("stratum");
+  if (n("closes") > 1) return bad("closes");
+  if (n("target") > 1) return bad("target");
+  let algorithm = "";
+  let zbit: ZBit | undefined;
+  let pricing: Pricing | undefined;
   let reward: Offer["reward"];
-  if (rw!.length === 1) {
-    const [amount, unit] = rw![0]!;
-    if (amount === undefined || !isPositiveDecimal(amount) || !unit) return bad("well-formed");
-    reward = { amount: BigInt(amount), unit };
-  }
-  const methods = t("method").map((m) => m[0] ?? "");
-  if (!methods.every((m) => (METHODS as readonly string[]).includes(m))) return bad("well-formed");
-  if (new Set(methods).size !== methods.length) return bad("method-once");
   let closes: number | undefined;
-  if (cl!.length === 1) {
-    const c = cl![0]![0] ?? "";
-    const v = parseNumber(c); // Unix seconds: at most 2^53 − 1
-    if (v === undefined) return bad("well-formed");
-    closes = v;
+  let target: string | undefined;
+  const methods: string[] = [];
+  const via: number[] = [];
+  const stratum: Stratum[] = [];
+  const relays: string[] = [];
+  for (const [name, ...v] of e.tags) {
+    switch (name) {
+      case "g":
+        if (v[0] === undefined || !reg.has(v[0])) return bad("well-formed");
+        algorithm = v[0];
+        break;
+      case "z":
+        zbit = parseZBit(v[0] ?? "");
+        if (!zbit) return bad("well-formed");
+        break;
+      case "reward":
+        if (v[0] === undefined || !isPositiveDecimal(v[0]) || !v[1]) return bad("well-formed");
+        reward = { amount: BigInt(v[0]), unit: v[1] };
+        break;
+      case "pricing":
+        pricing = parsePricing(v);
+        if (!pricing) return bad("well-formed");
+        break;
+      case "stratum": {
+        const st = parseStratum(v);
+        if (!st) return bad("well-formed");
+        stratum.push(st);
+        break;
+      }
+      case "method":
+        if (!v[0]) return bad("well-formed");
+        if (methods.includes(v[0])) return bad("method-once");
+        methods.push(v[0]);
+        break;
+      case "closes":
+        closes = parseNumber(v[0]); // Unix seconds: at most 2^53 − 1
+        if (closes === undefined) return bad("well-formed");
+        break;
+      case "target":
+        if (v[0] === undefined || !isLowerHexOf(v[0], 32)) return bad("well-formed");
+        target = v[0];
+        break;
+      case "via": {
+        if (v[0] === undefined || !isDecimal(v[0]) || v[0].length > 5 || Number(v[0]) > MAX_VIA) return bad("well-formed");
+        const k = Number(v[0]);
+        if (via.includes(k)) return bad("via-once");
+        via.push(k);
+        break;
+      }
+      case "relay":
+        if (v[0] === undefined || !isWssUrl(v[0])) return bad("well-formed");
+        relays.push(v[0]);
+        break;
+    }
   }
-  const target = tg!.length === 1 ? (tg![0]![0] ?? "") : undefined;
-  if (target !== undefined && !isLowerHexOf(target, 32)) return bad("well-formed");
-  const viaRaw = t("via").map((v) => v[0] ?? "");
-  if (!viaRaw.every((v) => isDecimal(v) && Number(v) <= MAX_VIA)) return bad("well-formed");
-  if (new Set(viaRaw).size !== viaRaw.length) return bad("via-once");
-  const relayUrls = relays!.map((r) => r[0] ?? "");
-  if (!relayUrls.every(isWssUrl)) return bad("well-formed");
-  if (methods.length > 0 && !reward) return bad("method");
-  if (viaRaw.length > 0 && target === undefined) return bad("via");
+  if (via.length > 0 && target === undefined) return bad("via");
+  if (stratum.length > 0 && target !== undefined) return bad("stratum-mode");
+  if ((pricing === undefined) !== (methods.length === 0)) return bad("method");
+  if (pricing === undefined && reward) return bad("reward-pricing");
+  if (pricing?.case === "pot" && !reward) return bad("reward-pricing");
+  if (pricing?.case === "per_note") {
+    if (reward) return bad("reward-pricing");
+    if (stratum.length === 0 || methods.length !== 1) return bad("per-note");
+  }
   return {
     ok: true,
     offer: {
       algorithm,
-      zbit,
+      zbit: zbit!,
+      ...(pricing ? { pricing } : {}),
       ...(reward ? { reward } : {}),
       methods,
       ...(closes !== undefined ? { closes } : {}),
       ...(target !== undefined ? { target } : {}),
-      via: viaRaw.map(Number),
-      relays: relayUrls,
+      via,
+      stratum,
+      relays,
       template: e.content,
     },
   };

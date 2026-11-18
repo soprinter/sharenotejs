@@ -1,6 +1,7 @@
 /**
- * SNP-06 Mining Providers, over relays: a customer orders notes from a provider, the provider quotes the order with
- * a BOLT11 invoice, mines it once paid and delivers the notes, and the customer checks every note.
+ * SNP-06 Mining Providers, over relays: a customer orders notes from a provider, the provider quotes the order in
+ * msat, the customer pays it by zap (SNP-05 §Zaps), the provider mines it once its own wallet confirms the payment and
+ * delivers the notes, and the customer checks every note. No message carries an invoice.
  *
  * The three rumors — the order (`kind:1724`), the quote (`kind:1725`) and the status (`kind:1731`) — with build,
  * parse and validate; the order's cost cap and the customer's quote check ({@link checkQuote}); the provider's pure
@@ -18,3 +19,4 @@ export * from "./status.js";
 export * from "./provider.js";
 export * from "./customer.js";
 export * from "./delivery.js";
+export * from "./pay.js";

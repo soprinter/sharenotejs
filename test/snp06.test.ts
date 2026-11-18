@@ -9,7 +9,7 @@ import {
   type Terms,
   Customer,
   DeliveryLedger,
-  IssueError,
+  PriceError,
   KEEP,
   KIND_ORDER,
   KIND_QUOTE,
@@ -18,7 +18,6 @@ import {
   checkDeliveredNote,
   checkQuote,
   decide,
-  invoiceMsat,
   messageTemplate,
   orderCap,
   orderCost,
@@ -39,12 +38,15 @@ import {
   MemoryPhases,
   MemoryProviderStore,
   MemoryReceived,
-  invoiceExpiry,
   mergeStatus,
   statusEnd,
   StatusMergeError,
 } from "../src/snp06/index.js";
-import { NOW, bolt11, SK, pk, pkBytes, vector } from "./helpers.js";
+import { NOW, SK, p3Vector, pk, pkBytes, vector } from "./helpers.js";
+
+const Z = p3Vector("snp06-zap.json");
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const zcases = (kind: string): any[] => Z.cases.filter((c: { kind: string }) => c.kind === kind);
 
 const V = vector("snp06.json");
 const terms = (ev: unknown): Terms => {
@@ -65,7 +67,7 @@ const order: Order = (() => {
 
 /** A provider message as the vectors write it. */
 function compact(m: ProviderMessage): Record<string, unknown> {
-  if (m.type === "quote") return { kind: KIND_QUOTE, e: m.quote.order, invoice: m.quote.invoice, expiration: m.quote.expiration };
+  if (m.type === "quote") return { kind: KIND_QUOTE, e: m.quote.order, amount: m.quote.amountMsat.toString(), expiration: m.quote.expiration };
   return { kind: KIND_STATUS, e: m.status.order, state: m.status.state, notes: [...m.status.notes], ...(m.status.from ? { from: m.status.from } : {}), ...(m.status.reason ? { reason: m.status.reason } : {}) };
 }
 
@@ -85,143 +87,101 @@ describe("snp06 vectors", () => {
     expect({ action: d.action, reason: d.reason ?? null }).toEqual(c.expect);
   });
 
+  // The snps copy's provider and customer scripts and quotes predate SNP-06's zap payment (an invoice per quote): their
+  // current form is snp06-zap.json's, read here through the API.
+  const ps = zcases("provider_script")[0];
+  const psServices = new Map(ps.announcements.map((a: unknown) => {
+    const r = parseProvider(a);
+    if (!r.ok) throw new Error(r.reason);
+    return [r.value.d, termsOf(r.value)];
+  }) as [string, Terms][]);
+  const psKey: string = ps.announcements[0].pubkey;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  async function step(book: OrderBook, i: any): Promise<unknown> {
+    if (i.kind === "expired") return book.expired(i.now); // the ids of the orders to look up, not messages
+    let got: ProviderMessage[] = [];
+    if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => BigInt(i.amount));
+    else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
+    else if (i.kind === "start") got = book.start(i.order, i.now);
+    else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
+    else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
+    else if (i.kind === "unpaid") got = book.unpaid(i.order, i.now);
+    else book.forget(i.now);
+    for (const m of got) expect(makeRumor(messageTemplate(m), psKey).kind).toBe(m.type === "quote" ? KIND_QUOTE : KIND_STATUS);
+    return got.map(compact);
+  }
+
   it("provider_script: every step's messages", async () => {
-    const s = V.provider_script;
-    const book = new OrderBook({ pubkey: P, services: SERVICES, maxOpen: s.max_open, quoteTtl: s.quote_ttl });
-    for (const st of s.steps) {
-      const i = st.input;
-      let got: ProviderMessage[] = [];
-      if (i.kind === "expired") {
-        // the ids of the orders to look up, not messages
-        expect(book.expired(i.now), st.case).toEqual(st.expect);
-        continue;
-      }
-      if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
-      else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
-      else if (i.kind === "start") got = book.start(i.order, i.now);
-      else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
-      else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
-      else if (i.kind === "unpaid") got = book.unpaid(i.order, i.now);
-      else book.forget(i.now);
-      expect(got.map(compact), st.case).toEqual(st.expect);
-      for (const m of got) expect(makeRumor(messageTemplate(m), P).kind).toBe(m.type === "quote" ? KIND_QUOTE : KIND_STATUS);
-    }
+    const book = new OrderBook({ pubkey: psKey, services: psServices, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl });
+    const got = [];
+    for (const st of ps.steps) got.push(await step(book, st.input));
+    expect(got).toEqual(ps.expect.messages);
   });
 
   it("provider_script: a book restarted from its store after every step answers the same", async () => {
-    const s = V.provider_script;
     const store = new MemoryProviderStore();
-    const make = () => new OrderBook({ pubkey: P, services: SERVICES, maxOpen: s.max_open, quoteTtl: s.quote_ttl, store });
-    for (const st of s.steps) {
+    const make = () => new OrderBook({ pubkey: psKey, services: psServices, maxOpen: ps.max_open, quoteTtl: ps.quote_ttl, store });
+    for (const [n, st] of ps.steps.entries()) {
       const book = make();
-      const i = st.input;
-      let got: ProviderMessage[] = [];
-      if (i.kind === "expired") {
-        // the ids of the orders to look up, not messages
-        expect(book.expired(i.now), st.case).toEqual(st.expect);
-        continue;
-      }
-      if (i.kind === "order") got = await book.receive(i.rumor, i.now, () => i.invoice);
-      else if (i.kind === "paid") got = book.paid(i.order, i.settled_at, i.now);
-      else if (i.kind === "start") got = book.start(i.order, i.now);
-      else if (i.kind === "mined") got = book.mined(i.order, i.record, i.now);
-      else if (i.kind === "stop") got = book.stop(i.order, i.reason, i.now);
-      else if (i.kind === "unpaid") got = book.unpaid(i.order, i.now);
-      else book.forget(i.now);
-      expect(got.map(compact), st.case).toEqual(st.expect);
+      expect(await step(book, st.input), st.case).toEqual(ps.expect.messages[n]);
       expect(make().entries(), st.case).toEqual(book.entries());
     }
   });
 
-  it.each<{ case: string; invoice: string; now: number; quote_ttl: number; expiry: number | null; ok: boolean }>(V.provider_invoices)(
-    "provider invoice: $case → $ok",
-    async (c) => {
-      expect(invoiceExpiry(c.invoice) ?? null).toBe(c.expiry);
-      const book = new OrderBook({ pubkey: P, services: SERVICES, quoteTtl: c.quote_ttl });
-      const r = orderRumor({ ...order, expiration: c.now + 3600 }, O.pubkey, c.now);
-      const got = await book.receive(r, c.now, () => c.invoice).then(
-        (m) => m,
-        (e: unknown) => e,
-      );
-      if (c.ok) expect((got as ProviderMessage[]).map(compact)).toEqual([{ kind: KIND_QUOTE, e: r.id, invoice: c.invoice, expiration: c.now + c.quote_ttl }]);
-      else {
-        expect(got).toBeInstanceOf(IssueError);
-        expect(book.get(r.id)).toBeUndefined();
-      }
-    },
-  );
-
-  it.each<{ case: string; order: Rumor; quote: Rumor; announcement: unknown; now: number; network: string; margin: number; paid_before: boolean; expect: { pay: boolean; reason: string | null } }>(V.quotes)(
-    "quote: $case",
-    (c) => {
-      const po = parseOrder(c.order);
-      if (!po.ok) throw new Error(po.error);
-      const r = checkQuote({ quote: c.quote, order: po.order, orderId: eventId(c.order), terms: terms(c.announcement), now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before });
-      expect({ pay: r.pay, reason: r.pay ? null : r.reason }).toEqual(c.expect);
-    },
-  );
+  it.each(zcases("quote"))("quote: $case", (c) => {
+    const po = parseOrder(c.order);
+    if (!po.ok) throw new Error(po.error);
+    const r = checkQuote({ quote: c.quote, order: po.order, orderId: eventId(c.order), terms: terms(c.announcement), now: c.now, margin: c.margin, paidBefore: c.paid_before });
+    expect({ pay: r.pay, reason: r.pay ? null : r.reason }).toEqual(c.expect);
+  });
 
   it.each<{ case: string; rumor: Rumor; valid: boolean }>(V.statuses)("status: $case", (c) => {
     expect(parseStatus(c.rumor) !== undefined).toBe(c.valid);
   });
 
+  const cs = zcases("customer_script")[0];
+  const csTerms = terms(cs.announcement);
+  function custStep(c: Customer, i: { kind: string; rumor: Rumor; now: number }): unknown {
+    if (i.kind === "quote") {
+      const q = c.quote(i.rumor, i.now);
+      return { pay: q.pay, state: c.phase, ...(q.pay ? {} : { reason: q.reason }) };
+    }
+    if (i.kind === "paid") {
+      c.paid();
+      return { state: c.phase };
+    }
+    const r = c.status(i.rumor);
+    return r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
+  }
+
   it("customer_script: every step's result", () => {
-    const s = V.customer_script;
     const ledger = new DeliveryLedger();
     const customers = new Map<string, Customer>();
-    for (const [name, r] of Object.entries(s.orders as Record<string, Rumor>)) {
+    for (const [name, r] of Object.entries(cs.orders as Record<string, Rumor>)) {
       const p = parseOrder(r);
       if (!p.ok) throw new Error(p.error);
-      customers.set(name, new Customer({ order: p.order, orderId: eventId(r), terms: MAIN, ledger, network: s.network, margin: s.margin }));
+      customers.set(name, new Customer({ order: p.order, orderId: eventId(r), terms: csTerms, ledger, margin: cs.margin }));
     }
-    for (const st of s.steps) {
-      const c = customers.get(st.order)!;
-      const i = st.input;
-      let got: unknown;
-      if (i.kind === "quote") {
-        const q = c.quote(i.rumor, i.now);
-        got = { pay: q.pay, state: c.phase, ...(q.pay ? {} : { reason: q.reason }) };
-      } else if (i.kind === "paid") {
-        c.paid();
-        got = { state: c.phase };
-      } else {
-        const r = c.status(i.rumor);
-        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
-      }
-      expect(got, st.case).toEqual(st.expect);
-    }
+    expect(cs.steps.map((st: { order: string; input: never }) => custStep(customers.get(st.order)!, st.input))).toEqual(cs.expect.results);
     expect(customers.get("O")!.counted().length).toBe(3);
   });
 
   it("customer_script: customers and a ledger restarted from their stores after every step answer the same", () => {
-    const s = V.customer_script;
     const received = new MemoryReceived();
     const checked = new MemoryChecked();
     const phases = new MemoryPhases();
     const orders = new Map<string, { order: Order; id: string }>();
-    for (const [name, r] of Object.entries(s.orders as Record<string, Rumor>)) {
+    for (const [name, r] of Object.entries(cs.orders as Record<string, Rumor>)) {
       const p = parseOrder(r);
       if (!p.ok) throw new Error(p.error);
       orders.set(name, { order: p.order, id: eventId(r) });
     }
-    for (const st of s.steps) {
+    cs.steps.forEach((st: { case: string; order: string; input: never }, n: number) => {
       const ledger = new DeliveryLedger(undefined, { received, checked });
       const o = orders.get(st.order)!;
-      const c = new Customer({ order: o.order, orderId: o.id, terms: MAIN, ledger, network: s.network, margin: s.margin, store: phases });
-      const i = st.input;
-      let got: unknown;
-      if (i.kind === "quote") {
-        const q = c.quote(i.rumor, i.now);
-        got = { pay: q.pay, state: c.phase, ...(q.pay ? {} : { reason: q.reason }) };
-      } else if (i.kind === "paid") {
-        c.paid();
-        got = { state: c.phase };
-      } else {
-        const r = c.status(i.rumor);
-        got = r === undefined ? null : { state: r.phase, checks: r.notes.map(checkOf), ...(r.reason ? { reason: r.reason } : {}), ...(r.resend ? { resend: true } : {}) };
-      }
-      expect(got, st.case).toEqual(st.expect);
-    }
+      const c = new Customer({ order: o.order, orderId: o.id, terms: csTerms, ledger, margin: cs.margin, store: phases });
+      expect(custStep(c, st.input), st.case).toEqual(cs.expect.results[n]);
+    });
     expect(new DeliveryLedger(undefined, { received, checked }).counted(orders.get("O")!.id).length).toBe(3);
   });
 
@@ -326,20 +286,22 @@ describe("snp06 orders", () => {
 });
 
 describe("snp06 quotes", () => {
-  it("templates round-trip; invoices read from the HRP", () => {
-    const q = { order: V.order_id, invoice: bolt11(), expiration: NOW + 600 };
+  it("templates round-trip; the amount is a positive msat decimal, unbounded, exact past 2^53", () => {
+    const q = { order: V.order_id, amountMsat: 1000n, expiration: NOW + 600 };
     expect(parseQuote(quoteTemplate(q, NOW))).toEqual(q);
-    expect(() => quoteTemplate({ ...q, invoice: "" }, NOW)).toThrow(TypeError);
+    expect(() => quoteTemplate({ ...q, amountMsat: 0n }, NOW)).toThrow(TypeError);
     expect(parseQuote({ kind: KIND_STATUS, tags: quoteTemplate(q, NOW).tags })).toBeUndefined();
-    expect(invoiceMsat(bolt11(), "lnbc")).toBe(1000n);
-    expect(invoiceMsat("LNTBS25U1QQQ", "lntbs")).toBe(2_500_000n);
-    expect(invoiceMsat(bolt11(), "bc")).toBeUndefined();
-    expect(invoiceMsat("lnbc10n", "lnbc")).toBeUndefined();
+    const big = 2n ** 200n + 1n;
+    expect(parseQuote(quoteTemplate({ ...q, amountMsat: big }, NOW))?.amountMsat).toBe(big);
+    for (const a of ["01", "-1", "1.0", "1e3", " 1", "", "１"]) expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", a], ["expiration", String(NOW)]] }), a).toBeUndefined();
+    expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", "1"], ["amount", "1"], ["expiration", String(NOW)]] })).toBeUndefined();
+    // an invoice tag is no part of a quote (R-0): a quote carrying only an invoice is not valid
+    expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["invoice", "lnbc10n1x"], ["expiration", String(NOW)]] })).toBeUndefined();
   });
 
   it("the default margin is 60 s", () => {
-    const q = makeRumor(quoteTemplate({ order: V.order_id, invoice: bolt11("lnbc10n", NOW, 60), expiration: NOW + 60 }, NOW), P);
-    const c = { quote: q, order, orderId: V.order_id, terms: MAIN, network: "lnbc", paidBefore: false };
+    const q = makeRumor(quoteTemplate({ order: V.order_id, amountMsat: 1000n, expiration: NOW + 60 }, NOW), P);
+    const c = { quote: q, order, orderId: V.order_id, terms: MAIN, paidBefore: false };
     expect(checkQuote({ ...c, now: NOW })).toEqual({ pay: false, reason: "expiring" });
     expect(checkQuote({ ...c, now: NOW - 1 })).toMatchObject({ pay: true });
   });
@@ -380,17 +342,22 @@ describe("snp06 order book", () => {
     expect(() => new OrderBook({ ...cfg, quoteTtl: 0 })).toThrow(TypeError);
   });
 
-  it("an issuer without an invoice leaves the order unheld; one that throws sends nothing and ends no order", async () => {
+  it("a pricer without a price leaves the order unheld; one that throws or asks above the cap sends nothing", async () => {
     const book = new OrderBook(cfg);
     expect(await book.receive(O, NOW, () => undefined)).toEqual([]);
     expect(book.get(V.order_id)).toBeUndefined();
-    await book.receive(O, NOW, async () => bolt11());
-    expect(book.get(V.order_id)).toMatchObject({ taken: true, quote: { invoice: bolt11(), expiration: NOW + 600 }, paid: false });
+    for (const bad of [0n, -1n, 1001n]) {
+      // the cap is 1 sat = 1000 msat: a provider MUST NOT ask more
+      expect(await book.receive(O, NOW, () => bad).catch((e: unknown) => e), String(bad)).toBeInstanceOf(PriceError);
+      expect(book.get(V.order_id)).toBeUndefined();
+    }
+    await book.receive(O, NOW, async () => 1000n);
+    expect(book.get(V.order_id)).toMatchObject({ taken: true, quote: { amountMsat: 1000n, expiration: NOW + 600 }, paid: false });
     const other = makeRumor({ ...O, created_at: NOW + 1 }, O.pubkey);
     const err = await book.receive(other, NOW + 600, () => {
       throw new Error("wallet down");
     }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(IssueError);
+    expect(err).toBeInstanceOf(PriceError);
     expect(book.get(other.id)).toBeUndefined();
     expect(book.get(V.order_id)?.state).toBeUndefined(); // expired, not ended before its lookup
     expect(book.expired(NOW + 600)).toEqual([V.order_id]);
@@ -399,7 +366,7 @@ describe("snp06 order book", () => {
   it("concurrent receives of one order make one order", async () => {
     const book = new OrderBook(cfg);
     let n = 0;
-    const issue = async () => bolt11("lnbc10n", NOW, 600, "qpzry"[n++ % 5]);
+    const issue = async () => BigInt(900 + (n++ % 5));
     const [a, b] = await Promise.all([book.receive(O, NOW, issue), book.receive(O, NOW, issue)]);
     expect(a.map(compact)).toEqual(b.map(compact));
     expect(book.open()).toBe(1);
@@ -407,8 +374,8 @@ describe("snp06 order book", () => {
 
   it("a resent quote keeps its rumor; a stop needs a taken order and a stop reason", async () => {
     const book = new OrderBook(cfg);
-    const [q1] = await book.receive(O, NOW, () => bolt11());
-    const [q2] = await book.receive(O, NOW + 5, () => bolt11("lnbc10n", NOW, 600, "z"));
+    const [q1] = await book.receive(O, NOW, () => 1000n);
+    const [q2] = await book.receive(O, NOW + 5, () => 999n);
     expect(makeRumor(messageTemplate(q2!), P).id).toBe(makeRumor(messageTemplate(q1!), P).id);
     expect(book.stop(V.order_id, "busy" as never, NOW + 6)).toEqual([]);
     expect(book.stop("00".repeat(32), "stopped", NOW + 6)).toEqual([]);
@@ -433,12 +400,12 @@ describe("snp06 order book", () => {
 describe("snp06 customer", () => {
   it("needs the order's id and a provider service", () => {
     const ledger = new DeliveryLedger();
-    expect(() => new Customer({ order, orderId: "x", terms: MAIN, ledger, network: "lnbc" })).toThrow(TypeError);
-    expect(() => new Customer({ order: { ...order, service: "31725:x:main" }, orderId: V.order_id, terms: MAIN, ledger, network: "lnbc" })).toThrow(TypeError);
+    expect(() => new Customer({ order, orderId: "x", terms: MAIN, ledger })).toThrow(TypeError);
+    expect(() => new Customer({ order: { ...order, service: "31725:x:main" }, orderId: V.order_id, terms: MAIN, ledger })).toThrow(TypeError);
   });
 
   it("paid only after a quote was accepted; a failed status carries its reason", () => {
-    const c = new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(), network: "lnbc" });
+    const c = new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger() });
     c.paid();
     expect(c.phase).toBe("placed");
     const st = makeRumor(statusTemplate({ order: V.order_id, state: "failed", reason: "unavailable", notes: [] }, NOW), P);
@@ -502,14 +469,14 @@ describe("R3-A-09 terms of the order's version", () => {
     expect(others.length).toBeGreaterThan(0);
     for (const c of others) {
       const other = terms(c.announcement);
-      expect(() => checkQuote({ quote: c.quote, order, orderId: V.order_id, terms: other, now: c.now, network: c.network, margin: c.margin, paidBefore: c.paid_before }), c.case).toThrow(TermsVersionError);
-      expect(() => new Customer({ order, orderId: V.order_id, terms: other, ledger: new DeliveryLedger(), network: "lnbc" }), c.case).toThrow(TermsVersionError);
+      expect(() => checkQuote({ quote: c.quote, order, orderId: V.order_id, terms: other, now: c.now, margin: c.margin, paidBefore: c.paid_before }), c.case).toThrow(TermsVersionError);
+      expect(() => new Customer({ order, orderId: V.order_id, terms: other, ledger: new DeliveryLedger() }), c.case).toThrow(TermsVersionError);
       const po = parseOrder(c.order);
       if (!po.ok) throw new Error(po.error);
-      expect(() => new Customer({ order: po.order, orderId: eventId(c.order), terms: other, ledger: new DeliveryLedger(), network: "lnbc" })).not.toThrow();
+      expect(() => new Customer({ order: po.order, orderId: eventId(c.order), terms: other, ledger: new DeliveryLedger() })).not.toThrow();
     }
     for (const bad of [{ ...MAIN, version: undefined }, { ...MAIN, address: undefined }, { ...MAIN, address: `${order.service}x` }])
-      expect(() => new Customer({ order, orderId: V.order_id, terms: bad, ledger: new DeliveryLedger(), network: "lnbc" })).toThrow(TermsVersionError);
+      expect(() => new Customer({ order, orderId: V.order_id, terms: bad, ledger: new DeliveryLedger() })).toThrow(TermsVersionError);
   });
 });
 
@@ -535,7 +502,7 @@ describe("R4-B-04 status deltas", () => {
     const received = new MemoryReceived();
     const checked = new MemoryChecked();
     const phases = new MemoryPhases();
-    const open = () => new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(undefined, { received, checked }), network: "lnbc", store: phases });
+    const open = () => new Customer({ order, orderId: V.order_id, terms: MAIN, ledger: new DeliveryLedger(undefined, { received, checked }), store: phases });
     const st = (state: "mining" | "done", from: number, ns: string[]) => makeRumor(statusTemplate({ order: V.order_id, state, notes: ns, ...(from ? { from } : {}) }, NOW), P);
     expect(open().status(st("mining", 0, [notes[0]!]))?.resend).toBeUndefined();
     expect(open().held).toBe(1);

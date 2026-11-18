@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FIXTURES, vector } from "./helpers.js";
+import { FIXTURES, p3Vector, vector } from "./helpers.js";
 
 const CLI = join(__dirname, "..", "scripts", "vectors-cli.mjs");
 
@@ -72,54 +72,39 @@ describe("parity CLI over the vectors", () => {
   it("snp03: every announcement is valid, at its address", () => {
     const got = outcomes("snp03.json");
     const want = vector("snp03.json").addresses;
-    for (const k of ["provider", "nsp", "pay", "pay_lightning"]) expect(got[k], k).toMatchObject({ valid: true, address: want[k] });
+    for (const k of ["provider", "pay", "pay_lightning"]) expect(got[k], k).toMatchObject({ valid: true, address: want[k] });
+    expect(got.nsp).toEqual({ valid: false, address: null, usable: null }); // predates NspTerms content
     const v = vector("snp03.json");
+    const nsp = (c: { announcement: { kind: number } }, valid: boolean) => (c.announcement.kind === 31725 ? false : valid);
     v.withdrawal.forEach((c: { case: string; withdrawn: boolean; expired: boolean }, i: number) =>
       expect(got.withdrawal[i], c.case).toEqual({ case: c.case, withdrawn: c.withdrawn, expired: c.expired, live: !c.withdrawn && !c.expired }));
-    v.expiration_edges.forEach((c: { case: string; valid: boolean }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: c.valid }));
-    expect(got.tag_edges).toEqual(v.tag_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
+    v.expiration_edges.forEach((c: { case: string; valid: boolean; announcement: { kind: number } }, i: number) => expect(got.expiration_edges[i], c.case).toEqual({ case: c.case, valid: nsp(c, c.valid) }));
+    expect(got.tag_edges).toEqual(v.tag_edges.map((c: { case: string; valid: boolean; announcement: { kind: number } }) => ({ case: c.case, valid: nsp(c, c.valid) })));
   });
 
-  it("snp04: rules, failing checks and the split", () => {
+  // The snps copies of SNP-04/05/06 predate the pricing tag and SNP-06's zap payment: their sections are null, as
+  // the reference prints them; their cases, ported, are in the P3 files (p3-vectors.test.ts).
+  it("snp04: the file's offer predates the pricing tag", () => {
     const got = outcomes("snp04.json");
-    const want = vector("snp04.json");
-    want.invalid_offers.forEach((r: { rule: string }, i: number) => expect(got.invalid_offers[i].rule).toBe(r.rule));
-    want.not_answering.forEach((r: { fails_check: string }, i: number) => expect(got.not_answering[i].fails).toBe(r.fails_check));
-    const amounts = want.split.amounts;
-    for (const [name, c] of Object.entries<{ identity: string }>(want.contributions)) expect(got.split[c.identity], name).toBe(amounts[name]);
-    expect(got.duplicate.counted).toBe(false);
-    expect(got.offer_edges).toEqual(want.offer_edges.map((c: { case: string; valid: boolean }) => ({ case: c.case, valid: c.valid })));
+    expect(got.offer).toEqual({ valid: false, rule: "method with pricing only, one or more" });
+    for (const k of ["invalid_offers", "offer_edges", "notes", "not_answering", "duplicate", "contributions", "split", "on_target", "via_events"]) expect(got[k], k).toBeNull();
   });
 
-  it("snp05: audit findings and invoices", () => {
-    const got = outcomes("snp05.json");
-    const want = vector("snp05.json");
-    want.receipts.forEach((r: { case: string; expect: string[] }, i: number) => expect(got.receipts[i].findings, r.case).toEqual([...r.expect].sort()));
-    expect(got.equivocation.second_receipt_alone).toEqual(want.equivocation.second_receipt_alone);
-    want.destination_request.invoices.forEach((c: { pay: boolean }, i: number) => expect(got.destination_request.invoices[i].pay).toBe(c.pay));
-    expect(got.destination_request.owed_msat).toBe(want.destination_request.owed_msat);
-    expect(got.malformed).toEqual(want.malformed.map((c: { case: string; malformed: boolean }) => ({ case: c.case, malformed: c.malformed })));
-    expect(got.equivocation_pairs).toEqual(
-      want.equivocation_pairs.map((c: { case: string; equivocation: boolean; cutoff: number; expect: string[][] }) => ({
-        case: c.case,
-        equivocation: c.equivocation,
-        cutoff: c.cutoff,
-        findings: c.expect.map((f) => [...f].sort()),
-      })),
-    );
+  it("snp05: the file's offer predates the pricing tag", () => {
+    expect(outcomes("snp05.json")).toEqual({ offer_valid: false, receipts: null, cutoffs: null, malformed: null, equivocation: null, equivocation_pairs: null });
   });
 
-  it("snp06: delivery checks and the cost", () => {
+  it("snp06: delivery checks, decisions, statuses; the invoice-era scripts null", () => {
     const got = outcomes("snp06.json");
     const want = vector("snp06.json");
     want.rejected.forEach((r: { case: string; check: number }, i: number) => expect(got.rejected[i].check, r.case).toBe(r.check));
     expect(got.order.cost).toBe(want.cost.amount);
     expect(got.delivered.every((d: { passes: boolean }) => d.passes)).toBe(true);
-    expect(got.provider_invoices).toEqual(want.provider_invoices.map((c: { case: string; expiry: number | null; ok: boolean }) => ({ case: c.case, expiry: c.expiry, ok: c.ok })));
+    expect("provider_invoices" in got).toBe(false);
     want.decisions.forEach((c: { case: string; expect: { action: string; reason: string | null } }, i: number) => expect(got.decisions[i], c.case).toEqual({ case: c.case, ...c.expect }));
-    want.provider_script.steps.forEach((c: { case: string; expect: unknown[] }, i: number) => expect(got.provider_script[i].messages, c.case).toEqual(c.expect));
-    want.quotes.forEach((c: { case: string; expect: { pay: boolean; reason: string | null } }, i: number) => expect(got.quotes[i], c.case).toEqual({ case: c.case, ...c.expect }));
-    // R5-D-11: the replacement rule and the split
+    expect(got.provider_script).toBeNull();
+    expect(got.quotes).toBeNull();
+    expect(got.customer_script).toBeNull();
     expect(got.status_merge).toEqual(want.status_merge.map((c: { case: string; expect: unknown }) => ({ case: c.case, merged: c.expect })));
     expect(got.status_split).toEqual(want.status_split.map((c: { case: string; expect: unknown }) => ({ case: c.case, parts: c.expect })));
   });
@@ -178,6 +163,9 @@ describe("parity CLI over the vectors", () => {
   });
 
   it("an extra.json of each kind", () => {
+    const z = p3Vector("snp05-zaps.json").cases;
+    const pot = z.find((c: { kind: string }) => c.kind === "pot_audit");
+    const twoE = z.find((c: { case: string }) => c.case === "pot receipt: two e tags");
     const dir = mkdtempSync(join(tmpdir(), "vectors-cli-"));
     const p = join(dir, "extra.json");
     writeFileSync(
@@ -187,7 +175,6 @@ describe("parity CLI over the vectors", () => {
           { case: "readback 248z", kind: "readback", target: "0000000000000000000000000000000000000000000000000000000000000100" },
           { case: "origin", kind: "origin", url: "https://BÜCHER.Example" },
           { case: "no origin", kind: "origin", url: "https://xn--zz.example" },
-          { case: "invoice", kind: "invoice", hrp: "lnbcrt2220n", network: "lnbc", owed_msat: 222000 },
           { case: "unpaid", kind: "unpaid", origin: "https://api.example", price_header: vector("snp09.json").price_header },
           { case: "counts", kind: "counts_for_reward", closes: null, first_seen: 100, published: 100 },
           { case: "price", kind: "price", header: ["g=sha256d;z=12z00;epoch=7;until=1;period=1;max=16;size=256"] },
@@ -200,8 +187,9 @@ describe("parity CLI over the vectors", () => {
           { case: "ask -0", kind: "ask", rumor: vector("snp08.json").ask_edges.find((c: { case: string }) => c.case === "priority -0").rumor },
           { case: "ask", kind: "ask", rumor: vector("snp08.json").ask_edges[0].rumor },
           { case: "report", kind: "report", rumor: vector("snp08.json").reports[0].rumor },
-          { case: "receipt", kind: "receipt", offer: vector("snp05.json").offer, receipt: vector("snp05.json").receipts[0].receipt },
-          { case: "receipt two e", kind: "receipt", offer: vector("snp05.json").offer, receipt: vector("snp05.json").malformed.find((c: { case: string }) => c.case === "two e tags").receipt },
+          { case: "receipt", kind: "receipt", offer: pot.offer, receipt: pot.receipt },
+          { case: "receipt two e", kind: "receipt", offer: pot.offer, receipt: twoE.receipt },
+          { case: "pot offer", kind: "offer", event: pot.offer },
           ...[0, 7].map((i) => {
             const k = vector("snp09.json").keyed.calls[i];
             return { case: `caller proof ${i}`, kind: "caller_proof", notes: k.notes, auth: k.auth, origin: vector("snp09.json").origin, target: k.target, method: k.method, body: k.body, now: k.now };
@@ -215,7 +203,6 @@ describe("parity CLI over the vectors", () => {
       { case: "readback 248z", kind: "readback", zbit: null },
       { case: "origin", kind: "origin", origin: "https://xn--bcher-kva.example" },
       { case: "no origin", kind: "origin", origin: null },
-      { case: "invoice", kind: "invoice", pay: false },
       { case: "unpaid", kind: "unpaid", status: 402, error: null },
       { case: "counts", kind: "counts_for_reward", counts: true },
       {
@@ -247,13 +234,14 @@ describe("parity CLI over the vectors", () => {
       { case: "no schedule", kind: "epochs", valid: false, steps: [] },
       { case: "no price", kind: "mcp_error", no_price: true, price_header: null, error: null },
       { case: "503.0", kind: "mcp_error", no_price: false, price_header: null, error: null },
-      { case: "offer", kind: "offer", valid: true },
+      { case: "offer", kind: "offer", valid: false }, // predates the pricing tag
       { case: "offer closes 2^53", kind: "offer", valid: false },
       { case: "ask -0", kind: "ask", valid: false },
       { case: "ask", kind: "ask", valid: true },
       { case: "report", kind: "report", valid: true },
       { case: "receipt", kind: "receipt", malformed: false },
       { case: "receipt two e", kind: "receipt", malformed: true },
+      { case: "pot offer", kind: "offer", valid: true },
       { case: "caller proof 0", kind: "caller_proof", ok: true },
       { case: "caller proof 7", kind: "caller_proof", ok: false },
     ]);

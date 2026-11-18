@@ -27,7 +27,6 @@ import {
   unpackProof,
   zchainHash,
 } from "../snp02/index.js";
-import type { Nsp } from "../snp03/index.js";
 
 // ---------------------------------------------------------------------------------------------- messages
 
@@ -253,7 +252,7 @@ export interface ClientContext {
    * The NSP announcement version the client accepted for the stream — the one it subscribed under, or a newer version
    * it has since accepted: its event `id` and its `fee`. A template naming any other version is dropped (check 3).
    */
-  readonly accepted: Pick<Nsp, "fee"> & { readonly id: string };
+  readonly accepted: { readonly fee?: number; readonly id: string };
   /** The tip the client knows from `ChainEvents`, display order (64 lowercase hex). */
   readonly tip: string;
 }

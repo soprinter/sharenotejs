@@ -1,14 +1,18 @@
 /**
  * SNP-03 Announcement: the provider (`kind:31724`), NSP (`kind:31725`) and pay (`kind:31726`) announcements —
  * build, parse and validate — their addresses, the queries that find them, their expiration, and the NIP-09
- * deletions that withdraw them.
+ * deletions that withdraw them. An NSP announcement's content is NspTerms in protojson ({@link parseNsp}, read by
+ * scope; {@link usable}, {@link autoAccept}).
  *
  * @module
  */
 import { isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
-import { type EventTemplate, type NostrEvent, type Tag, isHttpsUrl, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
+import { type EventTemplate, type NostrEvent, type Tag, isWssUrl, tagsNamed, verifyEvent } from "../nostr.js";
 import { type Filter, type Registry, type ZBit, formatZBit, parseZBit } from "../snp01/index.js";
-import { REGISTRY, isAuxAlgorithm } from "../snp02/index.js";
+import { REGISTRY } from "../snp02/index.js";
+import { type Nsp, parseNsp } from "./nsp.js";
+
+export * from "./nsp.js";
 
 /** Provider announcement kind (SNP-06). */
 export const KIND_PROVIDER = 31724;
@@ -18,8 +22,6 @@ export const KIND_NSP = 31725;
 export const KIND_PAY = 31726;
 /** The `d` of a pay announcement for any payment over Lightning. */
 export const LIGHTNING = "lightning";
-/** Parts per million: the largest NSP `fee`. */
-export const PPM = 1_000_000;
 /** How far ahead of its receipt an order's `expiration` may be when a provider announces no `horizon`, seconds. */
 export const DEFAULT_HORIZON = 86_400;
 
@@ -33,8 +35,10 @@ export type AnnouncementFailure =
   | "max"
   | "horizon"
   | "price"
-  | "c"
-  | "fee"
+  | "content"
+  | "nsp-tags"
+  | "groups"
+  | "payment"
   | "pay"
   | "min"
   | "relay"
@@ -75,9 +79,33 @@ export function checkRelays(relays: readonly string[]): void {
   for (const r of relays) if (!isWssUrl(r)) throw new RelayListError(`relay ${JSON.stringify(r)} is not a wss:// URL`);
 }
 
-/** Whether `s` names a chain: its genesis block id, 64 lowercase hex characters. */
-export function isChainId(s: string): boolean {
+/** Whether `s` names a chain as a Pay announcement does: its genesis block id, 64 lowercase hex characters. An NSP announcement names chains by registry ChainId instead (`types.isChainId`). */
+export function isGenesisId(s: string): boolean {
   return isLowerHexOf(s, 32);
+}
+
+/** The longest Lightning address accepted, in bytes. */
+export const MAX_LIGHTNING_ADDRESS = 320;
+
+/**
+ * Whether `s` is a LUD-16 Lightning address `<name>@<domain>`: name one or more of `a-z 0-9 - _ . +`, domain a
+ * lowercase DNS name ({@link isDomain}), the whole at most {@link MAX_LIGHTNING_ADDRESS} bytes.
+ */
+export function isLightningAddress(s: string): boolean {
+  if (new TextEncoder().encode(s).length > MAX_LIGHTNING_ADDRESS) return false;
+  const at = s.indexOf("@");
+  if (at <= 0) return false;
+  return /^[a-z0-9\-_.+]+$/.test(s.slice(0, at)) && isDomain(s.slice(at + 1));
+}
+
+/**
+ * Whether `s` is a lowercase DNS name of at least two dot-joined labels, each 1 to 63 bytes of letters, digits and
+ * inner hyphens, the whole at most 253 bytes. Internationalized names are given in their A-label (xn--) form.
+ */
+export function isDomain(s: string): boolean {
+  if (s.length === 0 || s.length > 253) return false;
+  const labels = s.split(".");
+  return labels.length >= 2 && labels.every((l) => /^[a-z0-9-]{1,63}$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
 }
 
 /** The address of an addressable event: `<kind>:<pubkey>:<d>`. */
@@ -136,9 +164,40 @@ export interface Provider {
   /** How far ahead of its receipt an order's `expiration` may be, seconds; absent ⇒ {@link DEFAULT_HORIZON}. */
   readonly horizon?: number;
   readonly prices: readonly Price[];
+  /** The `payment` tags in order of preference: where orders are paid (absent ⇒ none). */
+  readonly payment?: readonly ProviderPayment[];
   readonly content: string;
   /** When the announcement expires, Unix seconds; absent ⇒ never. */
   readonly expiration?: number;
+}
+
+/** The zap case of a payment method. */
+export const PAYMENT_ZAP = "zap";
+
+/**
+ * A provider's `payment` tag: the tag form of an NSP's PaymentMethod. v1 knows `zap`, with `address` a Lightning
+ * address and `relays` the wss:// relays its receipts go to. A tag of another case is kept with `rest` its remaining
+ * elements, and a payer skips it.
+ */
+export interface ProviderPayment {
+  readonly case: string;
+  readonly address?: string;
+  readonly relays?: readonly string[];
+  readonly rest?: readonly string[];
+}
+
+/** The first payment entry whose case the payer knows (v1: zap): where an order is paid; `undefined` ⇒ the provider key's lightning Pay announcement. */
+export function providerZap(p: Pick<Provider, "payment">): ProviderPayment | undefined {
+  return p.payment?.find((x) => x.case === PAYMENT_ZAP);
+}
+
+function parsePayment(t: string[]): ProviderPayment | undefined {
+  const [c, ...rest] = t;
+  if (!c) return undefined;
+  if (c !== PAYMENT_ZAP) return { case: c, rest };
+  const [address, ...relays] = rest;
+  if (address === undefined || !isLightningAddress(address) || !validRelays(relays)) return undefined;
+  return { case: PAYMENT_ZAP, address, relays };
 }
 
 /** A parsed, signed provider announcement. */
@@ -154,6 +213,7 @@ export function providerTemplate(p: Provider, createdAt: number): EventTemplate 
     ["max", String(p.max)],
     ...(p.horizon === undefined ? [] : [["horizon", String(p.horizon)]]),
     ...p.prices.map((x) => ["price", x.amount.toString(), x.unit, x.algorithm, formatZBit(x.zbit)]),
+    ...(p.payment ?? []).map((x) => (x.case === PAYMENT_ZAP ? ["payment", x.case, x.address!, ...(x.relays ?? [])] : ["payment", x.case, ...(x.rest ?? [])])),
   ];
   const t = { kind: KIND_PROVIDER, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content };
   const r = readProvider(t, REGISTRY);
@@ -200,9 +260,17 @@ function readProvider(e: EventTemplate, reg: Registry): Parsed<Provider> {
     if (prices.some((x) => x.algorithm === algorithm) || !algorithms.some((a) => a.algorithm === algorithm)) return { ok: false, reason: "price" };
     prices.push({ amount: BigInt(amount), unit, algorithm, zbit });
   }
+  const payment: ProviderPayment[] = [];
+  for (const t of tagsNamed(e.tags, "payment")) {
+    const pm = parsePayment(t);
+    if (!pm) return { ok: false, reason: "payment" };
+    payment.push(pm);
+  }
   return {
     ok: true,
-    value: { d, algorithms, max, ...(horizon === undefined ? {} : { horizon }), prices, content: e.content, ...expirationOf(exp.value) },
+    value: {
+      d, algorithms, max, ...(horizon === undefined ? {} : { horizon }), prices, ...(payment.length ? { payment } : {}), content: e.content, ...expirationOf(exp.value),
+    },
   };
 }
 
@@ -211,84 +279,18 @@ export function providersFilter(algorithm: string): Filter {
   return { kinds: [KIND_PROVIDER], "#g": [algorithm] };
 }
 
-// ---------------------------------------------------------------------------------------------- NSP
+// ---------------------------------------------------------------------------------------------- NSP (see nsp.ts)
 
-/** The content of an NSP announcement. */
-export interface Nsp {
-  readonly d: string;
-  /** Parent chains served, by genesis id. */
-  readonly chains: readonly string[];
-  /** SNP-02 algorithms the templates are mined in. */
-  readonly algorithms: readonly string[];
-  /** The SNP-07 endpoint. */
-  readonly url: string;
-  /** The NSP's share of each block reward, parts per million; absent ⇒ none. */
-  readonly fee?: number;
-  readonly content: string;
-  /** When the announcement expires, Unix seconds; absent ⇒ never. */
-  readonly expiration?: number;
-}
-
-/** A parsed, signed NSP announcement. */
-export interface NspAnnouncement extends Nsp {
-  readonly event: NostrEvent;
-}
-
-/** The unsigned NSP announcement. Throws when the content would not validate. */
-export function nspTemplate(n: Nsp, createdAt: number): EventTemplate {
-  const tags: Tag[] = [["d", n.d], ...n.chains.map((c) => ["c", c]), ...n.algorithms.map((g) => ["g", g]), ["url", n.url]];
-  if (n.fee !== undefined) tags.push(["fee", String(n.fee)]);
-  const t = { kind: KIND_NSP, created_at: createdAt, tags: withExpiration(tags, n.expiration), content: n.content };
-  const r = readNsp(t);
-  if (!r.ok) throw new TypeError(`invalid NSP announcement: ${r.reason}`);
-  return t;
-}
-
-/** Validates a signed NSP announcement (SNP-03 §NSP). */
-export function parseNsp(e: unknown): Parsed<NspAnnouncement> {
-  if (!verifyEvent(e)) return { ok: false, reason: "signature" };
-  const r = readNsp(e);
-  return r.ok ? { ok: true, value: { ...r.value, event: e } } : r;
-}
-
-function readNsp(e: EventTemplate): Parsed<Nsp> {
-  if (e.kind !== KIND_NSP) return { ok: false, reason: "kind" };
-  const d = one(e.tags, "d");
-  if (d === undefined) return { ok: false, reason: "d" };
-  const exp = announcementExpiration(e);
-  if (!exp.ok) return exp;
-  const chains = tagsNamed(e.tags, "c").map((c) => c[0] ?? "");
-  if (chains.length === 0 || !chains.every(isChainId) || new Set(chains).size !== chains.length) return { ok: false, reason: "c" };
-  const algorithms = tagsNamed(e.tags, "g").map((g) => g[0] ?? "");
-  if (algorithms.length === 0 || !algorithms.every(isAuxAlgorithm) || new Set(algorithms).size !== algorithms.length) return { ok: false, reason: "g" };
-  const url = one(e.tags, "url");
-  if (url === undefined || !isHttpsUrl(url)) return { ok: false, reason: "url" };
-  const fees = tagsNamed(e.tags, "fee");
-  if (fees.length > 1) return { ok: false, reason: "fee" };
-  let fee: number | undefined;
-  if (fees.length === 1) {
-    const f = fees[0]![0] ?? "";
-    if (!isDecimal(f) || f.length > 7 || Number(f) > PPM) return { ok: false, reason: "fee" };
-    fee = Number(f);
-  }
-  return { ok: true, value: { d, chains, algorithms, url, ...(fee === undefined ? {} : { fee }), content: e.content, ...expirationOf(exp.value) } };
-}
-
-/** The query for NSPs serving a chain. */
+/** The query for NSPs serving a chain (a registry chain id). */
 export function nspsFilter(chain: string): Filter {
   return { kinds: [KIND_NSP], "#c": [chain] };
-}
-
-/** The NIP-01 address a client names an NSP service by: `31725:<pubkey>:<service id>`. */
-export function nspAddress(pubkey: string, d: string): string {
-  return `${KIND_NSP}:${pubkey}:${d}`;
 }
 
 // ---------------------------------------------------------------------------------------------- pay
 
 /** A payment destination. */
 export interface Destination {
-  /** `lightning` (a Lightning address or LNURL) or `onchain` (an address on the chain), or a method this SDK does not know. */
+  /** v1: `lightning` (a Lightning address or LNURL); a tag of another method is kept and skipped by payers. */
   readonly method: string;
   readonly destination: string;
 }
@@ -350,14 +352,12 @@ export function isLightningDestination(s: string): boolean {
 function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   if (e.kind !== KIND_PAY) return { ok: false, reason: "kind" };
   const d = one(e.tags, "d");
-  if (d === undefined || (d !== LIGHTNING && !isChainId(d))) return { ok: false, reason: "d" };
+  if (d === undefined || (d !== LIGHTNING && !isGenesisId(d))) return { ok: false, reason: "d" };
   const exp = announcementExpiration(e);
   if (!exp.ok) return exp;
   const pay: Destination[] = [];
   for (const [method, destination] of tagsNamed(e.tags, "pay")) {
-    if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" };
-    if (d === LIGHTNING && method !== "lightning") return { ok: false, reason: "pay" };
-    if (method === "lightning" && !isLightningDestination(destination)) return { ok: false, reason: "pay" };
+    if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" }; // any method: an announcement is public
     pay.push({ method, destination });
   }
   if (pay.length === 0) return { ok: false, reason: "pay" };
@@ -372,6 +372,11 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
   if (!validRelays(relays)) return { ok: false, reason: "relay" };
   return { ok: true, value: { d, pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
+}
+
+/** The first lightning destination: where a payer pays by this announcement; `undefined` ⇒ it pays nothing. */
+export function lightningDestination(p: Pick<Pay, "pay">): Destination | undefined {
+  return p.pay.find((x) => x.method === LIGHTNING);
 }
 
 /** The first destination whose method the payer supports, or `undefined`. */
@@ -412,7 +417,7 @@ export function minDue(p: Pay, amount: bigint, unit: string): Due {
 // ---------------------------------------------------------------------------------------------- versions
 
 /** A parsed announcement of any of the three kinds. */
-export type Announcement = ProviderAnnouncement | NspAnnouncement | PayAnnouncement;
+export type Announcement = ProviderAnnouncement | Nsp | PayAnnouncement;
 
 /** Validates a signed announcement by its kind: {@link parseProvider}, {@link parseNsp} or {@link parsePay}. */
 export function parseAnnouncement(e: unknown, reg: Registry = REGISTRY): Parsed<Announcement> {

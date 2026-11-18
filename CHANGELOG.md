@@ -6,6 +6,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Ports plan-nspd P3 (go-sharenote `p3/types` a35ab07, `p3/snp03-05` 715dee5) with parity on every case of
+`types.json` and `testdata/vectors-p3/*.json` (copied into `test/fixtures/vectors-p3` with a MANIFEST). **Breaking**
+(R-0: nothing is kept for old clients).
+
+### Added
+
+- `types` (sharenote.types.v1): `ChainId` grammar, the built-in `ChainRegistry` (z-chain and six chains on main net
+  and regtest), `parseAddress` / `checkPayoutScript` / `addressOf` (P2PKH, P2WPKH where segwit; P2SH, P2WSH, taproot
+  and FA BE 6D 6D refused), `checkGroup` (roles, parent gate, networks, chain-id aliasing, aux separation within
+  height 8, the group's version mask), chain-tagged `Amount` (bigint, 40 digits, never mixed), every refusal a
+  `TypesError` with the vectors' class as `code`.
+- `snp03`: NSP content `NspTerms` in protojson read by a strict scoped reader (duplicate keys, lowerCamel names and
+  nesting past 64 refused; unknowns kept per path inside groups and payment entries), `usable` / `usableGroups`,
+  `autoAccept`, `newer`, `groupNewest`, `groupIdTaken`, `marshalTerms`, `nspContentTemplate`; provider `payment`
+  tags (`providerZap`); `lightningDestination`, `isLightningAddress`, `isDomain`.
+- `snp04`: `pricing` (pot, per_note, unknown cases), `stratum` tags, `pays`, `perNote`, periods, `spendCap`,
+  `partAmounts`, `lnGuestPay`, `parseUsername`, `parseOptions`.
+- `snp05`: per_note parts (`partTemplate`, `auditPeriod`, part equivocation), zaps (`canonicalZapRequest`,
+  `descriptionHash`, `parseZapRequest`, `checkInvoice`, `received`, `zapRelays`, `payoutDestination`), settles
+  (`parseSettles`, `planSettles`, `checkPayout`).
+- `snp06`: quotes in msat, `whereToPay`, `orderZap`, `OrderBook.payment` (taken, or held for refund) and `refunded`.
+
+### Changed
+
+- NSP announcements carry NspTerms content (old `url` / `fee` tags gone); offers need `pricing` with `method`; pay
+  tags of any method are kept (a secret under any method refused); `isChainId` of snp03 is `isGenesisId`.
+- `snp06` quotes carry `amount` (msat), not an invoice; `OrderBook.receive` takes a pricer (`PriceError`);
+  `checkQuote` and `Customer` take no network.
+
+### Removed
+
+- The SNP-05 destination request DM and every BOLT11 parser (`hrpAmountMsat`, `invoiceHrp`, `invoiceMsat`,
+  `invoiceExpiry`, `checkInvoiceAnswer`, …).
+
 ## [5.6.0] - 2026-11-16
 
 Follows snps R5, the spec track (`snps` vectors at `r5-spec`: SNP-07 client check 3 bounds the outputs' sum to 64
