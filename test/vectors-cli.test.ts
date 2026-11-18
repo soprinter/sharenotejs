@@ -222,17 +222,11 @@ describe("parity CLI over the vectors", () => {
     ]);
   });
 
-  it("has outcomes for every vector file but types.json, which it refuses (types-vectors.test.ts checks it)", () => {
+  it("has outcomes for every vector file, types.json and descriptors.json included (P3 R1 COR-01)", () => {
     for (const n of readdirSync(FIXTURES).filter((f) => f.endsWith(".json"))) {
       const r = cli(join(FIXTURES, n));
-      if (n === "types.json") {
-        expect(r.status, n).toBe(1);
-        expect(r.stdout, n).toBe("");
-        expect(r.stderr, n).toContain("no outcomes defined for types.json");
-      } else {
-        expect(r.stderr, n).toBe("");
-        expect(r.status, n).toBe(0);
-      }
+      expect(r.stderr, n).toBe("");
+      expect(r.status, n).toBe(0);
     }
   });
 

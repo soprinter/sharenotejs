@@ -26,7 +26,7 @@ describe("conformance fixtures", () => {
 
   it("covers every snps vector file", () => {
     expect(files).toEqual([
-      "snp01.json", "snp02-merged.json", "snp03-nsp.json", "snp03.json", "snp04.json", "snp05.json",
+      "descriptors.json", "snp01-events.json", "snp01.json", "snp02-merged.json", "snp03-nsp.json", "snp03.json", "snp04.json", "snp05.json",
       "snp06.json", "snp07.json", "snp08-asks.json", "snp08.json", "snp09.json", "types.json",
     ]);
   });
