@@ -141,6 +141,11 @@ export interface Nsp {
   readonly info?: Info;
   readonly requiredCapabilities: readonly string[];
   readonly capabilities: readonly string[];
+  /**
+   * The top-level keys of NspTerms this reader does not know, sorted by key: shown, never compared (SNP-03
+   * §Encoding). A must-understand addition comes with a top-level required capability.
+   */
+  readonly unknowns: readonly Unknown[];
   readonly content: string;
   readonly event: NostrEvent;
 }
@@ -240,11 +245,13 @@ export function parseNsp(e: unknown): Parsed<Nsp> {
   };
 }
 
-type Content = Pick<Nsp, "groups" | "payment" | "info" | "requiredCapabilities" | "capabilities">;
+type Content = Pick<Nsp, "groups" | "payment" | "info" | "requiredCapabilities" | "capabilities" | "unknowns">;
 
 function readContent(top: JsonObject): Content | undefined {
   try {
-    for (const k of top.keys) if (!TOP_KEYS.includes(k)) return undefined;
+    const unknowns: Unknown[] = [];
+    for (const k of top.keys) if (!TOP_KEYS.includes(k)) unknowns.push({ path: k, value: canonicalJson(top.get(k)!) });
+    unknowns.sort((a, b) => cmpCodePoints(a.path, b.path));
     const lists = new JsonObject();
     for (const k of ["required_capabilities", "capabilities"]) if (top.has(k)) lists.vals.set(k, top.get(k)!);
     const caps = strictDecode<NspTerms>(lists, "NspTerms").value;
@@ -276,7 +283,7 @@ function readContent(top: JsonObject): Content | undefined {
         }
       }
     }
-    return { groups, payment, ...(info ? { info } : {}), requiredCapabilities: caps.requiredCapabilities, capabilities: caps.capabilities };
+    return { groups, payment, ...(info ? { info } : {}), requiredCapabilities: caps.requiredCapabilities, capabilities: caps.capabilities, unknowns };
   } catch (err) {
     if (err instanceof ProtoJsonError) return undefined;
     throw err;
@@ -387,7 +394,30 @@ export type Unusable =
   | "payment"
   | "price"
   | "capability"
-  | "no-endpoint";
+  | "no-endpoint"
+  | "group-id-taken";
+
+/** The English sentence of each {@link Unusable} code: a UI keys its own translations by the code. */
+export const UNUSABLE_TEXT: Readonly<Record<Unusable, string>> = {
+  absent: "no such group",
+  "id-repeated": "id repeated within the announcement",
+  malformed: "malformed",
+  id: "id is not 1 to 64 bytes of [a-z0-9._-]",
+  capability: "a required capability is unknown",
+  model: "model unset",
+  pricing: "pricing unset",
+  parent: "parent not in the registry, or without the parent role",
+  algorithm: "algorithm is not the registry's for parent",
+  aux: "aux chain repeated or the parent",
+  "fee-entries": "a ChainFee missing, repeated or for a chain outside the group",
+  "parent-fee": "parent fee unset",
+  ppm: "ppm outside 1 to 1000000",
+  "fee-script": "fee script not accepted",
+  price: "price is not a Lightning msat amount from 1 to 2^64 - 1, or min_hours is 0",
+  payment: "hourly without a known payment method that pays the price's unit",
+  "no-endpoint": "no usable endpoint",
+  "group-id-taken": "id taken by another address of the announcer",
+};
 
 /** A group as a reader uses it: the parent, the aux chains it is offered, the endpoints it may try, the hourly price. */
 export interface UsableGroup {
@@ -401,7 +431,32 @@ export interface UsableGroup {
   readonly price?: Amount;
 }
 
-const knowsAll = (r: Reader, caps: readonly string[]): boolean => caps.every((c) => r.capabilities.includes(c));
+/** The most names a capability list holds (SNP-03 §Capabilities). */
+export const MAX_CAPABILITIES = 32;
+
+const CAPABILITY_RE = /^snp[0-9]{2}\.[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * Whether `s` is a capability name: `snp<NN>.<feature>`, the feature a lowercase letter then up to 31 of `a-z 0-9 -`
+ * (SNP-03 §Capabilities). Case-sensitive; nothing is trimmed. A name outside the grammar is unknown to every reader.
+ */
+export function isCapability(s: string): boolean {
+  return CAPABILITY_RE.test(s);
+}
+
+/**
+ * What of a required list `r` does not know: the first name outside the grammar or the reader's list, or the count
+ * when the list holds more than {@link MAX_CAPABILITIES} names (never known); `undefined` when it knows them all.
+ */
+function unknownCapability(r: Reader, caps: readonly string[]): string | undefined {
+  if (caps.length > MAX_CAPABILITIES) return `${caps.length} names, more than ${MAX_CAPABILITIES}`;
+  return caps.find((c) => !isCapability(c) || !r.capabilities.includes(c));
+}
+
+const knowsAll = (r: Reader, caps: readonly string[]): boolean => unknownCapability(r, caps) === undefined;
+
+/** The largest hourly price a group may ask, in msat: 2^64 − 1 (the credit carry is a uint64, SNP-07 §Crediting). */
+export const MAX_HOURLY_PRICE_MSAT = (1n << 64n) - 1n;
 
 /** Whether a client may try `e`: an https url with no path, a 32-byte receipt_pubkey, every required capability known. An endpoint that is not is skipped, never tried. */
 export function endpointUsable(e: Endpoint, r: Reader): boolean {
@@ -429,8 +484,8 @@ export function nspZap(n: Nsp): Zap | undefined {
  * fails. Unset means unknown: an absent model, pricing or parent fee, or a case `r` does not know, is never read as
  * free or fee-less. An aux chain `r` cannot take is not offered; the group stays usable.
  */
-export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: UsableGroup } | { ok: false; reason: Unusable } {
-  const bad = (reason: Unusable) => ({ ok: false as const, reason });
+export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: UsableGroup } | { ok: false; reason: Unusable; detail?: string } {
+  const bad = (reason: Unusable, detail?: string) => ({ ok: false as const, reason, ...(detail === undefined ? {} : { detail }) });
   const matching = n.groups.filter((g) => g.id === id);
   if (matching.length === 0) return bad("absent");
   if (matching.length > 1) return bad("id-repeated");
@@ -438,7 +493,10 @@ export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: Usable
   if (!g.terms) return bad("malformed");
   if (!isGroupId(id)) return bad("id");
   const pg = g.terms;
-  if (!knowsAll(r, n.requiredCapabilities) || !knowsAll(r, pg.requiredCapabilities)) return bad("capability");
+  for (const caps of [n.requiredCapabilities, pg.requiredCapabilities]) {
+    const unknown = unknownCapability(r, caps);
+    if (unknown !== undefined) return bad("capability", unknown);
+  }
   const svc = pg.service;
   if (!svc) return bad("model");
   if (!svc.feeOnly && !svc.hourly) return bad("pricing");
@@ -465,7 +523,7 @@ export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: Usable
       try {
         checkPayoutScript(c!, f.ppmFee.script);
       } catch (e) {
-        if (e instanceof TypesError) return bad("fee-script");
+        if (e instanceof TypesError) return bad("fee-script", e.code);
         throw e;
       }
     }
@@ -478,7 +536,7 @@ export function usable(n: Nsp, id: string, r: Reader): { ok: true; value: Usable
     } catch (e) {
       if (!(e instanceof TypesError)) throw e;
     }
-    if (!price || price.unit !== Unit.LIGHTNING_MSAT || price.isZero || svc.hourly.minHours === 0) return bad("price");
+    if (!price || price.unit !== Unit.LIGHTNING_MSAT || price.isZero || price.value > MAX_HOURLY_PRICE_MSAT || svc.hourly.minHours === 0) return bad("price");
     if (!nspZap(n)) return bad("payment");
   }
   const endpoints = pg.endpoints.filter((e) => endpointUsable(e, r));
@@ -545,6 +603,23 @@ export type AskReason =
   | "capabilities"
   | "payment"
   | "old-unusable";
+
+/** The English sentence of each {@link AskReason} code: a UI keys its own translations by the code. */
+export const ASK_TEXT: Readonly<Record<AskReason, string>> = {
+  "old-unusable": "the accepted version's group is not usable",
+  removed: "group removed",
+  unknown: "an unknown in the compared scope",
+  unusable: "group unusable in the new version",
+  "higher-fee": "a fee raised or added",
+  pricing: "pricing case changed",
+  "price-unit": "price in another unit or chain",
+  "higher-price": "price or min_hours raised",
+  changed: "id, parent, algorithm or aux set changed",
+  script: "a fee script changed",
+  endpoints: "endpoints changed (url, priority or required capabilities)",
+  capabilities: "required capabilities changed",
+  payment: "payment methods changed",
+};
 
 const ppmOf = (f: ChainFee): number => (f.noFee ? 0 : f.ppmFee ? f.ppmFee.ppm : MAX_FEE_PPM + 1);
 const bytesEq = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);

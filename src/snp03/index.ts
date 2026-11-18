@@ -402,10 +402,10 @@ const MSAT_PER: Readonly<Record<string, bigint>> = { sat: 1000n, msat: 1n };
 /**
  * Compares a payment of `amount` in `unit` with `p`'s `min` (SNP-03 §Pay): only in the same unit, or between `sat`
  * and `msat` (1 sat = 1000 msat); any other unit is `none`. Units are compared exactly (`SAT` is not `sat`). A
- * negative amount is no payment: `none`.
+ * zero or negative amount is nothing to pay: `none` (a zap's amount is positive).
  */
 export function minDue(p: Pay, amount: bigint, unit: string): Due {
-  if (amount < 0n) return "none";
+  if (amount <= 0n) return "none";
   if (!p.min) return "pay";
   let [m, a] = [p.min.amount, amount];
   if (p.min.unit !== unit) {

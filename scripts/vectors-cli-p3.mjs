@@ -91,14 +91,20 @@ async function outcome(c) {
     // ------------------------------------------------------------ SNP-03
     case "nsp": {
       const n = snp03.parseNsp(ev(c.event));
-      return n.ok ? { valid: true, usable: snp03.usableGroups(n.value, snp03.defaultReader()) } : { valid: false, usable: null };
+      return n.ok
+        ? { valid: true, usable: snp03.usableGroups(n.value, snp03.defaultReader()), unknowns: n.value.unknowns.map((u) => u.path) }
+        : { valid: false, usable: null, unknowns: null };
     }
     case "nsp_group": {
       const u = snp03.usable(mustNsp(c.event), c.group, snp03.defaultReader());
-      return u.ok ? { usable: true, aux: u.value.aux.map((a) => a.id), endpoints: u.value.endpoints.map((e) => e.url) } : { usable: false, aux: null, endpoints: null };
+      return u.ok
+        ? { usable: true, reason: null, aux: u.value.aux.map((a) => a.id), endpoints: u.value.endpoints.map((e) => e.url) }
+        : { usable: false, reason: u.reason, aux: null, endpoints: null };
     }
-    case "auto_accept":
-      return { auto_acceptable: snp03.autoAcceptable(mustNsp(c.old), mustNsp(c.new), c.group, snp03.defaultReader()) };
+    case "auto_accept": {
+      const why = snp03.autoAccept(mustNsp(c.old), mustNsp(c.new), c.group, snp03.defaultReader());
+      return { auto_acceptable: why === undefined, reason: why ?? null };
+    }
     case "group_id": {
       const vs = c.versions.map(mustNsp);
       return { taken: snp03.groupIdTaken(vs[c.index ?? 0], vs, c.group) };

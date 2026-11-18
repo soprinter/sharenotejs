@@ -35,7 +35,10 @@ describe("protojson reader: JSON abuse", () => {
     expect(Object.getPrototypeOf(r.value.groups[0]!.terms)).toBeNull();
     expect(r.value.groups[0]!.unknowns.map((u) => u.path)).toEqual(["__proto__", "constructor"]);
     expect(snp03.usableGroups(r.value)).toEqual(["scrypt-main", "other"]); // an unknown in a group never breaks it
-    expect(parse(BASE.replace("{", '{"__proto__":{},'))).toEqual({ ok: false, reason: "content" }); // unknown in NspTerms itself
+    const top = parse(BASE.replace("{", '{"__proto__":{"polluted":true},'));
+    expect(top.ok && top.value.unknowns).toEqual([{ path: "__proto__", value: '{"polluted":true}' }]); // unknown in NspTerms itself: kept, ignored
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(top.ok && snp03.usableGroups(top.value)).toEqual(["scrypt-main", "other"]);
   });
 
   it("a duplicate key anywhere makes the content not protojson — two readers would disagree", () => {
@@ -69,7 +72,8 @@ describe("protojson reader: JSON abuse", () => {
       const r = parse(BASE.replace('"value":"50000"', `"value":${v}`));
       return r.ok ? snp03.usableGroups(r.value) : r.reason;
     };
-    expect(priced('"' + "9".repeat(40) + '"')).toEqual(["scrypt-main", "other"]);
+    expect(priced('"' + "9".repeat(40) + '"')).toEqual(["other"]); // a valid Amount, but past 2^64 − 1 msat: unusable
+    expect(priced('"18446744073709551615"')).toEqual(["scrypt-main", "other"]); // 2^64 − 1, the most
     expect(priced('"' + "1" + "0".repeat(40) + '"')).toEqual(["other"]); // 41 digits
     expect(priced("50000")).toEqual(["other"]); // a number for a string field: malformed
     expect(priced('"050000"')).toEqual(["other"]);

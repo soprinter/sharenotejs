@@ -91,6 +91,12 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
 - `reportRumors` refuses a report where any single worker or block fits in no part alone, in any position, with
   `ReportItemSizeError` (a RangeError, `code` `report-item-size`), and never returns a part above `maxBytes`
   (finding P3.7c-JS-1, fixed alike in go-sharenote c8acd30). Parity CLI: the `report_split` kind.
+- P3 R1 snp03: `usable` names a stable kebab reason code (`UNUSABLE_TEXT`, `group-id-taken` included) and a
+  `detail` (the capability, or the `TypesError` code of a refused fee script); `ASK_TEXT` for `autoAccept`'s codes;
+  an unknown top-level key of NspTerms is ignored and kept in `Nsp.unknowns` (no longer invalid); capability names
+  follow `^snp[0-9]{2}\.[a-z][a-z0-9-]{0,31}$` (`isCapability`) and a required list holds at most 32
+  (`MAX_CAPABILITIES`); an hourly price above 2^64 − 1 msat is unusable (`MAX_HOURLY_PRICE_MSAT`); `minDue` of an
+  amount of 0 is `none`. Parity CLI: `reason` on `nsp_group` and `auto_accept`, `unknowns` on `nsp`.
 
 ### Removed
 
