@@ -384,6 +384,7 @@ describe("receipts bind the submission bytes (P3F3-1)", () => {
     const r = snp07.signReceipt(b, sk7, new Uint8Array(32));
     const s = c.submitted;
     const sub = (digest: Uint8Array): snp07.Submitted => ({
+      receiptPubkey: b.receiptPubkey,
       submitter: b.submitter,
       announcer: b.announcer,
       group: b.group,
@@ -461,8 +462,8 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
     const r = snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "withheld"], ["claim", c1, "lost"])), wvs);
     expect([r.claims.map((x) => x.chain), r.unknown.map((x) => [x.chain, x.claim])]).toEqual([[c0], [[c1, "lost"]]]);
     const j = snp07.judge([r]);
-    // the unknown claim is not counted; the known withheld one is over an accepted, delivered answer: did not land
-    expect([snp07.against(j, r.announcer), snp07.countStanding(j, r.announcer, "not-landed")]).toEqual([0, 1]);
+    // the unknown claim is not counted; the known withheld one is over an accepted, delivered answer: handed on
+    expect([snp07.against(j, r.announcer), snp07.countStanding(j, r.announcer, "handed-on")]).toEqual([0, 1]);
     expect(whyOf(() => snp07.verifyBlockReport(resign(wev, wev.content, with2(["claim", c0, "lost"], ["claim", c1, "stolen"])), wvs))).toBe("claim-version");
     expect(snp07.isUnknownVersion((() => {
       try {

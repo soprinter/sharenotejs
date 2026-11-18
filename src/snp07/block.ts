@@ -90,16 +90,17 @@ export function checkSubmissionSize(n: number): Refusal | undefined {
 /**
  * The NSP's block check (SNP-07 §Blocks steps 3–4, B-5) of a submission for the template it holds, under the
  * group's SNP-02 algorithm, after the size check and the template lookup. Pure. Returns the check (chains each to
- * submit unless their reason is set) and, when the submission is refused, the refusal: block-malformed (header or
- * zchain_leaf of the wrong size), template-unknown (token, announcement or id not `t`'s), block-malformed (more
- * AuxCommits than `t` has — step 2's part on `t`, {@link templateAdmits}, P3F6-5) or target-not-met before the proof
- * of work (never signable), then block-malformed or coinbase-mismatch after it (signable).
+ * submit unless their reason is set) and, when the submission is refused, the refusal: first step 2's part on `t`
+ * ({@link templateAdmits}, P3F6-5, P3R7-COR-06) — template-unknown (token, announcement or id not `t`'s) or
+ * block-malformed (more AuxCommits than `t` has) —, then step 3's block-malformed (header or zchain_leaf of the wrong
+ * size) or target-not-met before the proof of work (never signable), then block-malformed or coinbase-mismatch after it (signable).
  */
 export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, reg: ChainRegistry = defaultChainRegistry()): { check: BlockCheck; refusal?: Refusal } {
   const none: BlockCheck = { pow: new Uint8Array(32), chains: [] };
-  if (m.header.length !== HEADER_SIZE || m.zchainLeaf.length !== 32) return { check: none, refusal: new Refusal("block-malformed", "header or zchain_leaf of the wrong size") };
+  // step 2's part on t first, in the spec's order (P3R7-COR-06), as the wire path does; then step 3's sizes
   const admitted = admitted07(t, bytesEqual(m.templateId, t.id) && bytesEqual(m.token, t.token) && m.announcement === t.announcement, m.aux.length);
   if (admitted) return { check: none, refusal: admitted };
+  if (m.header.length !== HEADER_SIZE || m.zchainLeaf.length !== 32) return { check: none, refusal: new Refusal("block-malformed", "header or zchain_leaf of the wrong size") };
   const hdr = m.header;
   if (headerBits(hdr) !== t.bits) return { check: none, refusal: new Refusal("target-not-met", "the header's bits are not the template's") };
   let c: { pow: Uint8Array; chains: ChainBlock[] };

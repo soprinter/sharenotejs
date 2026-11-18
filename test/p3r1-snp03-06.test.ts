@@ -6,7 +6,7 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp04 from "../src/snp04/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
-import { NOW, SK, sk, vector } from "./helpers.js";
+import { NOW, SK, paidZaps, sk, vector } from "./helpers.js";
 
 // ---------------------------------------------------------------------------------------------- SNP-03
 
@@ -218,7 +218,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
   // the zap judged after `paid` — an earlier issuer zap per period it settled (P3F6-4: what is paid follows from the zaps)
   const judge1 = (z: snp05.PayoutZap, l: snp05.Ledger, paid: number[] = []) => {
     const earlier = paid.map((p) => zap([["payee", l.payee()], ["settles", id(p), "10"]], 10n, ISSUER, 1));
-    const vs = snp05.judgePayouts([...earlier, z], l);
+    const vs = snp05.judgePayouts(paidZaps([...earlier, z]), l);
     const v = vs[vs.length - 1]!;
     return { spans: v.spans, refused: v.refused, error: v.error };
   };
@@ -244,8 +244,8 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
 
   it("a replayed payout never pays a period twice, inside a range included", () => {
     const range = zap([["payee", PAYEE], ["settles", id(1), "30", id(3)]], 30n);
-    expect(verdict(range, ledger(), [3])).toEqual({ spans: [], refused: [{ index: 0, reason: "paid" }] });
-    expect(verdict(zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n), ledger(), [2])).toEqual({ spans: [], refused: [{ index: 0, reason: "paid" }] });
+    expect(verdict(range, ledger(), [3])).toEqual({ spans: [], refused: [{ index: 0, reason: "already-paid" }] });
+    expect(verdict(zap([["payee", PAYEE], ["settles", id(2), "10"]], 10n), ledger(), [2])).toEqual({ spans: [], refused: [{ index: 0, reason: "already-paid" }] });
   });
 
   it("settles: a 5th element is ignored; a 4th that is not an id is not in form", () => {
@@ -313,15 +313,15 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const at = (amountMsat: bigint, t: string[][]): snp05.PayoutZap => ({ id: id(2), createdAt: 2, signer: ISSUER, amountMsat, tags: t });
     // the last zap's verdict, judged after `earlier` (P3F6-4); a zap-level refusal throws, as the old check did
     const checkLn = (zz: snp05.PayoutZap, guest: string, l: snp05.LnLedger, earlier: snp05.PayoutZap[] = []) => {
-      const vs = snp05.judgeLnPayouts([...earlier, zz], guest, l);
-      const v = vs.find((x) => x.zap === zz)!;
+      const vs = snp05.judgeLnPayouts(paidZaps([...earlier, zz]), guest, l);
+      const v = vs.find((x) => x.paid.zap === zz)!;
       if (v.error) throw v.error;
       return { periods: v.periods, refused: v.refused };
     };
     expect(checkLn(z, "alice@example.com", ln())).toEqual({ periods: [p1, p2], refused: [] });
     // replayed: the paid period is refused alone, the other still settles (P3F5-4)
     const paidP2 = { ...at(7n, tags([p2])), id: id(1), createdAt: 1 };
-    expect(checkLn(z, "alice@example.com", ln(), [paidP2])).toEqual({ periods: [p1], refused: [{ index: 1, reason: "paid" }] });
+    expect(checkLn(z, "alice@example.com", ln(), [paidP2])).toEqual({ periods: [p1], refused: [{ index: 1, reason: "already-paid" }] });
     expect(() => checkLn(z, "bob@example.com", ln())).toThrow(snp05.PayeeError); // forged payee
     expect(() => checkLn({ ...z, signer: PAYEE }, "alice@example.com", ln())).toThrow(snp05.PayoutSignerError); // a stranger's zap
     expect(() => checkLn(at(10n, tags([p1, { ...p1, msat: 5n }])), "alice@example.com", ln())).toThrow(snp05.SettlesError); // one period twice

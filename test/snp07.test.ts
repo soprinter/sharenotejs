@@ -105,6 +105,7 @@ function receipt(j: Any): snp07.SubmitReceipt {
 const versions = (js: Any[]): snp07.AnnouncedVersion[] =>
   (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), groups: v.groups ?? [], receiptKeys: (v.receipt_keys ?? []).map((k: string) => fixedHex(k, 32)) }));
 const submitted = (s: Any): snp07.Submitted => ({
+  receiptPubkey: fixedHex(s.receipt_pubkey ?? "", 32),
   submitter: fixedHex(s.submitter, 32),
   announcer: fixedHex(s.announcer, 32),
   group: s.group,
@@ -224,7 +225,7 @@ describe("snp07 vectors through the source", () => {
       const an = fixedHex(c.input.against, 32);
       const n = (st: snp07.Standing) => snp07.countStanding(j, an, st);
       const blocks = j.map((b) => ({ announcer: toHex(b.announcer), chain: b.claim.chain, block: toHex(b.claim.block), claim: b.claim.claim, receipt_digest: toHex(b.receiptDigest), standing: b.standing, text: b.text }));
-      expect({ valid, blocks, against: snp07.against(j, an), not_landed: n("not-landed"), unconfirmed: n("unconfirmed"), unverified: n("unverified"), landed: n("landed") }, c.case).toEqual(c.expect);
+      expect({ valid, blocks, against: snp07.against(j, an), handed_on: n("handed-on"), unconfirmed: n("unconfirmed"), unverified: n("unverified"), landed: n("landed") }, c.case).toEqual(c.expect);
     }
     for (const c of V.adjust) {
       let got: Any;
@@ -679,7 +680,7 @@ describe("snp07 receipt signatures: malleability and forgery", () => {
   it("answerCounts: a missing receipt, a valid one for another submission, a valid one for this one", () => {
     const b = freshBody();
     const r = signed(b);
-    const s = submitted(validReceiptCase.submitted);
+    const s = { ...submitted(validReceiptCase.submitted), receiptPubkey: b.receiptPubkey }; // the endpoint called signs with RSK
     expect(errOf(() => snp07.answerCounts(undefined, myKeys(b), s))).toBe("receipt-other");
     expect(errOf(() => snp07.answerCounts(r, myKeys(b), s))).toBeNull();
     expect(errOf(() => snp07.answerCounts(r, myKeys(b), { ...s, token: Uint8Array.of(1) }))).toBe("receipt-other");
@@ -1084,7 +1085,7 @@ describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, fal
   it("receiptNames: a signed refusal the own check does not give is false-refusal, checked after every naming rule", () => {
     const b = freshBody();
     const r = signed(b);
-    const s = submitted(validReceiptCase.submitted);
+    const s = { ...submitted(validReceiptCase.submitted), receiptPubkey: b.receiptPubkey }; // the endpoint called signs with RSK
     expect(errOf(() => snp07.receiptNames(r, s))).toBeNull();
     const refused = signed({ ...b, chains: b.chains.map((c, i) => (i === 0 ? { ...c, reason: "coinbase-mismatch" } : c)) });
     expect(errOf(() => snp07.receiptNames(refused, s))).toBe("false-refusal");

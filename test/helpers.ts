@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bigIntToBytes, fromHex, sha256Hex, utf8ToBytes } from "../src/bytes.js";
 import { getPublicKey, signEvent } from "../src/nostr.js";
-import { descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
+import { type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
 import type { OrderBook, ProviderMessage } from "../src/snp06/index.js";
 
 /** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
@@ -42,6 +42,14 @@ export const sk = (n: bigint): Uint8Array => bigIntToBytes(n, 32);
 export const pk = (n: bigint): string => getPublicKey(sk(n));
 export const pkBytes = (n: bigint): Uint8Array => fromHex(pk(n));
 export const NOW = 1731000000;
+
+/**
+ * A payout zap paid once (P3F7-4): its zap receipt at `receiptCreatedAt` with id `receiptId` — by default the request's
+ * own created_at and id, so a test written in request order keeps its order under the payment order.
+ */
+export const paidZap = (zap: PayoutZap, receiptCreatedAt = zap.createdAt ?? 0, receiptId = zap.id ?? ""): PaidZap => ({ zap, receiptId, receiptCreatedAt });
+/** Every zap paid once, each its own receipt ({@link paidZap}). */
+export const paidZaps = (zaps: readonly PayoutZap[]): PaidZap[] => zaps.map((z) => paidZap(z));
 
 /**
  * A provider script's "paid" step (as Go's and the vectors CLI's): a new payment of the order's quoted amount (1 msat

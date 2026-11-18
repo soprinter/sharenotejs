@@ -119,9 +119,13 @@ describe("snp09 price header", () => {
   it("whitespace, repeated lines, unknown keys, order, optional fields", () => {
     const two = parsePriceHeader([` g=sha256d ; z=12z00;epoch=7;until=1731003600;period=3600;max=16;foo=bar `, `max=16;period=3600;until=1731003600;epoch=7;z=10z00;g=scrypt`]);
     expect(two).toMatchObject({ ok: true, value: { prices: [{ g: "sha256d" }, { g: "scrypt", z: { z: 10, cc: 0 } }] } });
-    const opt = parsePriceHeader(`${base};size=4096;keyed=1;session=600`);
-    expect(opt).toMatchObject({ ok: true, value: { service: { size: 4096, keyed: true, session: 600 } } });
+    const opt = parsePriceHeader(`${base};size=4096;keyed=1`);
+    expect(opt).toMatchObject({ ok: true, value: { service: { size: 4096, keyed: true } } });
     if (opt.ok) expect(parsePriceHeader(formatPriceHeader(opt.value))).toEqual(opt);
+    const sess = parsePriceHeader(`${base};session=600`);
+    expect(sess).toMatchObject({ ok: true, value: { service: { session: 600 } } });
+    if (sess.ok) expect(parsePriceHeader(formatPriceHeader(sess.value))).toEqual(sess);
+    expect(parsePriceHeader(`${base};keyed=1;session=600`)).toEqual({ ok: false, reason: "keyed-session" }); // P3F7-3
     expect(parsePriceHeader(`g=sha256d-aux;z=12z00;epoch=7;until=1;period=1;max=16;size=2048`).ok).toBe(true);
   });
 

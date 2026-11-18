@@ -16,7 +16,7 @@ import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { RumorTextError, wrap, wrapWith, secretKeySealer } from "../src/snp08/index.js";
 import { MAX_CALLER_AUTH, readCallerAuth } from "../src/snp09/index.js";
-import { NOW, SK, pk, sk, vector } from "./helpers.js";
+import { NOW, SK, paidZaps, pk, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -225,7 +225,7 @@ describe("block report standings: the first that applies, the strongest kept (P3
   const ref = (c: { claim: string; state: number; delivered: boolean; stillHeld: boolean }, v: snp07.Landed): snp07.Standing => {
     if (c.claim === "false-refusal") return "accusation";
     if (v === "yes") return "landed";
-    if (c.state !== snp07.State.PENDING || c.delivered) return "not-landed";
+    if (c.state !== snp07.State.PENDING || c.delivered) return "handed-on";
     if (!c.stillHeld) return "unconfirmed";
     if (v === "unknown") return "unverified";
     return "accusation";
@@ -253,8 +253,8 @@ describe("block report standings: the first that applies, the strongest kept (P3
     expect(t("withheld", PENDING, "accusation")).toBe("received it and never sent it");
     expect(t("late", PENDING, "accusation")).toBe("sent it too late");
     expect(t("false-refusal", PENDING, "accusation")).toBe("refused a valid block");
-    expect(t("withheld", ACCEPTED, "not-landed")).toBe("accepted, did not land");
-    expect(t("withheld", PENDING, "not-landed")).toBe("said delivered, did not land");
+    expect(t("withheld", ACCEPTED, "handed-on")).toBe("its node accepted the block"); // P3F7-9: only what the receipt proves
+    expect(t("withheld", PENDING, "handed-on")).toBe("said it delivered the block");
     expect(t("late", PENDING, "unconfirmed")).toBe("pending once, not confirmed by a second receipt"); // P3F6S7-4
     expect(t("late", PENDING, "unverified")).toBe("not yet seen out of the main chain");
     expect(t("late", PENDING, "landed")).toBe("the block is in the main chain");
@@ -262,7 +262,7 @@ describe("block report standings: the first that applies, the strongest kept (P3
 
   it("property: judge keeps each block's strongest standing, whatever order and duplicates (P3F4S7-1, P3F6-3)", () => {
     const an = new Uint8Array(32).fill(7);
-    const rank: Record<snp07.Standing, number> = { landed: 1, "not-landed": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
+    const rank: Record<snp07.Standing, number> = { landed: 1, "handed-on": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
     const claim = fc.record({
       block: fc.integer({ min: 0, max: 3 }),
       claim: fc.constantFrom(...claims),
@@ -288,7 +288,7 @@ describe("block report standings: the first that applies, the strongest kept (P3
         const view = (_chain: string, block: Uint8Array) => viewOf.get(block[0]!)!;
         const j = snp07.judge(reports, view);
         const want = (st: snp07.Standing) => [...best.values()].filter((x) => x === st).length;
-        for (const st of ["accusation", "landed", "not-landed", "unconfirmed", "unverified"] as const) expect(snp07.countStanding(j, an, st), st).toBe(want(st));
+        for (const st of ["accusation", "landed", "handed-on", "unconfirmed", "unverified"] as const) expect(snp07.countStanding(j, an, st), st).toBe(want(st));
         expect(snp07.judge([...reports].reverse(), view)).toEqual(j); // order-free
       }),
       { numRuns: 300 },
@@ -507,7 +507,7 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
   };
   // the verdict of the last zap, judged after the earlier ones (P3F6-4: what is paid follows from the zaps)
   const last = (zs: S.PayoutZap[], l: S.Ledger) => {
-    const v = S.judgePayouts(zs, l).at(-1)!;
+    const v = S.judgePayouts(paidZaps(zs), l).at(-1)!;
     return { spans: v.spans, refused: v.refused };
   };
 
@@ -518,18 +518,18 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
     expect(last([z], l)).toEqual({ spans: [{ offer: "o", pot: false, from: 1, to: 1 }], refused: [{ index: 1, reason: "amount" }] });
   });
 
-  it("a short tag leaves its period open: a later zap settles it; a retry of a settled one is refused paid", () => {
+  it("a short tag leaves its period open: a later zap settles it; a retry of a settled one is refused already-paid", () => {
     const l = ledger({ 1: 10n, 2: 10n });
     const first = zap([["settles", id(1), "10"], ["settles", id(2), "9"]]);
     expect(last([first], l).spans.map((s) => s.from)).toEqual([1]);
     const later = zap([["settles", id(2), "10"]]);
     expect(last([first, later], l)).toEqual({ spans: [{ offer: "o", pot: false, from: 2, to: 2 }], refused: [] });
-    expect(last([first, later, zap([["settles", id(1), "10"]])], l).refused).toEqual([{ index: 0, reason: "paid" }]);
+    expect(last([first, later, zap([["settles", id(1), "10"]])], l).refused).toEqual([{ index: 0, reason: "already-paid" }]);
   });
 
-  it("paid before amount: a retry with a changed amount still says paid (P3F5O-2)", () => {
+  it("already-paid before amount: a retry with a changed amount still says already-paid (P3F5O-2)", () => {
     const l = ledger({ 1: 10n });
-    expect(last([zap([["settles", id(1), "10"]]), zap([["settles", id(1), "11"]])], l).refused).toEqual([{ index: 0, reason: "paid" }]);
+    expect(last([zap([["settles", id(1), "10"]]), zap([["settles", id(1), "11"]])], l).refused).toEqual([{ index: 0, reason: "already-paid" }]);
   });
 
   it("property: <paid> is exactly the good tags' msat; never two good tags over one period", () => {
@@ -539,7 +539,7 @@ describe("payouts in two levels: a refused tag settles nothing and blocks nothin
         const l = ledger(owed);
         const earlier = paid.map((p) => zap([["settles", id(p), String(p)]]));
         const tags = periods.map((p, i) => ["settles", id(p), String(BigInt(p) + BigInt(skew[i]!) > 0n ? BigInt(p) + BigInt(skew[i]!) : 1n)]);
-        const vs = S.judgePayouts([...earlier, zap(tags)], l);
+        const vs = S.judgePayouts(paidZaps([...earlier, zap(tags)]), l);
         const v = vs.at(-1)!;
         const good = tags.filter((_, i) => !v.refused.some((r) => r.index === i));
         expect(v.paidMsat).toBe(good.reduce((s, t) => s + BigInt(t[2]!), 0n));

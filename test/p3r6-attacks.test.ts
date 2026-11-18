@@ -11,7 +11,7 @@ import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { verifyCallerProof } from "../src/snp09/index.js";
-import { SK, sk, vector } from "./helpers.js";
+import { SK, paidZap, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -20,7 +20,7 @@ const id = (n: number) => n.toString(16).padStart(64, "0");
 
 // ---------------------------------------------------------------------------------------------- SNP-05 (P3F6-4)
 
-describe("judgePayouts: one pure function in (created_at, id) order (P3F6-4)", () => {
+describe("judgePayouts: one pure function in payment order (P3F6-4, P3F7-4)", () => {
   const ISSUER = "e1".repeat(32);
   const PAYEE = "cd".repeat(32);
   // periods 1..8 of offer "o", 10 msat each; id(k) the final part of period k, id(100 + k) a non-final part of it
@@ -36,14 +36,10 @@ describe("judgePayouts: one pure function in (created_at, id) order (P3F6-4)", (
     },
     owed: (s) => (s.pot ? 0n : BigInt(s.to - s.from + 1) * 10n),
   };
-  const zap = (n: number, createdAt: number, tags: string[][]): S.PayoutZap => ({
-    id: id(n),
-    createdAt,
-    signer: ISSUER,
-    amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n),
-    tags: [["payee", PAYEE], ...tags],
-  });
-  const view = (vs: S.PayoutVerdict[]) => vs.map((v) => [v.zap.id, !v.error, v.spans, v.refused, v.paidMsat]);
+  // zap request n, paid once: its zap receipt at paidAt (the request's own created_at orders nothing, P3F7-4)
+  const zap = (n: number, paidAt: number, tags: string[][]): S.PaidZap =>
+    paidZap({ id: id(n), createdAt: 1, signer: ISSUER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ...tags] }, paidAt, id(n));
+  const view = (vs: S.PayoutVerdict[]) => vs.map((v) => [v.paid.zap.id, !v.error, v.spans, v.refused, v.paidMsat]);
 
   it("property: the verdicts and <paid> never depend on the order the zaps arrive in", () => {
     const tag = fc.oneof(
@@ -55,7 +51,7 @@ describe("judgePayouts: one pure function in (created_at, id) order (P3F6-4)", (
     fc.assert(
       fc.property(zaps, fc.nat(), (zs, seed) => {
         const all = zs.map(([at, tags], i) => zap(i + 1, at, tags));
-        const shuffled = [...all].sort((a, b) => ((parseInt(a.id!, 16) * 7919 + seed) % 13) - ((parseInt(b.id!, 16) * 7919 + seed) % 13));
+        const shuffled = [...all].sort((a, b) => ((parseInt(a.zap.id!, 16) * 7919 + seed) % 13) - ((parseInt(b.zap.id!, 16) * 7919 + seed) % 13));
         const one = S.judgePayouts(all, ledger);
         expect(view(S.judgePayouts(shuffled, ledger))).toEqual(view(one));
         expect(view(S.judgePayouts([...all].reverse(), ledger))).toEqual(view(one));
@@ -65,15 +61,6 @@ describe("judgePayouts: one pure function in (created_at, id) order (P3F6-4)", (
       }),
       { numRuns: 400 },
     );
-  });
-
-  it("the judging order is (created_at, id): a later zap request never takes a period an earlier one settled", () => {
-    const early = zap(9, 1, [["settles", id(2), "10"]]);
-    const late = zap(1, 2, [["settles", id(2), "10"]]); // a lower id, but a later created_at
-    const vs = S.judgePayouts([late, early], ledger);
-    expect(vs.map((v) => [v.zap.id, v.refused])).toEqual([[id(9), []], [id(1), [{ index: 0, reason: "paid" }]]]);
-    // equal created_at: the lower id first
-    expect(S.judgePayouts([zap(5, 1, [["settles", id(3), "10"]]), zap(4, 1, [["settles", id(3), "10"]])], ledger).map((v) => v.zap.id)).toEqual([id(4), id(5)]);
   });
 
   it("a single tag names a period only through its final part: a non-final part is not-final, never 'named twice' (COR-03)", () => {
@@ -108,23 +95,19 @@ describe("judgePayouts: one pure function in (created_at, id) order (P3F6-4)", (
     expect(v!.refused).toEqual([{ index: 0, reason: "not-final" }]);
   });
 
-  it("ln: payouts are judged the same way: in order, the earlier zap request keeps the period", () => {
+  it("ln: payouts are judged the same way: in payment order, the first paid keeps the period", () => {
     const OFFER = "ab".repeat(32);
     const ln: S.LnLedger = { issuer: () => ISSUER, owed: (o, s) => (o === OFFER && s % 10 === 0 && s < 100 ? { end: s + 10, msat: 5n } : undefined) };
-    const lz = (n: number, at: number, starts: number[]): S.PayoutZap => ({ ...S.lnGuestPayout("g@example.com", starts.map((s) => ({ offer: OFFER, start: s, end: s + 10, msat: 5n }))), signer: ISSUER, id: id(n), createdAt: at });
+    const lz = (n: number, at: number, starts: number[]): S.PaidZap =>
+      paidZap({ ...S.lnGuestPayout("g@example.com", starts.map((s) => ({ offer: OFFER, start: s, end: s + 10, msat: 5n }))), signer: ISSUER, id: id(n), createdAt: 1 }, at, id(n));
     const zs = [lz(1, 3, [0, 10]), lz(2, 1, [10]), lz(3, 2, [20, 0])];
     const a = S.judgeLnPayouts(zs, "g@example.com", ln);
     const b = S.judgeLnPayouts([...zs].reverse(), "g@example.com", ln);
-    expect(a.map((v) => [v.zap.id, v.refused, v.paidMsat])).toEqual(b.map((v) => [v.zap.id, v.refused, v.paidMsat]));
-    expect(a.map((v) => [v.zap.id, v.paidMsat])).toEqual([[id(2), 5n], [id(3), 10n], [id(1), 0n]]);
+    expect(a.map((v) => [v.paid.zap.id, v.refused, v.paidMsat])).toEqual(b.map((v) => [v.paid.zap.id, v.refused, v.paidMsat]));
+    expect(a.map((v) => [v.paid.zap.id, v.paidMsat])).toEqual([[id(2), 5n], [id(3), 10n], [id(1), 0n]]);
     expect(a.reduce((s, v) => s + v.paidMsat, 0n)).toBe(15n);
   });
 
-  it("parseZapRequest reads the id the judging order needs", () => {
-    const e = signEvent(S.zapRequestTemplate({ payee: "ab".repeat(32), amountMsat: 10n, relays: ["wss://r.example"], tags: [], content: "", createdAt: 5 }), sk(SK.ISSUER));
-    const r = S.parseZapRequest(e);
-    expect(r.ok && [r.zap.id, r.zap.createdAt]).toEqual([e.id, 5]);
-  });
 });
 
 // ---------------------------------------------------------------------------------------------- SNP-03 (P3F6-2)
@@ -157,7 +140,7 @@ describe("Pay destinations: LNURL hosts are DNS names; payers dial only public a
     expect(decodeLnurl(bech32Encode("lnurl", utf8ToBytes("https://ln.example/e")))).toBe("https://ln.example/e");
   });
 
-  it("isSecretDestination decodes %HH repeatedly, also for any method", () => {
+  it("isSecretDestination decodes %HH once, also for any method; an escape left is a secret (P3F7-1)", () => {
     for (const d of ["%6Eostr+walletconnect://x", "x?%2573%2565cret=1", "SECRET%3d"]) expect(isSecretDestination(d), d).toBe(true);
     expect(isSecretDestination("x?secre%74")).toBe(false);
   });

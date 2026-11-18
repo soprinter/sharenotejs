@@ -169,6 +169,10 @@ describe("snp05 zaps (snp05.json)", () => {
     expect({ valid: r.ok, error: r.ok ? null : r.reason }).toEqual(c.expect);
   });
 
+  it.each(cases("lnurl_callback"))("LNURL callback: $case", (c) => {
+    expect({ usable: S.isUsableCallback(c.callback) }).toEqual(c.expect);
+  });
+
   it.each(cases("check_invoice"))("$case", (c) => {
     const server = { minSendable: BigInt(c.server.min_sendable || 0), maxSendable: BigInt(c.server.max_sendable || 0), allowsNostr: c.server.allows_nostr, nostrPubkey: c.server.nostr_pubkey };
     const inv = { descriptionHash: c.invoice.description_hash, network: c.invoice.network, ...(c.invoice.amount === null ? {} : { amountMsat: BigInt(c.invoice.amount) }) };
@@ -253,8 +257,10 @@ describe("snp05 settles (snp05.json)", () => {
     expect({ tags, rest }).toEqual(c.expect);
   });
 
-  type Zap = { id: string; created_at: number; signer: string; amount: string; tags: string[][] };
-  const zapsOf = (c: { zaps: Zap[] }): S.PayoutZap[] => c.zaps.map((z) => ({ id: z.id, createdAt: z.created_at, signer: z.signer, amountMsat: BigInt(z.amount), tags: z.tags }));
+  type Zap = { id: string; created_at: number; signer: string; amount: string; tags: string[][]; receipt_id: string; receipt_created_at: number };
+  // each payment with its zap receipt, which places it in the judging order (P3F7-4)
+  const zapsOf = (c: { zaps: Zap[] }): S.PaidZap[] =>
+    c.zaps.map((z) => ({ zap: { id: z.id, createdAt: z.created_at, signer: z.signer, amountMsat: BigInt(z.amount), tags: z.tags }, receiptId: z.receipt_id, receiptCreatedAt: z.receipt_created_at }));
 
   it.each(cases("judge_payouts"))("$case", (c) => {
     const ledger: S.Ledger = {
@@ -264,10 +270,10 @@ describe("snp05 settles (snp05.json)", () => {
       receipt: (id) => (Object.hasOwn(c.receipts, id) ? c.receipts[id] : undefined),
       owed: (s) => (s.pot ? BigInt(c.pot_owed || 0) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + BigInt(v as string) : sum), 0n)),
     };
-    // verdicts in the judging order (created_at, id), whatever order the file lists the zaps in (P3F6-4)
+    // verdicts in the payment order (receipt created_at, receipt id), whatever order the file lists the zaps in (P3F7-4)
     const vs = S.judgePayouts(zapsOf(c), ledger);
     const out = {
-      verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+      verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
       paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
     };
     expect(out).toEqual(c.expect);
@@ -283,7 +289,7 @@ describe("snp05 settles (snp05.json)", () => {
     };
     const vs = S.judgeLnPayouts(zapsOf(c), c.guest, ledger);
     const out = {
-      verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+      verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
       paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
     };
     expect(out).toEqual(c.expect);

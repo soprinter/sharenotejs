@@ -256,30 +256,33 @@ function lowerHex64(s: string): boolean {
 }
 
 /**
- * Whether a readable event has the shape of a call's NIP-98 event (SNP-07 §Auth, P3F6-6): kind 27235 and exactly one
- * `u` and exactly one `method` tag, each with a value. A repeated tag is refused, never read first-wins, so every
- * reader checks the one `u` and `method` the signer wrote. Checked before the signature.
+ * Whether a readable event has the shape of a call's NIP-98 event (SNP-07 §Auth, P3F6-6, P3R7-COR-05 — the one NIP-98
+ * tag rule SNP-09's caller proof states too): kind 27235, exactly one `u` and exactly one `method` tag and at most one
+ * `payload` tag, each of exactly two elements. A repeated tag is refused, never read first-wins, so every reader checks
+ * the one `u`, `method` and `payload` the signer wrote. Checked before the signature.
  */
 function authShape(e: NostrEvent): boolean {
   if (e.kind !== KIND_HTTP_AUTH || !Array.isArray(e.tags)) return false;
   let u = 0;
   let m = 0;
+  let p = 0;
   for (const t of e.tags) {
     if (!Array.isArray(t) || t.length === 0) continue;
-    if (t[0] === "u" || t[0] === "method") {
-      if (t.length < 2) return false;
-      if (t[0] === "u") u++;
-      else m++;
-    }
+    if (t[0] === "u") u++;
+    else if (t[0] === "method") m++;
+    else if (t[0] === "payload") p++;
+    else continue;
+    if (t.length !== 2) return false;
   }
-  return u === 1 && m === 1;
+  return u === 1 && m === 1 && p <= 1;
 }
 
 /**
  * Checks one call's auth event over the exact request bytes received and returns the client key, or the refusal:
  * auth-invalid (why: header for no event — no value, or one {@link readAuthHeader} does not read — shape for a
- * readable event of another kind or without exactly one `u` and one `method` tag, each with a value (P3F6-6), then
- * clock-skew, payload-mismatch, bad-sig, url, method) or auth-replayed — each with server_time
+ * readable event of another kind, without exactly one `u` and one `method` tag, or with more than one `payload` tag,
+ * each of exactly two elements (P3F6-6, P3R7-COR-05), then clock-skew, payload-mismatch (the payload compared byte for
+ * byte with the lowercase hex hash, P3R7-ATT-04), bad-sig, url, method) or auth-replayed — each with server_time
  * in Unix ms — or rate-limited when the key holds its quota of live ids, the replay memory is nearly full for a key
  * the NSP does not serve, or full. The checks run in the reference's order; the id is recorded (for
  * {@link REPLAY_MEMORY} seconds) only once every other check passed, so a forged event never takes a place.
@@ -299,10 +302,11 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   if (a.started !== 0 && typeof createdAt === "number" && createdAt < a.started && createdAt <= 2 ** 62) return refuse("auth-replayed");
   // 1. kind 27235 from a key in its one spelling; 2. the signature
   if (e.kind !== KIND_HTTP_AUTH || typeof e.pubkey !== "string" || !lowerHex64(e.pubkey) || !verifyEvent(e)) return refuse("auth-invalid", "bad-sig");
-  // 3. the window
-  if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > MAX_UNIX || createdAt < now - AUTH_WINDOW || createdAt > now + AUTH_WINDOW) return refuse("auth-invalid", "clock-skew");
+  // 3. the window, in whole seconds as Go's now.Unix() (P3R7-ATT-07: a fractional now never moves the boundary)
+  const sec = Math.floor(now);
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > MAX_UNIX || createdAt < sec - AUTH_WINDOW || createdAt > sec + AUTH_WINDOW) return refuse("auth-invalid", "clock-skew");
   // 4. the tags
-  const payloads: string[] = [];
+  let payload: string | undefined;
   const want = callUrl(a.endpointUrl, fullMethod);
   for (const t of e.tags) {
     if (t.length < 2) continue;
@@ -310,12 +314,10 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
       if (t[1] !== want) return refuse("auth-invalid", "url");
     } else if (t[0] === "method") {
       if (t[1] !== "POST") return refuse("auth-invalid", "method");
-    } else if (t[0] === "payload") payloads.push(t[1]!);
+    } else if (t[0] === "payload") payload = t[1]!; // at most one (authShape)
   }
-  // 5. the payload, over the exact bytes received
-  if (payloads.length === 0) return refuse("auth-invalid", "payload-mismatch");
-  const sum = payloadHash(received);
-  for (const p of payloads) if (p.toLowerCase() !== sum) return refuse("auth-invalid", "payload-mismatch");
+  // 5. the payload, over the exact bytes received: byte for byte with the lowercase hex hash, never case-folded
+  if (payload !== payloadHash(received)) return refuse("auth-invalid", "payload-mismatch");
   // 6. once only
   if (a.replay) {
     const u = a.replay.use(e.pubkey, e.id, now + REPLAY_MEMORY, now);

@@ -46,7 +46,12 @@ const big = (s) => {
 
 /** A judge_payouts / judge_ln_payouts case's zaps (P3F6-4), in the order the file lists them (the judgement ignores it). */
 function payoutZaps(c) {
-  return (c.zaps ?? []).map((z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] }));
+  // P3F7-4: each payment with its zap receipt, which places it in the judging order
+  return (c.zaps ?? []).map((z) => ({
+    zap: { id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] },
+    receiptId: z.receipt_id ?? "",
+    receiptCreatedAt: z.receipt_created_at ?? 0,
+  }));
 }
 
 function mustOffer(e) {
@@ -223,6 +228,8 @@ async function outcome(c) {
       const s = snp05.canonicalZapRequest(ev(c.event));
       return s === undefined ? { serialization: null, description_hash: null } : { serialization: s, description_hash: snp05.descriptionHash(ev(c.event)) };
     }
+    case "lnurl_callback":
+      return { usable: snp05.isUsableCallback(c.callback ?? "") };
     case "zap_request": {
       const r = snp05.parseZapRequest(ev(c.event));
       return { valid: r.ok, error: r.ok ? null : r.reason };
@@ -272,7 +279,7 @@ async function outcome(c) {
       };
       const vs = snp05.judgePayouts(payoutZaps(c), ledger);
       return {
-        verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, spans: v.error ? null : v.spans.map((s) => [s.pot, s.from, s.to]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
         paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
       };
     }
@@ -287,7 +294,7 @@ async function outcome(c) {
       };
       const vs = snp05.judgeLnPayouts(payoutZaps(c), c.guest ?? "", ledger);
       return {
-        verdicts: vs.map((v) => ({ id: v.zap.id, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
+        verdicts: vs.map((v) => ({ id: v.paid.zap.id, receipt_id: v.paid.receiptId, ok: !v.error, periods: v.error ? null : v.periods.map((p) => [p.offer, p.start, p.end, p.msat.toString()]), refused: v.error ? null : v.refused.map((r) => [r.index, r.reason]), paid_msat: v.paidMsat.toString() })),
         paid_msat: vs.reduce((sum, v) => sum + v.paidMsat, 0n).toString(),
       };
     }

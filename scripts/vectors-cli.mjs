@@ -938,6 +938,7 @@ const SNP07_SECTIONS = {
     const r = receipt07(i.receipt);
     const s = i.submitted;
     const sub = {
+      receiptPubkey: fixedHex(s.receipt_pubkey ?? "", 32),
       submitter: fixedHex(s.submitter, 32),
       announcer: fixedHex(s.announcer ?? "", 32),
       group: s.group ?? "",
@@ -1010,7 +1011,7 @@ const SNP07_SECTIONS = {
       valid,
       blocks: j.map((b) => ({ announcer: toHex(b.announcer), chain: b.claim.chain, block: toHex(b.claim.block), claim: b.claim.claim, receipt_digest: toHex(b.receiptDigest), standing: b.standing, text: b.text })),
       against: snp07.against(j, an),
-      not_landed: snp07.countStanding(j, an, "not-landed"),
+      handed_on: snp07.countStanding(j, an, "handed-on"),
       unconfirmed: snp07.countStanding(j, an, "unconfirmed"),
       unverified: snp07.countStanding(j, an, "unverified"),
       landed: snp07.countStanding(j, an, "landed"),

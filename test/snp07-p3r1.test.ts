@@ -70,6 +70,7 @@ const version = (b: snp07.ReceiptBody, createdAt: bigint, keys: Uint8Array[] = [
   receiptKeys: keys,
 });
 const sub = (b: snp07.ReceiptBody, over: Partial<snp07.Submitted> = {}): snp07.Submitted => ({
+  receiptPubkey: b.receiptPubkey,
   submitter: b.submitter,
   announcer: b.announcer,
   group: b.group,
@@ -319,17 +320,17 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
 
   it("counting: re-signed or replayed reports of one receipt count once per (receipt, chain, block)", () => {
     const r1 = snp07.verifyBlockReport(ev, vs);
-    // withheld over accepted, delivered answers: "accepted, did not land", never an accusation (P3F4-3), still once
+    // withheld over accepted, delivered answers: "its node accepted the block" (handed on), never an accusation (P3F4-3), still once
     // per block
     expect(r1.claims.map((c) => [c.claim, c.state, c.delivered, snp07.standing(c)])).toEqual([
-      ["withheld", snp07.State.ACCEPTED, true, "not-landed"],
-      ["withheld", snp07.State.ACCEPTED, true, "not-landed"],
+      ["withheld", snp07.State.ACCEPTED, true, "handed-on"],
+      ["withheld", snp07.State.ACCEPTED, true, "handed-on"],
     ]);
     // the same event replayed and re-signed by anyone: one judged block per (announcer, chain, block)
     const j = snp07.judge([r1, r1, snp07.verifyBlockReport(resign(ev.content), vs)]);
     expect(j).toHaveLength(2);
-    expect([snp07.against(j, r1.announcer), snp07.countStanding(j, r1.announcer, "not-landed")]).toEqual([0, 2]);
-    expect([snp07.against(j, new Uint8Array(32)), snp07.countStanding(j, new Uint8Array(32), "not-landed")]).toEqual([0, 0]);
+    expect([snp07.against(j, r1.announcer), snp07.countStanding(j, r1.announcer, "handed-on")]).toEqual([0, 2]);
+    expect([snp07.against(j, new Uint8Array(32)), snp07.countStanding(j, new Uint8Array(32), "handed-on")]).toEqual([0, 0]);
   });
 
   it("newBlockReport refuses no claim, an unknown claim, a claim on a chain outside the receipt; sorts claims by chain", () => {

@@ -17,6 +17,7 @@ import { type Nsp, parseNsp } from "./nsp.js";
 
 export * from "./nsp.js";
 export * from "./publicaddr.js";
+export * from "./payer.js";
 
 /** Provider announcement kind (SNP-06). */
 export const KIND_PROVIDER = 31724;
@@ -348,13 +349,23 @@ export function parsePay(e: unknown): Parsed<PayAnnouncement> {
 }
 
 /**
+ * The longest element a pay tag carries after its method, in bytes, under any method (SNP-03 §Pay, P3F7-1): the LNURL
+ * bound. It is checked before the secret rule, so reading a tag costs at most a few passes over 2048 bytes.
+ */
+export const MAX_PAY_DESTINATION = 2048;
+
+/**
  * Whether a destination carries a secret and must never be announced (SNP-03 §Pay): one starting with a
  * `nostr+walletconnect:` URI scheme, or containing `secret=` anywhere, in any case — also once its `%HH` escapes are
- * decoded, repeatedly (P3R6-ATT-04: a server decodes `%73ecret=` as `secret=`).
+ * decoded (P3R6-ATT-04: a server decodes `%73ecret=` as `secret=`). The escapes are decoded once (P3F7-1): a
+ * destination still holding a `%HH` escape after that (a double escape such as `%2573`) is never a real destination
+ * and counts as one carrying a secret.
  */
 export function isSecretDestination(s: string): boolean {
   const raw = new TextEncoder().encode(s);
-  return [raw, percentDecoded(raw)].some((b) => {
+  const dec = percentDecodedOnce(raw);
+  if (dec === undefined) return true;
+  return [raw, dec].some((b) => {
     const l = asciiLower(b);
     return l.startsWith("nostr+walletconnect:") || l.includes("secret=");
   });
@@ -367,25 +378,30 @@ function asciiLower(b: Uint8Array): string {
   return out;
 }
 
-/** Every `%HH` escape of `b` replaced by its byte, repeatedly until none is left (`%2573` decodes as well). */
-function percentDecoded(b: Uint8Array): Uint8Array {
-  const hex = (c: number) => (c >= 0x30 && c <= 0x39 ? c - 0x30 : c >= 0x61 && c <= 0x66 ? c - 0x57 : c >= 0x41 && c <= 0x46 ? c - 0x37 : -1);
-  while (b.includes(0x25)) {
-    const out: number[] = [];
-    let changed = false;
-    for (let i = 0; i < b.length; i++) {
-      if (b[i] === 0x25 && i + 2 < b.length && hex(b[i + 1]!) >= 0 && hex(b[i + 2]!) >= 0) {
-        out.push((hex(b[i + 1]!) << 4) | hex(b[i + 2]!));
-        i += 2;
-        changed = true;
-        continue;
-      }
-      out.push(b[i]!);
+const unhex = (c: number) => (c >= 0x30 && c <= 0x39 ? c - 0x30 : c >= 0x61 && c <= 0x66 ? c - 0x57 : c >= 0x41 && c <= 0x46 ? c - 0x37 : -1);
+
+/** Whether `b` holds a `%HH` escape at `i`. */
+const isEscape = (b: Uint8Array, i: number) => b[i] === 0x25 && i + 2 < b.length && unhex(b[i + 1]!) >= 0 && unhex(b[i + 2]!) >= 0;
+
+/**
+ * Every `%HH` escape of `b` replaced by its byte, in one pass (P3F7-1); anything else is kept. `undefined` when the
+ * result still holds a `%HH` escape.
+ */
+function percentDecodedOnce(b: Uint8Array): Uint8Array | undefined {
+  if (!b.includes(0x25)) return b;
+  const out = new Uint8Array(b.length);
+  let n = 0;
+  for (let i = 0; i < b.length; i++) {
+    if (isEscape(b, i)) {
+      out[n++] = (unhex(b[i + 1]!) << 4) | unhex(b[i + 2]!);
+      i += 2;
+      continue;
     }
-    if (!changed) break;
-    b = Uint8Array.from(out);
+    out[n++] = b[i]!;
   }
-  return b;
+  const dec = out.subarray(0, n);
+  for (let i = 0; i < dec.length; i++) if (isEscape(dec, i)) return undefined;
+  return dec;
 }
 
 /** The longest LNURL a Pay announcement's lightning destination may be, in characters. */
@@ -435,12 +451,26 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   const exp = announcementExpiration(e);
   if (!exp.ok) return exp;
   const pay: Destination[] = [];
-  for (const [method, destination] of tagsNamed(e.tags, "pay")) {
-    if (!method || !destination || isSecretDestination(destination)) return { ok: false, reason: "pay" }; // any method: an announcement is public
-    if (method === LIGHTNING && !isLightningDestination(destination)) return { ok: false, reason: "pay" }; // P3F5-10
+  const pays = tagsNamed(e.tags, "pay");
+  const enc = new TextEncoder();
+  for (const t of pays) {
+    // whatever the method: every element after it bounded (checked first, before any decoding), then no secret (an
+    // announcement is public; P3F7-1)
+    for (const el of t.slice(1)) {
+      // UTF-8 never takes fewer bytes than UTF-16 code units: a longer string is refused without encoding it
+      if (el.length > MAX_PAY_DESTINATION || enc.encode(el).length > MAX_PAY_DESTINATION) return { ok: false, reason: "pay" };
+      if (isSecretDestination(el)) return { ok: false, reason: "pay" };
+    }
+    const [method, destination] = t;
+    if (method !== LIGHTNING) {
+      // another method: skipped whatever its other elements (P3R7-EXT-01), kept when it names a destination
+      if (method && destination) pay.push({ method, destination });
+      continue;
+    }
+    if (destination === undefined || !isLightningDestination(destination)) return { ok: false, reason: "pay" }; // P3F5-10
     pay.push({ method, destination });
   }
-  if (pay.length === 0) return { ok: false, reason: "pay" };
+  if (pays.length === 0) return { ok: false, reason: "pay" };
   const mins = tagsNamed(e.tags, "min");
   if (mins.length > 1) return { ok: false, reason: "min" };
   let min: Pay["min"];

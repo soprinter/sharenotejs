@@ -66,7 +66,11 @@ export interface PriceList {
 }
 
 /** Why a `Sharenote-Price` header has no usable price. */
-export type PriceHeaderFailure = "syntax" | "missing" | "number" | "range" | "disagree" | "duplicate" | "aux-size";
+/**
+ * Why a `Sharenote-Price` gives no usable price. `keyed-session`: `keyed=1` together with `session=` (P3F7-3) — a
+ * session token is a bearer credential that would serve calls without the caller proof `keyed` exists for.
+ */
+export type PriceHeaderFailure = "syntax" | "missing" | "number" | "range" | "disagree" | "duplicate" | "aux-size" | "keyed-session";
 
 const OWS = /^[ \t]+|[ \t]+$/g;
 /** The `Sharenote-Price` keys this SDK reads; any other is ignored. */
@@ -139,6 +143,7 @@ function endPrices(acc: PriceAcc): { ok: true; value: PriceList } | { ok: false;
   const service = acc.service;
   if (!service) return { ok: false, reason: "missing" };
   if (acc.prices.some((p) => isAuxAlgorithm(p.g)) && (service.size === undefined || service.size < MIN_AUX_SIZE)) return { ok: false, reason: "aux-size" };
+  if (service.keyed && service.session !== undefined) return { ok: false, reason: "keyed-session" }; // P3F7-3
   return { ok: true, value: { prices: acc.prices, service } };
 }
 
@@ -277,9 +282,17 @@ export function callerProofTemplate(c: CallerProofInput): EventTemplate {
     url: c.origin + c.requestTarget,
     method: c.method,
     created_at: c.createdAt,
-    ...(c.body !== undefined ? { body: c.body } : {}),
+    ...(bodyOf(c.body) !== undefined ? { body: c.body! } : {}),
     tags: [["sharenote", paymentDigest(c.records)]],
   });
+}
+
+/**
+ * The request body as SNP-09 §Caller proof reads it (P3F7-11): a body of 0 bytes is no body, so a service whose
+ * framework hands every request an empty body and a caller that sends none agree.
+ */
+function bodyOf(b: Uint8Array | string | undefined): Uint8Array | string | undefined {
+  return b === undefined || b.length === 0 ? undefined : b;
 }
 
 /** What a service checks a caller proof against (SNP-09 §Caller proof). */
@@ -317,7 +330,7 @@ export function readCallerAuth(value: string): NostrEvent | undefined {
 /**
  * The tags NIP-98 readers read apart (SNP-09 §Caller proof, P3F6-1, P3R6-ATT-01): exactly one `u`, exactly one
  * `method`, at most one `payload` — exactly one with a request body —, each of exactly two elements, the payload the
- * lowercase hex SHA-256 of the body (of the empty body without one). Every tag with one of these names counts, whatever
+ * lowercase hex SHA-256 of the body (of the empty body without one; a body of 0 bytes is none, P3F7-11). Every tag with one of these names counts, whatever
  * its length, and every value is compared byte for byte, so no reader takes the first of two, skips a short one or
  * folds the payload's case. Checked before the NIP-98 checks.
  */
@@ -335,8 +348,8 @@ function callerTags(ev: NostrEvent, body: Uint8Array | string | undefined): bool
  * and all share one `identity`; `Sharenote-Auth`, read by {@link readCallerAuth}, has exactly one `u` and `method`
  * tag and at most one `payload` (exactly one with a body; byte for byte, P3F6-1), and is a NIP-98 `kind:27235` event
  * signed by it, `created_at` within the
- * window of `now`, `u` the origin and request target, `method`, `payload` with a body, and exactly one `sharenote`
- * tag over the records.
+ * window of `now`, `u` the origin and request target, `method`, `payload` with a body (a body of 0 bytes is none, P3F7-11), and exactly one `sharenote`
+ * tag, of exactly two elements, over the records.
  */
 export function verifyCallerProof(c: CallerProofCheck): boolean {
   const reg = c.registry ?? REGISTRY;
@@ -348,17 +361,18 @@ export function verifyCallerProof(c: CallerProofCheck): boolean {
   }
   if (c.auth === undefined || ids.size !== 1) return false;
   const ev = readCallerAuth(c.auth);
-  if (!ev || !callerTags(ev, c.body)) return false;
+  const body = bodyOf(c.body);
+  if (!ev || !callerTags(ev, body)) return false;
   const auth = checkHttpAuth(ev, {
     url: c.origin + c.requestTarget,
     method: c.method,
     now: c.now,
-    ...(c.body !== undefined ? { body: c.body } : {}),
+    ...(body !== undefined ? { body } : {}),
     ...(c.window !== undefined ? { window: c.window } : {}),
   });
   if (!auth.ok || auth.event.pubkey !== [...ids][0]) return false;
   const tags = auth.event.tags.filter((t) => t[0] === "sharenote");
-  return tags.length === 1 && tags[0]![1] === paymentDigest(c.records);
+  return tags.length === 1 && tags[0]!.length === 2 && tags[0]![1] === paymentDigest(c.records); // P3R7-PAR-06: two elements
 }
 
 /** The `Sharenote-Auth` header value: padded base64 of the signed event's JSON, no scheme prefix. */
@@ -665,12 +679,16 @@ export type CallAnswer =
  * not spent; otherwise notes go through the service checks, and a successful payment buys a session when the
  * service sells them; with no notes, an expired or unknown token gets `session`, and no token gets the price.
  * Without a price (`prices` null, SNP-09 §Epochs), a call a valid token does not cover gets `503`, paid or not.
- * Throws a `RangeError` for a `session` that is not an integer from 1 to {@link MAX_SESSION}.
+ * Throws a `RangeError` for a `session` that is not an integer from 1 to {@link MAX_SESSION}, and for a `keyed`
+ * price with a `session` (P3F7-3: no usable price), whatever token the call carries.
  */
 export async function answerCall(c: ChargedCall): Promise<CallAnswer> {
   const sessionTerms = c.prices?.service.session;
   if (sessionTerms !== undefined && !(Number.isInteger(sessionTerms) && sessionTerms >= 1 && sessionTerms <= MAX_SESSION))
     throw new RangeError(`session is an integer from 1 to ${MAX_SESSION}: ${sessionTerms}`);
+  // P3F7-3: keyed with a session is no usable price, refused even for a call with a live token (a token never
+  // replaces the caller proof)
+  if (sessionTerms !== undefined && c.prices?.service.keyed) throw new RangeError("keyed and session together: no usable price");
   const sells = sessionTerms !== undefined || c.prices === null;
   if (c.session !== undefined && sells && c.sessions && isSessionToken(c.session) && (await c.sessions.valid(c.session, c.now)))
     return { status: 200 };

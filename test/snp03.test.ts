@@ -161,6 +161,9 @@ describe("snp03 pay", () => {
   it("onchain, unknown methods for a chain, LNURL", () => {
     expect(parsePay(make([...base, ["pay", "onchain", "fc1qexample"]])).ok).toBe(true);
     expect(parsePay(make([...base, ["pay", "ecash", "anything"]])).ok).toBe(true);
+    // another method is skipped whatever its shape (P3R7-EXT-01): a short tag or an empty destination, kept out of pay
+    const short = parsePay(make([...base, ["pay", "onchain"], ["pay", "ecash", ""]]));
+    expect(short.ok && short.value.pay).toEqual([{ method: "lightning", destination: "alice@ln.example" }]);
     expect(parsePay(make([["d", "lightning"], ["pay", "lightning", "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS"]])).ok).toBe(true);
   });
 
@@ -168,7 +171,7 @@ describe("snp03 pay", () => {
     ["no d", make(base.slice(1)), "d"],
     ["d neither a chain nor lightning", make([["d", "main"], base[1]!]), "d"],
     ["no pay", make(base.slice(0, 1)), "pay"],
-    ["pay without destination", make([...base, ["pay", "onchain"]]), "pay"],
+    ["a lightning tag without destination", make([...base, ["pay", "lightning"]]), "pay"],
     ["a wallet connection (a secret)", make([["d", "lightning"], ["pay", "lightning", "nostr+walletconnect://abc?secret=1"]]), "pay"],
     ["a secret on an onchain destination", make([...base, ["pay", "onchain", "addr?secret=abc"]]), "pay"],
     ["a wallet connection under another method", make([...base, ["pay", "nwc", "NOSTR+WALLETCONNECT://abc"]]), "pay"],

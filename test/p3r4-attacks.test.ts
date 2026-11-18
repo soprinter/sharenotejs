@@ -24,7 +24,7 @@ import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { KIND_GIFT_WRAP, KIND_SEAL, type Sealer, secretKeySealer, unwrap, unwrapWith } from "../src/snp08/index.js";
-import { NOW, SK, sk, vector } from "./helpers.js";
+import { NOW, SK, paidZaps, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -208,7 +208,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
     owed: (s) => Object.entries(owed).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + v : sum), 0n),
   });
   const zap = (amount: bigint, tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: issuer, amountMsat: amount, tags: [["payee", payee], ...tags] });
-  const one = (z: S.PayoutZap, l: S.Ledger) => S.judgePayouts([z], l)[0]!;
+  const one = (z: S.PayoutZap, l: S.Ledger) => S.judgePayouts(paidZaps([z]), l)[0]!;
 
   it("one range over 30 periods: <paid> is its msat once, never 30 times", () => {
     const owed = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [i + 1, 100n]));
@@ -226,8 +226,8 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
     const l: S.LnLedger = { issuer: () => issuer, owed: (_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined) };
     const off = "ab".repeat(32);
     const z = { ...S.lnGuestPayout("g@example.com", [{ offer: off, start: 1, end: 2, msat: 5n }, { offer: off, start: 2, end: 3, msat: 7n }]), signer: issuer, id: id(1), createdAt: 1 };
-    expect(S.judgeLnPayouts([z], "g@example.com", l)[0]!.paidMsat).toBe(12n);
-    expect(S.judgeLnPayouts([{ ...z, signer: payee }], "g@example.com", l)[0]!.paidMsat).toBe(0n); // refused whole: nothing
+    expect(S.judgeLnPayouts(paidZaps([z]), "g@example.com", l)[0]!.paidMsat).toBe(12n);
+    expect(S.judgeLnPayouts(paidZaps([{ ...z, signer: payee }]), "g@example.com", l)[0]!.paidMsat).toBe(0n); // refused whole: nothing
   });
 });
 
@@ -393,12 +393,12 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
   it("each claim carries the receipt's state and delivered; withheld or late is an accusation only over pending, not delivered, still held, seen lost (P3F5-2/3)", () => {
     const r = snp07.verifyBlockReport(wev, wvs);
     const no = () => "no" as const;
-    for (const c of r.claims) expect([c.state, c.delivered, c.stillHeld, snp07.standing(c, no)]).toEqual([snp07.State.ACCEPTED, true, false, "not-landed"]);
+    for (const c of r.claims) expect([c.state, c.delivered, c.stillHeld, snp07.standing(c, no)]).toEqual([snp07.State.ACCEPTED, true, false, "handed-on"]);
     const base = { chain: "flokicoin-regtest", block: new Uint8Array(32), stillHeld: true };
     for (const claim of ["withheld", "late"] as const) {
       expect(snp07.standing({ ...base, claim, state: snp07.State.PENDING, delivered: false }, no)).toBe("accusation");
-      expect(snp07.standing({ ...base, claim, state: snp07.State.PENDING, delivered: true }, no)).toBe("not-landed");
-      expect(snp07.standing({ ...base, claim, state: snp07.State.ACCEPTED, delivered: true }, no)).toBe("not-landed");
+      expect(snp07.standing({ ...base, claim, state: snp07.State.PENDING, delivered: true }, no)).toBe("handed-on");
+      expect(snp07.standing({ ...base, claim, state: snp07.State.ACCEPTED, delivered: true }, no)).toBe("handed-on");
     }
     expect(snp07.standing({ ...base, claim: "false-refusal", state: snp07.State.REJECTED, delivered: false })).toBe("accusation");
   });
@@ -476,7 +476,7 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
   });
 
   it("property: counts never depend on the order a reader meets reports (P3F4S7-1, P3F5S7-1, 200 shuffles)", () => {
-    const C = caseOf("reports", "an engineered orphan (accepted at tip + 1, the rival block pushed first) reported withheld, then the same block withheld over a pending, undelivered receipt and its later one: one accusation, nothing left did not land");
+    const C = caseOf("reports", "an engineered orphan (accepted at tip + 1, the rival block pushed first) reported withheld, then the same block withheld over a pending, undelivered receipt and its later one: one accusation, nothing left handed on");
     const vs = versionsOf(C.input.versions);
     const lv = new Map((C.input.chain_view as { chain: string; block: string; landed: snp07.Landed }[]).map((l) => [`${l.chain}/${l.block}`, l.landed]));
     const view = (chain: string, block: Uint8Array) => lv.get(`${chain}/${toHex(block)}`) ?? "unknown";
@@ -486,7 +486,7 @@ describe("block reports: the receipt's answer, the claim arity, parent.chain, li
       fc.property(fc.shuffledSubarray(reports, { minLength: reports.length, maxLength: reports.length }), fc.array(fc.nat(reports.length - 1), { maxLength: 4 }), (order, dups) => {
         // judge is pure (P3F6-3): any order, any duplicates, one judgement
         const j = snp07.judge([...order, ...dups.map((i) => reports[i]!)], view);
-        expect([snp07.against(j, an), snp07.countStanding(j, an, "not-landed")]).toEqual([C.expect.against, C.expect.not_landed]);
+        expect([snp07.against(j, an), snp07.countStanding(j, an, "handed-on")]).toEqual([C.expect.against, C.expect.handed_on]);
         expect(j).toEqual(snp07.judge(reports, view));
       }),
       { numRuns: 200 },

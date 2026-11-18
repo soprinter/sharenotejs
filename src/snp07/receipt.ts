@@ -202,6 +202,11 @@ export const RECEIPT_SLACK = 2000n;
  * those bytes, a block report's false-refusal claim carries them.
  */
 export interface Submitted {
+  /**
+   * The `receipt_pubkey` the version lists for the endpoint called (SNP-03 Endpoint.receipt_pubkey, P3F7-7): a receipt
+   * signed with any other key — another endpoint's of the same version included — counts as missing.
+   */
+  readonly receiptPubkey: Uint8Array;
   readonly submitter: Uint8Array;
   readonly announcer: Uint8Array;
   readonly group: string;
@@ -216,7 +221,8 @@ export interface Submitted {
 }
 
 /**
- * Checks a receipt counts for a submission: its submitter is the client key that sent it, announcer and group are
+ * Checks a receipt counts for a submission: its receipt_pubkey is the called endpoint's (P3F7-7, checked first), its
+ * submitter is the client key that sent it, announcer and group are
  * the submission's, template_id, template_digest, token_digest and submission_digest match it, its chains are exactly the chains the
  * header clears, each with its block hash and the template's height for that chain and a tip_height of at least
  * that height − 1, and received_at lies in [sentAt − 2 s, answeredAt + 2 s]. Throws `receipt-other` or
@@ -231,6 +237,7 @@ export function receiptNames(r: SubmitReceipt, s: Submitted): void {
   const b = r.body;
   if (!b) throw new Snp07Error("receipt-other");
   if (
+    !bytesEqual(b.receiptPubkey, s.receiptPubkey) ||
     !bytesEqual(b.submitter, s.submitter) ||
     !bytesEqual(b.announcer, s.announcer) ||
     b.group !== s.group ||
@@ -275,8 +282,8 @@ const knownClaim = (c: unknown): c is Claim => c === "withheld" || c === "late" 
 
 /**
  * How much later, in ms, a report's `later_receipt` must have been received than its receipt (SNP-07 §Block report,
- * P3F5-3): the resubmit rule's 5 s, after which the server that held the block (the same `instance_id` and
- * `receipt_pubkey`, P3F6-3) has delivered it.
+ * P3F5-3): the resubmit rule's 5 s, after which the server that held the block (the same `receipt_pubkey`, P3F7-7)
+ * has delivered it.
  */
 export const LATER_RECEIPT_GAP = 5000;
 
@@ -311,11 +318,12 @@ export type MainChainView = (chain: ChainId, block: Uint8Array) => Landed;
  * What a valid known claim is to a reader (SNP-07 §Block report, Counting): only an `accusation` counts; every other
  * standing is shown beside the report, never counted.
  */
-export type Standing = "accusation" | "landed" | "not-landed" | "unconfirmed" | "unverified";
+export type Standing = "accusation" | "landed" | "handed-on" | "unconfirmed" | "unverified";
 
 /**
- * The display texts of the standings: SNP-07 §Block report's one standing-text table (P3F6-3), the only texts a reader
- * shows for a claim — the vectors carry them, so every SDK shows the same words.
+ * The display texts of the standings: SNP-07 §Block report's one standing-text table (P3F6-3), the reference English
+ * wording of each standing — the vectors carry them. The standing is what readers must agree on; a reader may show a
+ * faithful translation of its text (P3R7-EXT-04). Each states only what the receipt proves (P3F7-9).
  */
 export const STANDING_TEXT = Object.freeze({
   /** accusation, false-refusal */
@@ -326,10 +334,10 @@ export const STANDING_TEXT = Object.freeze({
   late: "sent it too late",
   /** landed */
   landed: "the block is in the main chain",
-  /** not-landed over an accepted answer */
-  accepted: "accepted, did not land",
-  /** not-landed over a pending answer said delivered */
-  saidDelivered: "said delivered, did not land",
+  /** handed-on over an accepted answer */
+  accepted: "its node accepted the block",
+  /** handed-on over a pending answer said delivered */
+  saidDelivered: "said it delivered the block",
   /** unconfirmed */
   unconfirmed: "pending once, not confirmed by a second receipt",
   /** unverified */
@@ -339,7 +347,8 @@ export const STANDING_TEXT = Object.freeze({
 /**
  * Judges a valid known claim under the reader's main-chain view (SNP-07 §Block report, Counting; P3F5-2, P3F5-3), the
  * first that applies: a false-refusal is an `accusation` (its evidence is the re-run, not the chain); a withheld or
- * late claim is `landed` when the view holds the block; `not-landed` unless the receipt answered pending and not
+ * late claim is `landed` when the view holds the block; `handed-on` (the receipt shows the block handed on to the
+ * node; it says nothing of whether the block landed, P3F7-9) unless the receipt answered pending and not
  * delivered; `unconfirmed` unless the later receipt still answers so; `unverified` while the view cannot tell; else
  * an `accusation`.
  */
@@ -347,7 +356,7 @@ export function standing(c: Pick<ReportClaim, "chain" | "block" | "claim" | "sta
   if (c.claim === "false-refusal") return "accusation";
   const landed = view ? view(c.chain, c.block) : "unknown";
   if (landed === "yes") return "landed";
-  if (c.state !== State.PENDING || c.delivered) return "not-landed";
+  if (c.state !== State.PENDING || c.delivered) return "handed-on";
   if (!c.stillHeld) return "unconfirmed";
   if (landed !== "no") return "unverified";
   return "accusation";
@@ -355,7 +364,7 @@ export function standing(c: Pick<ReportClaim, "chain" | "block" | "claim" | "sta
 
 /**
  * The one text a reader displays for a claim's standing: the row of SNP-07's standing-text table ({@link STANDING_TEXT},
- * P3F6-3) — by the claim for an `accusation`, by the receipt's answer for `not-landed`.
+ * P3F6-3) — by the claim for an `accusation`, by the receipt's answer for `handed-on`.
  */
 export function standingText(c: Pick<ReportClaim, "claim" | "state">, s: Standing): string {
   switch (s) {
@@ -363,7 +372,7 @@ export function standingText(c: Pick<ReportClaim, "claim" | "state">, s: Standin
       return c.claim === "false-refusal" ? STANDING_TEXT.falseRefusal : c.claim === "late" ? STANDING_TEXT.late : STANDING_TEXT.withheld;
     case "landed":
       return STANDING_TEXT.landed;
-    case "not-landed":
+    case "handed-on":
       return c.state === State.ACCEPTED ? STANDING_TEXT.accepted : STANDING_TEXT.saidDelivered;
     case "unconfirmed":
       return STANDING_TEXT.unconfirmed;
@@ -373,7 +382,7 @@ export function standingText(c: Pick<ReportClaim, "claim" | "state">, s: Standin
 }
 
 /** The order of the standings of one block: {@link judge} keeps the strongest. */
-const STANDING_RANK: Readonly<Record<Standing, number>> = { landed: 1, "not-landed": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
+const STANDING_RANK: Readonly<Record<Standing, number>> = { landed: 1, "handed-on": 2, unconfirmed: 3, unverified: 4, accusation: 5 };
 
 /**
  * {@link judge} on the single report a client is about to publish (SNP-07 §Block report, Publish report; P3F6-3): the
@@ -553,15 +562,15 @@ function signedPath(path: string): boolean {
 
 /**
  * Whether `later` is the same server's receipt of the same submission as `first`, received at least
- * {@link LATER_RECEIPT_GAP} later (SNP-07 §Block report, P3F5-3, P3F6-3): the same `instance_id` and `receipt_pubkey`
- * — the server that held the block, a joined duplicate or its stored verdict, never another endpoint that got the
- * block fresh or another clock — and the same announcer, group, submitter, template and submission digests. A cheap
- * check, made before any key lookup.
+ * {@link LATER_RECEIPT_GAP} later (SNP-07 §Block report, P3F5-3, P3F7-7): the same `receipt_pubkey` — the key of
+ * the endpoint called, which a client checks on every receipt ({@link Submitted}.receiptPubkey), so another endpoint's
+ * receipt never counts — and the same announcer, group, submitter, template and submission digests. `instance_id` is
+ * opaque and the server's to write: it is not matched, so a server writing a new one per answer cannot escape an
+ * accusation. A cheap check, made before any key lookup.
  */
 function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
   return (
     later !== undefined &&
-    first.instanceId === later.instanceId &&
     bytesEqual(first.receiptPubkey, later.receiptPubkey) &&
     bytesEqual(first.announcer, later.announcer) &&
     first.group === later.group &&

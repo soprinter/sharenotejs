@@ -102,8 +102,8 @@ export interface ZapRequest {
    */
   readonly signer?: string;
   /**
-   * The zap request's event id (set by {@link parseZapRequest}; ignored when building one): with `createdAt` it orders
-   * a payee's payout zaps (`zapBefore`, P3F6-4).
+   * The zap request's event id (set by {@link parseZapRequest}; ignored when building one). A payout's payments are
+   * ordered by their zap receipts, never by the request (`paidBefore`, P3F7-4).
    */
   readonly id?: string;
   /** The payee's key (for a bare Lightning address, its server's nostrPubkey). */
@@ -185,9 +185,55 @@ export interface LnurlPay {
   readonly nostrPubkey: string;
 }
 
-/** Whether a server may be paid by zap: it answers allowsNostr true and a nostrPubkey (64 lowercase hex). */
+/**
+ * Whether a server may be paid by zap: it answers allowsNostr true and a nostrPubkey (64 lowercase hex). A server that
+ * does not is never paid; neither is one whose callback fails {@link isUsableCallback}.
+ */
 export function zappable(s: LnurlPay): boolean {
   return s.allowsNostr === true && isLowerHexOf(s.nostrPubkey, 32);
+}
+
+const CALLBACK_HOST = /^[A-Za-z0-9.-]+$/;
+const CALLBACK_IPV6 = /^[0-9A-Fa-f:.]+$/;
+const CALLBACK_PORT = /^[0-9]{1,5}$/;
+
+/**
+ * Whether the payer may call the callback an LNURL-pay server answered (LUD-06) (SNP-05 §Zaps, Paying, P3F7-2; Go
+ * `CheckCallback`): `https://` in lower case, then an authority — a host of letters, digits, `.` and `-`, or a
+ * bracketed IPv6 address of hex digits, `:` and `.`, and an optional `:` with 1 to 5 digits —, then nothing or a `/`
+ * or `?` and the rest; every character visible ASCII, no backslash, no `#`. An exact grammar, never `new URL()` (which
+ * would read user info, other schemes or a backslash apart). An IP literal passes the grammar and is refused when
+ * dialling (P3F7O-8): every connection to the callback, and every redirect, goes through the dial guard
+ * ({@link payerFetch} of SNP-03), which reaches only public addresses and follows a redirect only to https. A callback
+ * that fails either is never called, and the payout is held.
+ */
+export function isUsableCallback(callback: string): boolean {
+  if (!callback.startsWith("https://")) return false;
+  for (let i = 0; i < callback.length; i++) {
+    const c = callback.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f || c === 0x5c || c === 0x23) return false;
+  }
+  const rest = callback.slice("https://".length);
+  const k = rest.search(/[/?]/);
+  const auth = k >= 0 ? rest.slice(0, k) : rest;
+  let host = auth;
+  let port: string | undefined;
+  if (auth.startsWith("[")) {
+    const e = auth.indexOf("]");
+    if (e < 0) return false;
+    host = auth.slice(1, e);
+    const after = auth.slice(e + 1);
+    if (after !== "") {
+      if (after[0] !== ":") return false;
+      port = after.slice(1);
+    }
+    if (!CALLBACK_IPV6.test(host)) return false; // also refuses an empty []
+  } else {
+    const c = auth.lastIndexOf(":");
+    if (c >= 0) [host, port] = [auth.slice(0, c), auth.slice(c + 1)];
+    if (!CALLBACK_HOST.test(host)) return false; // also refuses an empty host
+  }
+  return port === undefined || CALLBACK_PORT.test(port);
 }
 
 /** What a payer reads from the invoice the server returned. */
