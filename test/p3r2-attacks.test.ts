@@ -260,7 +260,8 @@ describe("block report content: one reading in every SDK (EXT-01, ATT-05)", () =
     } catch (e) {
       err = e;
     }
-    expect(snp07.errName(err)).toBe("report");
+    expect(snp07.codeOf(err)).toBe("report");
+    expect(snp07.errName(err)).toBe("receipt-version"); // its why: the receipt's own code
     expect(snp07.isUnknownVersion(err)).toBe(true);
     expect(() => snp07.decodeReportContent(content.replace('"sig":', '"tag":"snp07-receipt-v1","sig":'))).not.toThrow();
   });

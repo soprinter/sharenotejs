@@ -17,6 +17,7 @@ const MESSAGES = {
   "no-tree": "the template has no aux tree",
   "chain-name": "a chain is not a ChainId",
   "aux-duplicate": "a chain is listed twice in the template's aux entries",
+  "version-field": "version does not fit a 32-bit header field",
   "too-many": "a template carries more aux entries, omitted chains or features than SNP-07 allows",
   // delivery (discard and reopen)
   "unknown-case": "a Template.body or AuxEntry case this reader does not know",
@@ -29,8 +30,8 @@ const MESSAGES = {
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
-  "commit-place": "the commitment is not inside the first input's script",
-  "extranonce-place": "the extra-nonce is not inside the first input's script",
+  "commit-place": "the commitment is not inside the first input's script, after its height push",
+  "extranonce-place": "the extra-nonce is not inside the first input's script, after its height push",
   marker: "FA BE 6D 6D occurs in the parent coinbase outside the commitment",
   "marker-edge": "the bytes beside the extra-nonce begin or end FA BE 6D 6D, so some extra-nonces form a second marker",
   "tree-size": "tree_size is not 2^len(aux_branch), or above 2^8",
@@ -66,6 +67,7 @@ const MESSAGES = {
   "receipt-time": "the receipt's received_at lies outside the client's send-to-answer window",
   "receipt-version": "the receipt's tag names a receipt version this reader does not know",
   "false-refusal": "the receipt refuses a block the client's own check passes: a false refusal",
+  "checked-template": "checked template malformed (a field of the wrong size, an AuxCommit of the wrong shape, a chain twice or an unknown field)",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",
   "adjust-event": "adjustment event not a valid kind:27235 over the body",
@@ -76,7 +78,13 @@ const MESSAGES = {
   duplicate: "a payment hash the account already took: the account is unchanged",
   "payment-horizon": "the payment settled a cap or more before crediting: left for the operator",
   received: "less was received than the payment's amount",
+  "claim-version": "block report not valid: every claim is of a newer version (unknown-version)",
+  "report-claim": "block report not valid: the receipt does not back the claim",
   report: "block report not valid",
+  "key-quota": "the key holds its quota of live auth ids",
+  "nearly-full": "the auth replay memory is nearly full; only keys the NSP serves take a new id",
+  "adjust-mismatch": "adjustment-mismatch: the entry it rides on is below the body's entitlement",
+  "adjust-delta": "adjustment body's seconds is not paid_until − previous_paid_until, or its sign does not fit its reason",
   // jobs and blocks (no vector name in the reference table: reported as "other")
   "time-roll": "header time outside the template's rolling range (time to time + 600 s)",
   "version-mask": "version differs from the template's outside version_mask",
@@ -88,11 +96,11 @@ const MESSAGES = {
   job: "the job cannot be built",
 } as const;
 
-/** The stable name of an SNP-07 error. */
+/** The stable name of an SNP-07 error: its code (SNP-07 §Error codes, append-only), go-sharenote's `snp07.ErrorCode`. */
 export type ErrName = keyof typeof MESSAGES;
 
-/** Names a vector may hold: every name above but the job and block ones, which the reference reports as `other`. */
-const VECTOR_NAMES = new Set<string>(Object.keys(MESSAGES).filter((k) => !["time-roll", "version-mask", "aux-root-marker", "extranonce-marker", "bits-target", "delta-parent", "event-shape", "job"].includes(k)));
+/** The codes of SNP-07 §Error codes: every name above but the three the reference has no code for, reported as `other`. */
+const VECTOR_NAMES = new Set<string>(Object.keys(MESSAGES).filter((k) => !["time-roll", "delta-parent", "job"].includes(k)));
 
 /** An SNP-07 error: `code` is its stable name, `detail` what it names (a chain, a field). */
 export class Snp07Error extends Error {
@@ -116,6 +124,21 @@ export class CheckError extends Error {
   }
 }
 
+/**
+ * A block report that is not valid (SNP-07 §Block report): `code` is `report` for every one, `why` its stable code —
+ * a receipt error's own code (`receipt-*`), else `claim-version`, `report-claim`, or `report` — in the reference's
+ * order (`snp07.ErrorCode`).
+ */
+export class ReportError extends Snp07Error {
+  constructor(
+    readonly why: ErrName,
+    detail?: string,
+  ) {
+    super("report", detail);
+    this.name = "ReportError";
+  }
+}
+
 /** The error's code when it is (or wraps) an {@link Snp07Error}. */
 export function codeOf(err: unknown): ErrName | undefined {
   if (err instanceof CheckError) return codeOf(err.err);
@@ -136,6 +159,6 @@ export function errName(err: unknown): string | null {
   if (err === undefined || err === null) return null;
   const inner = err instanceof CheckError ? err.err : err;
   if (inner instanceof TypesError) return inner.code === "group_algorithm" ? "group" : "other";
-  const c = codeOf(inner);
+  const c = inner instanceof ReportError ? inner.why : codeOf(inner);
   return c !== undefined && VECTOR_NAMES.has(c) ? c : "other";
 }

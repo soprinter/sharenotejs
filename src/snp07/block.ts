@@ -191,8 +191,9 @@ function submittedAux(m: BlockSubmission, want: AuxCommit): boolean {
 }
 
 /**
- * SHA-256 of a submission's canonical encoding: with the block id, the key an NSP dedupes submissions by. A
- * submission carrying unknown fields hashes its encoding with them appended (as the reference does).
+ * SHA-256 of a submission's canonical encoding: with the block id, the key an NSP dedupes submissions by; for a
+ * client that sends this encoding, the receipt's submission_digest (`submissionDigestOf` of the bytes sent otherwise).
+ * A submission carrying unknown fields hashes its encoding with them appended (as the reference does).
  */
 export function submissionDigest(m: BlockSubmission): Uint8Array {
   return sha256Bytes(pb.BlockSubmission.encode(m));

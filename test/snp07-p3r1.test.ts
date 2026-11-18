@@ -56,6 +56,7 @@ function body(over: Partial<snp07.ReceiptBody> = {}): snp07.ReceiptBody {
     ),
     journalSeq: BigInt(j.journal_seq),
     templateDigest: fromHex(j.template_digest),
+    submissionDigest: fromHex(j.submission_digest),
     ...over,
   });
 }
@@ -74,6 +75,7 @@ const sub = (b: snp07.ReceiptBody, over: Partial<snp07.Submitted> = {}): snp07.S
   group: b.group,
   templateId: b.templateId,
   templateDigest: b.templateDigest,
+  submissionDigest: b.submissionDigest,
   token: fromHex(VALID.submitted.token),
   blocks: b.chains.map((c) => ({ chain: c.chain, block: c.block, height: c.height, reason: "" })),
   refusal: "",
@@ -262,7 +264,8 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
     expect(tags((t) => t.filter((x) => x[0] !== "claim"))).toBe("report");
     expect(tags((t) => [...t, ["claim", t.find((x) => x[0] === "claim")![1]!, "late"]])).toBe("report");
     expect(tags((t) => t.map((x) => (x[0] === "claim" ? [x[0], x[1]!] : x)))).toBe("report"); // the old one-value form
-    expect(tags((t) => t.map((x) => (x[0] === "claim" ? [x[0], x[1]!, "Withheld"] : x)))).toBe("report");
+    // a claim value this reader does not know is of a newer version: every claim unknown is claim-version (P3F3-9)
+    expect(tags((t) => t.map((x) => (x[0] === "claim" ? [x[0], x[1]!, "Withheld"] : x)))).toBe("claim-version");
     expect(tags((t) => [...t, ["claim", "litecoin-regtest", "late"]])).toBe("report");
   });
 
@@ -282,7 +285,8 @@ describe("block reports: AuxPoW over the parent, backed claims, counting", () =>
       err = e;
     }
     expect(err).toBeInstanceOf(snp07.ReportClaimError);
-    expect(snp07.errName(err)).toBe("report");
+    expect(snp07.codeOf(err)).toBe("report");
+    expect(snp07.errName(err)).toBe("report-claim");
   });
 
   it("late at the edges: height = tip_height + 1 only, never wrapping at 2^64 − 1", () => {
@@ -530,13 +534,15 @@ describe("feature names and the account unknowns", () => {
     for (const s of bad) expect(snp07.featureName(s), JSON.stringify(s)).toBe(false);
   });
 
-  it("parseFeatures: ASCII spaces and tabs trimmed only, a repeat once, the first 32 distinct kept", () => {
+  it("parseFeatures: ASCII spaces and tabs trimmed only, a repeat once, only the first 32 raw elements read (P3F3-9)", () => {
     expect(snp07.parseFeatures("")).toEqual([]);
     expect(snp07.parseFeatures(" \tsnp07.a\t ,snp07.a,\nsnp07.b,snp07.c\r, snp07.d")).toEqual(["snp07.a"]);
     const names = Array.from({ length: 40 }, (_, i) => `snp07.f${i}`);
     expect(snp07.parseFeatures(names.join(","))).toEqual(names.slice(0, 32));
-    // repeats and malformed names do not use up the 32
-    expect(snp07.parseFeatures([...Array(50).fill("bad"), ...Array(50).fill("snp07.a"), ...names].join(","))).toEqual(["snp07.a", ...names.slice(0, 31)]);
+    // repeats and malformed names use up the 32 too: the header reads as the signed list does (P3F3-9)
+    expect(snp07.parseFeatures([...Array(50).fill("bad"), ...Array(50).fill("snp07.a"), ...names].join(","))).toEqual([]);
+    expect(snp07.parseFeatures([...Array(31).fill("snp07.a"), ...names].join(","))).toEqual(["snp07.a", names[0]]);
+    expect(snp07.parseFeatures([...Array(31).fill(""), ...names].join(","))).toEqual([names[0]]);
   });
 
   it("entitlement, credit source, held reason, credit reasons, block reasons", () => {

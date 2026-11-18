@@ -8,6 +8,7 @@
 import { type AccountInfo, type CreditEntry, type ErrorInfo, type Status, type SubmitReceipt, State, EventKind, HeldReason, pb } from "./messages.js";
 import { MAX_FEATURES, OMITTED_CODES, OMITTED_REASONS, type Omitted, featureName } from "./template.js";
 import { WireError } from "./wire.js";
+import { errName } from "./errors.js";
 
 /** The google.rpc.ErrorInfo domain of every SNP-07 refusal. */
 export const DOMAIN = "snp07";
@@ -230,8 +231,8 @@ export function parseFeatureList(list: readonly string[]): string[] {
  */
 export function parseFeatures(header: string): string[] {
   const out: string[] = [];
-  for (const raw of header.split(",")) {
-    if (out.length === MAX_FEATURES) break;
+  // only the first MAX_FEATURES comma-separated elements: a skipped or repeated one counts among them (P3F3-9)
+  for (const raw of header.split(",", MAX_FEATURES)) {
     const f = raw.replace(/^[ \t]+|[ \t]+$/g, "");
     if (featureName(f) && !out.includes(f)) out.push(f);
   }
@@ -333,3 +334,14 @@ export function creditReasonReaction(reason: string, adjustment: boolean): Accou
 
 /** The reactions to the money-bearing unknowns of Account. */
 export type AccountReaction = "accept" | "needs-newer-client" | "show-unknown-not-paid" | "display-only";
+
+/**
+ * The stable code of an error this package threw (SNP-07 §Error codes, P3F3-8): a UI keys its text by it. A
+ * {@link Refusal} gives its wire code; a block report error its `why` (`receipt-*`, `claim-version`, `report-claim`,
+ * `report`); `""` for none or an error this package did not throw. go-sharenote's `snp07.ErrorCode`.
+ */
+export function errorCode(err: unknown): string {
+  if (err instanceof Refusal) return err.code;
+  const n = errName(err);
+  return n === null || n === "other" ? "" : n;
+}

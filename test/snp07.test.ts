@@ -97,6 +97,7 @@ function receipt(j: Any): snp07.SubmitReceipt {
       ),
       journalSeq: BigInt(j.journal_seq),
       templateDigest: fromHex(j.template_digest ?? ""),
+      submissionDigest: fromHex(j.submission_digest ?? ""),
     }), j.unknown),
     sig: fromHex(j.sig),
   });
@@ -109,6 +110,7 @@ const submitted = (s: Any): snp07.Submitted => ({
   group: s.group,
   templateId: fromHex(s.template_id),
   templateDigest: fixedHex(s.template_digest ?? "", 32),
+  submissionDigest: fixedHex(s.submission_digest ?? "", 32),
   token: fromHex(s.token),
   blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32), height: BigInt(b.height ?? 0), reason: b.reason ?? "" })),
   refusal: s.refusal ?? "",
@@ -120,12 +122,24 @@ function reportOutcome(ev: NostrEvent, vs: snp07.AnnouncedVersion[]): [Any, snp0
   try {
     const r = snp07.verifyBlockReport(ev, vs);
     return [
-      { valid: true, claim_backed: true, claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })), receipt_digest: toHex(r.receiptDigest), author_is_submitter: r.authorIsSubmitter, unknown_version: false },
+      {
+        valid: true,
+        why: null,
+        claim_backed: true,
+        claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+        unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+        receipt_digest: toHex(r.receiptDigest),
+        author_is_submitter: r.authorIsSubmitter,
+        unknown_version: false,
+      },
       r,
     ];
   } catch (e) {
-    expect(snp07.errName(e)).toBe("report");
-    return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) }, undefined];
+    expect(e).toBeInstanceOf(snp07.ReportError);
+    return [
+      { valid: false, why: snp07.errName(e), claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, unknown_claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) },
+      undefined,
+    ];
   }
 }
 
@@ -695,7 +709,7 @@ describe("snp07 block report content: JSON duplicate keys and spellings", () => 
     if (urlSafe !== c) expect(claimOf(urlSafe)).toBe("report");
     const unpadded = c.replace(/"sig":"([^"]+)"/, (_, s: string) => `"sig":"${s.replace(/=+$/, "")}"`);
     if (unpadded !== c) expect(claimOf(unpadded)).toBe("report");
-    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"43"'))).toBe("report"); // a signed field altered
+    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"43"'))).toBe("receipt-sig"); // a signed field altered: the receipt's own code
     expect(claimOf(`${c} x`)).toBe("report");
     expect(claimOf(c.replace(/"sig":"([^"]+)"/, '"sig":"a+b_"'))).toBe("report"); // mixed base64 alphabets
   });
@@ -1016,16 +1030,24 @@ describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, fal
     );
   });
 
-  it("template digest: binds every field of the parent part; malformed parts have none", () => {
+  it("template digest: binds every field of the checked template, the tree and the AuxCommits included; malformed ones have none", () => {
     const t = HT();
     const d = toHex(snp07.templateDigestOf(t));
-    const tp = snp07.templateParentOf(t);
-    for (const [k, v] of [["height", tp.height + 1n], ["time", tp.time + 1], ["bits", tp.bits ^ 1], ["versionMask", tp.versionMask ^ 4], ["merkleNonce", tp.merkleNonce + 1], ["treeSize", tp.treeSize * 2], ["chain", "dogecoin-regtest"]] as const)
+    const tp = snp07.checkedTemplateOf(t);
+    for (const [k, v] of [["height", tp.height + 1n], ["time", tp.time + 1], ["bits", tp.bits ^ 1], ["versionMask", tp.versionMask ^ 4], ["merkleNonce", tp.merkleNonce + 1], ["treeSize", tp.treeSize * 2], ["chain", "dogecoin-regtest"], ["slot", tp.slot + 1]] as const)
       expect(toHex(snp07.templateDigest({ ...tp, [k]: v })), k).not.toBe(d);
     expect(toHex(snp07.templateDigest({ ...tp, coinbaseTail: concatBytes(tp.coinbaseTail, Uint8Array.of(0)) }))).not.toBe(d);
-    for (const bad of [{ prevBlock: new Uint8Array(31) }, { extranonceSize: 3 }, { extranonceSize: 17 }, { coinbaseBranch: Array.from({ length: 31 }, () => new Uint8Array(32)) }, { coinbaseBranch: [new Uint8Array(33)] }, { $unknown: Uint8Array.of(0x78, 0x01) }])
-      expect(errOf(() => snp07.templateDigest({ ...tp, ...bad } as snp07.TemplateParent)), JSON.stringify(Object.keys(bad))).toBe("receipt-shape");
-    expect(errOf(() => snp07.templateDigest(undefined))).toBe("receipt-shape");
+    expect(toHex(snp07.templateDigest({ ...tp, auxBranch: [...tp.auxBranch, new Uint8Array(32)] }))).not.toBe(d);
+    if (tp.aux.length > 0) {
+      const a = tp.aux[0]!;
+      expect(toHex(snp07.templateDigest({ ...tp, aux: [{ ...a, coinbase: concatBytes(a.coinbase, Uint8Array.of(0)) }, ...tp.aux.slice(1)] }))).not.toBe(d);
+      expect(toHex(snp07.templateDigest({ ...tp, aux: tp.aux.slice(1) }))).not.toBe(d);
+      expect(errOf(() => snp07.templateDigest({ ...tp, aux: [...tp.aux, a] }))).toBe("checked-template"); // a chain twice
+      expect(errOf(() => snp07.templateDigest({ ...tp, aux: [{ ...a, header: new Uint8Array(79) }] }))).toBe("checked-template");
+    }
+    for (const bad of [{ prevBlock: new Uint8Array(31) }, { extranonceSize: 3 }, { extranonceSize: 17 }, { coinbaseBranch: Array.from({ length: 31 }, () => new Uint8Array(32)) }, { coinbaseBranch: [new Uint8Array(33)] }, { auxBranch: [new Uint8Array(31)] }, { $unknown: Uint8Array.of(0x78, 0x01) }])
+      expect(errOf(() => snp07.templateDigest({ ...tp, ...bad } as snp07.CheckedTemplate)), JSON.stringify(Object.keys(bad))).toBe("checked-template");
+    expect(errOf(() => snp07.templateDigest(undefined))).toBe("checked-template");
   });
 
   it("false refusals: a refusal the client's own check does not reproduce is a fault with the resubmit rule (P3F2-4)", () => {
@@ -1092,9 +1114,12 @@ describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, fal
     const over = snp07.credit(acc, { ...pay, receivedMsat: pay.msat + v.priceMsat }, book, 1000n, cap);
     expect(over.excess).toEqual({ reason: snp07.HeldReason.OVERPAID, msat: v.priceMsat, capSeconds: 0n, listed: true, whole: false });
     expect(over.seconds).toBe(first.seconds); // credited at the zap request's amount, never at what was received
-    // a hash leaves the account only once settled_at + cap has passed: then a replay can no longer be told apart
+    // a hash stays 400 d (MAX_CAP_SECONDS) whatever the current cap (P3F3-6): a cap raised later never reopens a replay
     const later = snp07.credit(first.account, { ...pay, hash: new Uint8Array(32).fill(3), settledAt: 1000n + cap }, book, 1000n + cap, cap);
-    expect(later.account.payments!.map((p) => p.hash[0])).toEqual([3]);
+    expect(later.account.payments!.map((p) => p.hash[0])).toEqual([1, 3]);
+    const max = snp07.MAX_CAP_SECONDS;
+    const gone = snp07.credit(first.account, { ...pay, hash: new Uint8Array(32).fill(4), settledAt: 1000n + max }, book, 1000n + max, cap);
+    expect(gone.account.payments!.map((p) => p.hash[0])).toEqual([4]);
   });
 
   it("tips: a churn of fabricated tips still ages into the lazy check — the timer runs from the first unchecked tip (LAT-06)", () => {

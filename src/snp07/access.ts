@@ -160,7 +160,8 @@ export interface ZapRecord {
 
 /**
  * A payment an account took — credited, or held whole — by its hash (SNP-07 §Crediting: a payment is credited once, by
- * payment hash). It is kept while settled_at + the cap lies ahead of the time of crediting.
+ * payment hash). It is kept while settled_at + the largest cap (MAX_CAP_SECONDS, or the call's cap when larger) lies
+ * ahead of the time of crediting — never by the current cap, which the NSP may raise (P3F3-6).
  */
 export interface PaymentRecord {
   /** 32 bytes. */
@@ -244,8 +245,12 @@ export interface CreditOutcome {
  * 5. A held part is listed when worth at least one hour at e's price.
  *
  * A payment is taken once, by payment hash: a hash the account holds is `duplicate`, a payment settled a cap or more
- * before now is `payment-horizon` (the account keeps hashes only that long), each with the account unchanged.
- * Received msat above the zap request's amount is the `excess`, held for refund (overpaid); below it, `received`.
+ * before now is `payment-horizon`, each with the account unchanged. The account keeps each hash until
+ * {@link MAX_CAP_SECONDS} (400 d, or `capSeconds` when larger) after its settled_at — a fixed horizon, so a cap raised
+ * later never reopens a replay (P3F3-6). Received msat above the zap request's amount is the `excess`, held for refund
+ * (overpaid) whatever the payment's fate — unmappable and whole holds included (unlisted when unmappable: there is no
+ * price to weigh it by); below it, `received`. On `unmappable` the returned account holds the new hash and MUST be
+ * stored, or the payment re-delivered is held again.
  *
  * Money math never wraps (B-12): a credit whose now + cap, paid_until, grace seconds, held msat or credit_seq would
  * pass 2^64 − 1, or whose version is priced above 2^64 − 1 msat, is refused with error `overflow`, the account
@@ -269,10 +274,13 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
   if (p.settledAt + capSeconds <= U64 && p.settledAt + capSeconds <= now) return refuse("payment-horizon");
   const taken = acc0.payments ?? [];
   if (taken.some((r) => bytesEqual(r.hash, p.hash))) return refuse("duplicate");
-  // the hashes kept: those whose settled_at + cap lies ahead of now, and this payment's
-  const payments = [...taken.filter((r) => !(r.settledAt + capSeconds <= U64 && r.settledAt + capSeconds <= now)), { hash: p.hash.slice(), settledAt: p.settledAt }];
+  // the hashes kept: those whose settled_at + max(400 d, cap) lies ahead of now, and this payment's
+  const keep = capSeconds > MAX_CAP_SECONDS ? capSeconds : MAX_CAP_SECONDS;
+  const payments = [...taken.filter((r) => !(r.settledAt + keep <= U64 && r.settledAt + keep <= now)), { hash: p.hash.slice(), settledAt: p.settledAt }];
   let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
   let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed }, payments };
+  // the excess, before the version lookup: held overpaid whatever the payment's fate
+  const x = received - p.msat;
   const e = book.versions.find((v) => v.id === p.version);
   if (!e || !e.hourly || e.priceMsat === 0n) {
     return {
@@ -280,12 +288,12 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
       seconds: 0n,
       uncreditedMsat: 0n,
       held: { reason: HeldReason.UNMAPPABLE, msat: p.msat, capSeconds: 0n, listed: false, whole: true },
+      ...(x > 0n ? { excess: { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: false, whole: false } } : {}),
       account: acc,
       error: new Snp07Error("unmappable"),
     };
   }
   if (typeof e.priceMsat !== "bigint" || e.priceMsat < 0n || e.priceMsat > U64) return overflow(); // a price no Prepaid can carry
-  const x = received - p.msat;
   const excess: Held | undefined = x > 0n ? { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: x >= e.priceMsat, whole: false } : undefined;
   const withExcess = (o: CreditOutcome): CreditOutcome => (excess && !o.error ? { ...o, excess } : o);
   const whole = (reason: number, by?: Version): CreditOutcome =>

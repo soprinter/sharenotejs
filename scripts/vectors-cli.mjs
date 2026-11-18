@@ -5,6 +5,7 @@
 // of a vector file is read.
 //
 //   node scripts/vectors-cli.mjs /abs/path/to/snp01.json
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -363,12 +364,27 @@ export function quoteOut(r) {
   return { pay: r.pay, reason: r.pay ? null : r.reason };
 }
 
+/**
+ * A provider script's "paid" step: the provider's wallet confirms, at now, a new payment (its hash sha256 of
+ * "<order>/<settled_at>/<now>") settled at settledAt, of the order's quoted amount (1 msat when it has none), whose
+ * zap request (signed by key 0x5c41) names the order in one e. It goes through OrderBook.payment, the only way an
+ * order becomes paid (P3R3-MON-03); a payment that takes no order is held, which sends nothing.
+ */
+export function scriptPayment(book, order, settledAt, now) {
+  const amountMsat = book.get(order)?.quote?.amountMsat ?? 1n;
+  const tpl = snp05.zapRequestTemplate({ payee: book.pubkey, amountMsat, relays: ["wss://r.example"], tags: [["e", order]], content: "", createdAt: settledAt });
+  const zr = nostr.signEvent(tpl, bytes.fromHex((0x5c41).toString(16).padStart(64, "0")));
+  const paymentHash = createHash("sha256").update(`${order}/${settledAt}/${now}`).digest("hex");
+  const s = { paymentHash, amountMsat, receivedMsat: amountMsat, descriptionHash: snp05.descriptionHash(zr), settledAt };
+  return book.payment(zr, s, now).messages;
+}
+
 export async function providerStep(book, i) {
   switch (i.kind) {
     case "order":
       return book.receive(i.rumor, i.now, () => BigInt(i.amount));
     case "paid":
-      return book.paid(i.order, i.settled_at, i.now);
+      return scriptPayment(book, i.order, i.settled_at, i.now);
     case "start":
       return book.start(i.order, i.now);
     case "mined":
@@ -658,6 +674,7 @@ function receipt07(j) {
       ),
       journalSeq: BigInt(j.journal_seq),
       templateDigest: fromHex(j.template_digest ?? ""),
+      submissionDigest: fromHex(j.submission_digest ?? ""),
     }), j.unknown),
     sig: fromHex(j.sig),
   });
@@ -903,6 +920,7 @@ const SNP07_SECTIONS = {
       group: s.group ?? "",
       templateId: fromHex(s.template_id),
       templateDigest: fixedHex(s.template_digest ?? "", 32),
+      submissionDigest: fixedHex(s.submission_digest ?? "", 32),
       token: fromHex(s.token),
       blocks: (s.blocks ?? []).map((b) => ({ chain: b.chain, block: fixedHex(b.block, 32), height: BigInt(b.height ?? 0), reason: b.reason ?? "" })),
       refusal: s.refusal ?? "",
@@ -939,16 +957,18 @@ const SNP07_SECTIONS = {
         const r = snp07.verifyBlockReport(read(ev), versions);
         const o = {
           valid: true,
+          why: null,
           claim_backed: true,
           claims: r.claims.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
+          unknown_claims: r.unknown.map((c) => ({ chain: c.chain, block: toHex(c.block), claim: c.claim })),
           receipt_digest: toHex(r.receiptDigest),
           author_is_submitter: r.authorIsSubmitter,
           unknown_version: false,
         };
         return [o, r];
       } catch (e) {
-        if (snp07.errName(e) !== "report") throw e;
-        return [{ valid: false, claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) }, undefined];
+        if (!(e instanceof snp07.ReportError)) throw e;
+        return [{ valid: false, why: snp07.errName(e), claim_backed: !(e instanceof snp07.ReportClaimError), claims: null, unknown_claims: null, receipt_digest: null, author_is_submitter: null, unknown_version: snp07.isUnknownVersion(e) }, undefined];
       }
     };
     if (i.events === undefined || i.events === null) return one(i.event)[0];

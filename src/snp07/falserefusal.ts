@@ -2,28 +2,32 @@
  * False refusals (SNP-07 §Blocks, §Receipts, §Block report): every check of steps 3–4 is a function of the template
  * and the submission, both of which the client holds, so a client re-runs them on its own submission
  * ({@link ownCheck}). A refusal its own check does not reproduce is false: a fault — the resubmit rule — never "final
- * for that submission"; signed in a receipt, it backs a false-refusal claim in a block report, which a reader
- * re-checks from the receipt's template_digest, the template's parent part and the submitted coinbase (parent
- * refusals) or the AuxPoW (aux-root-mismatch).
+ * for that submission"; signed in a receipt, it backs a false-refusal claim in a block report. The receipt binds both
+ * inputs of the check (P3F3-1): template_digest the template's {@link CheckedTemplate}, submission_digest the
+ * submission bytes the NSP received, so a reader re-runs the NSP's whole check on the very bytes it refused
+ * ({@link refusalDisproved}) — a client that earns an honest refusal with a broken submission and then sends the right
+ * bytes holds no evidence.
  *
  * @module
  */
-import { concatBytes, sha256Bytes } from "../bytes.js";
+import { bytesEqual, concatBytes, sha256Bytes } from "../bytes.js";
 import { MAX_BRANCH } from "../snp02/index.js";
-import { type ChainRegistry, defaultChainRegistry } from "../types/index.js";
-import { type ChainBlock, checkBlock, checkParent, checkSubmissionSize } from "./block.js";
-import { headerBits } from "./check.js";
+import { type ChainRegistry, defaultChainRegistry, isChainId } from "../types/index.js";
+import { type ChainBlock, MAX_SUBMISSION, checkBlock, checkSubmissionSize } from "./block.js";
 import { Snp07Error } from "./errors.js";
-import { type BlockSubmission, type TemplateParent, pb } from "./messages.js";
+import { type BlockReportMsg, type BlockSubmission, type ChainResult, type CheckedTemplate, pb } from "./messages.js";
 import { type RefusalReaction, reactionOf } from "./refusal.js";
-import { MAX_EXTRANONCE, MIN_EXTRANONCE, type Template } from "./template.js";
+import { type AuxCommit, MAX_AUX_ENTRIES, MAX_EXTRANONCE, MIN_EXTRANONCE, type Template, auxCommitMsg, decodeAuxCommit } from "./template.js";
 
 /** The domain tag that opens a template digest's input. */
 export const TEMPLATE_TAG = "snp07-template-v1";
 
-/** The parent part of `t` that the NSP's step-4 check reads, as receipts digest it. */
-export function templateParentOf(t: Template): TemplateParent {
-  return pb.TemplateParent.create({
+/**
+ * The part of `t` the NSP's block check reads (SNP-07 §Receipts), as receipts digest it: the parent fields, the
+ * whole tree and every AuxCommit in full, in the template's order.
+ */
+export function checkedTemplateOf(t: Template): CheckedTemplate {
+  return pb.CheckedTemplate.create({
     chain: t.chain,
     height: t.height,
     version: t.version >>> 0,
@@ -38,76 +42,146 @@ export function templateParentOf(t: Template): TemplateParent {
     coinbaseBranch: t.coinbaseBranch.map((b) => b.slice()),
     treeSize: t.tree.treeSize,
     merkleNonce: t.tree.merkleNonce,
+    slot: t.tree.slot,
+    auxBranch: t.tree.auxBranch.map((b) => b.slice()),
+    aux: t.aux.map(auxCommitMsg),
   });
 }
 
 const hasUnknown = (m: { $unknown?: Uint8Array }) => m.$unknown !== undefined && m.$unknown.length > 0;
 
-/** The Template a step-4 re-check runs on: `tp`'s fields, no aux chain. Throws `receipt-shape` when `tp` has no digest. */
-function templateOfParent(tp: TemplateParent | undefined): Template {
+/**
+ * The Template a re-run of the block check runs on: `ct`'s fields; id, token and announcement are left for the caller
+ * (a report takes them from the submission the receipt binds). Throws `checked-template` when `ct` has no digest.
+ */
+function templateOfChecked(ct: CheckedTemplate | undefined): Template {
   const bad = (why: string): never => {
-    throw new Snp07Error("receipt-shape", `template parent part: ${why}`);
+    throw new Snp07Error("checked-template", why);
   };
-  if (!tp || hasUnknown(tp)) return bad("absent, or an unknown field");
-  if (tp.prevBlock.length !== 32) bad("prev_block is not 32 bytes");
-  if (tp.extranonceSize < MIN_EXTRANONCE || tp.extranonceSize > MAX_EXTRANONCE) bad("extranonce_size outside 4–16");
-  if (tp.coinbaseBranch.length > MAX_BRANCH || tp.coinbaseBranch.some((b) => b.length !== 32)) bad("coinbase_branch");
+  if (!ct || hasUnknown(ct)) return bad("absent, or an unknown field");
+  if (ct.prevBlock.length !== 32) bad("prev_block is not 32 bytes");
+  if (ct.extranonceSize < MIN_EXTRANONCE || ct.extranonceSize > MAX_EXTRANONCE) bad("extranonce_size outside 4–16");
+  if (ct.aux.length > MAX_AUX_ENTRIES) bad("more AuxCommits than a template holds");
+  const branch = (name: string, hs: readonly Uint8Array[]) => {
+    if (hs.length > MAX_BRANCH || hs.some((b) => b.length !== 32)) bad(name);
+    return hs.map((b) => b.slice());
+  };
+  const coinbaseBranch = branch("coinbase_branch", ct.coinbaseBranch);
+  const auxBranch = branch("aux_branch", ct.auxBranch);
+  const aux: AuxCommit[] = [];
+  const seen = new Set<string>();
+  for (const m of ct.aux) {
+    let a: AuxCommit;
+    try {
+      a = decodeAuxCommit(m);
+    } catch {
+      return bad(`aux ${JSON.stringify(m.chain)}`);
+    }
+    if (seen.has(a.chain)) bad(`aux ${JSON.stringify(m.chain)} twice`);
+    seen.add(a.chain);
+    aux.push(a);
+  }
   return {
     id: new Uint8Array(),
     token: new Uint8Array(),
     announcement: "",
-    chain: tp.chain,
+    chain: ct.chain,
     handle: new Uint8Array(),
-    height: tp.height,
-    version: tp.version | 0,
-    prevBlock: tp.prevBlock.slice(),
-    time: tp.time,
-    bits: tp.bits,
-    versionMask: tp.versionMask,
+    height: ct.height,
+    version: ct.version | 0,
+    prevBlock: ct.prevBlock.slice(),
+    time: ct.time,
+    bits: ct.bits,
+    versionMask: ct.versionMask,
     clean: false,
-    coinbaseHead: tp.coinbaseHead.slice(),
-    coinbaseMiddle: tp.coinbaseMiddle.slice(),
-    coinbaseTail: tp.coinbaseTail.slice(),
-    extranonceSize: tp.extranonceSize,
-    coinbaseBranch: tp.coinbaseBranch.map((b) => b.slice()),
-    tree: { treeSize: tp.treeSize, merkleNonce: tp.merkleNonce, slot: 0, auxBranch: [] },
-    aux: [],
+    coinbaseHead: ct.coinbaseHead.slice(),
+    coinbaseMiddle: ct.coinbaseMiddle.slice(),
+    coinbaseTail: ct.coinbaseTail.slice(),
+    extranonceSize: ct.extranonceSize,
+    coinbaseBranch,
+    tree: { treeSize: ct.treeSize, merkleNonce: ct.merkleNonce, slot: ct.slot, auxBranch },
+    aux,
     omitted: [],
     features: [],
   };
 }
 
 /**
- * SHA-256 of `snp07-template-v1` ‖ the canonical protobuf of `tp` (SNP-07 §Receipts): the receipt's template_digest.
- * A part with a field of the wrong size (prev_block not 32 bytes, a branch hash not 32 bytes, more than 30 of them,
- * extranonce_size outside 4–16) or an unknown field has none: throws `receipt-shape`.
+ * SHA-256 of `snp07-template-v1` ‖ the canonical protobuf of `ct` (SNP-07 §Receipts): the receipt's template_digest.
+ * A CheckedTemplate with a field of the wrong size (prev_block or a branch hash not 32 bytes, more than 30 of them,
+ * extranonce_size outside 4–16), an AuxCommit of the wrong shape, a chain twice, more than 255 AuxCommits or an
+ * unknown field has none: throws `checked-template`.
  */
-export function templateDigest(tp: TemplateParent | undefined): Uint8Array {
-  templateOfParent(tp);
-  return sha256Bytes(concatBytes(new TextEncoder().encode(TEMPLATE_TAG), pb.TemplateParent.canonical(tp!)));
+export function templateDigest(ct: CheckedTemplate | undefined): Uint8Array {
+  templateOfChecked(ct);
+  let c: Uint8Array;
+  try {
+    c = pb.CheckedTemplate.canonical(ct!);
+  } catch (e) {
+    throw new Snp07Error("checked-template", (e as Error).message);
+  }
+  return sha256Bytes(concatBytes(new TextEncoder().encode(TEMPLATE_TAG), c));
 }
 
-/** {@link templateDigest}({@link templateParentOf}(t)). */
+/** {@link templateDigest}({@link checkedTemplateOf}(t)). */
 export function templateDigestOf(t: Template): Uint8Array {
-  return templateDigest(templateParentOf(t));
+  return templateDigest(checkedTemplateOf(t));
+}
+
+/** SHA-256 of the submission bytes as sent or received: a receipt's submission_digest. */
+export function submissionDigestOf(received: Uint8Array): Uint8Array {
+  return sha256Bytes(received);
 }
 
 /**
- * Re-runs step 4's parent part (SNP-07 §Blocks) on the template part `tp`, the submitted parent header and coinbase
- * with the template's branch, and reports whether it passes: then no parent refusal (block-malformed,
- * coinbase-mismatch) the receipt signed holds. A header whose bits are not the template's never passes (a step-3
- * case). Throws `receipt-shape` for a part with no digest.
+ * Whether a block report disproves the refusal its receipt signed for chain `c` (SNP-07 §Block report, P3F3-1): the
+ * report carries the template and the submission bytes; SHA-256 of the submission is the receipt's
+ * submission_digest and the template's digest its template_digest; the submission parses, names the receipt's
+ * template_id and group, its token hashes to the receipt's token_digest and its header is the report's parent
+ * header; and the NSP's check ({@link checkBlock}, steps 3–4) re-run on them, under the group's algorithm, gives no
+ * refusal and clears `c` at the receipt's block hash and height with no reason. The digests are hashes: a reader
+ * calls this after the signatures; the submission is at most 64 KiB (a cheap check of the report reader).
  */
-export function parentPasses(tp: TemplateParent, header: Uint8Array, coinbase: Uint8Array): boolean {
-  const t = templateOfParent(tp);
-  if (header.length !== 80 || headerBits(header) !== t.bits) return false;
-  return checkParent(t, header, t.coinbaseBranch, coinbase) === undefined;
+export function refusalDisproved(rep: BlockReportMsg, c: ChainResult, algorithm: string, reg: ChainRegistry = defaultChainRegistry()): boolean {
+  const raw = rep.submission;
+  const b = rep.receipt?.body;
+  if (!b || raw.length === 0 || raw.length > MAX_SUBMISSION || !rep.template) return false;
+  if (!bytesEqual(submissionDigestOf(raw), b.submissionDigest)) return false;
+  let t: Template;
+  try {
+    if (!bytesEqual(templateDigest(rep.template), b.templateDigest)) return false;
+    t = templateOfChecked(rep.template);
+  } catch {
+    return false;
+  }
+  let m: BlockSubmission;
+  try {
+    m = pb.BlockSubmission.decode(raw);
+  } catch {
+    return false;
+  }
+  if (!bytesEqual(m.templateId, b.templateId) || m.group !== b.group || !bytesEqual(sha256Bytes(m.token), b.tokenDigest) || !bytesEqual(m.header, rep.parent?.header ?? new Uint8Array()))
+    return false;
+  if (!isChainId(t.chain)) return false;
+  t.id = m.templateId.slice();
+  t.token = m.token.slice();
+  t.announcement = m.announcement;
+  let r: ReturnType<typeof checkBlock>;
+  try {
+    r = checkBlock(t, algorithm, m, reg);
+  } catch {
+    return false;
+  }
+  if (r.refusal) return false;
+  const x = r.check.chains.find((x) => x.chain === c.chain);
+  return x !== undefined && x.reason === "" && bytesEqual(x.block, c.block) && x.height === c.height;
 }
 
 /**
  * The client's own run of the NSP's check (SNP-07 §Blocks steps 1, 3 and 4) on the submission `m` it sends for
  * template `t`: every chain the header clears, each with its block hash, height and aux reason, and the refusal code
- * an honest NSP answers (`""` none). With {@link templateDigestOf}(t) it fills a `Submitted`.
+ * an honest NSP answers (`""` none). With {@link templateDigestOf}(t) and the digest of the bytes sent
+ * (`submissionDigest`) it fills a `Submitted`.
  */
 export function ownCheck(t: Template, algorithm: string, m: BlockSubmission, reg: ChainRegistry = defaultChainRegistry()): { blocks: ChainBlock[]; refusal: string } {
   const big = checkSubmissionSize(pb.BlockSubmission.encode(m).length);

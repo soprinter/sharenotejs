@@ -131,6 +131,9 @@ export function check(t: Template, terms: Terms): VersionTerms {
   if (ea < start || ea + t.extranonceSize > end) fail(1, "extranonce-place");
   const first = parsed.inputs[0]!.script;
   const pushLen = checkHeightPush(first, t.height);
+  // the commitment and the extra-nonce sit after the push, so rolling neither changes the height (P3R3-COR-04)
+  if (ca < start + pushLen) fail(1, "commit-place");
+  if (ea < start + pushLen) fail(1, "extranonce-place");
   if (first.length - pushLen - COMMITMENT_SIZE - t.extranonceSize > MAX_COINBASE_FREE) fail(1, "script-sig");
   const auxOuts: (readonly TxOutput[])[] = [];
   for (const a of t.aux) {

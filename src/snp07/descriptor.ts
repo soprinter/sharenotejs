@@ -15,7 +15,7 @@ const P = "sharenote.snp07.v1";
 const ORDER = [
   "WorkRequest", "ChainPayout", "Template", "Full", "AuxTree", "AuxEntry", "AuxCommit", "AuxRef", "AuxDelta", "Omitted",
   "ChainEventsRequest", "ChainEvent", "BlockSubmission", "BlockResult", "ChainResult", "BlockStatusRequest", "BlockRef",
-  "BlockState", "SubmitReceipt", "ReceiptBody", "BlockReport", "TemplateParent", "ChainHeader", "ChainInfoRequest", "ChainInfoResponse",
+  "BlockState", "SubmitReceipt", "ReceiptBody", "BlockReport", "CheckedTemplate", "ChainHeader", "ChainInfoRequest", "ChainInfoResponse",
   "VersionInfo", "VersionGroup", "ChainView", "HeaderAt", "AccountRequest", "AccountInfo", "SessionVersion",
   "FeeOnlyAccess", "Prepaid", "NextVersion", "CreditEntry", "ZapCredit", "ManualCredit", "AdjustmentCredit",
   "AdjustmentBody", "HeldPayment",

@@ -319,21 +319,23 @@ export interface ReceiptBody extends Unknown {
   receivedAt: bigint;
   chains: ChainResult[];
   journalSeq: bigint;
-  /** 32 bytes: SHA-256 of the template's {@link TemplateParent} (§Receipts). */
+  /** 32 bytes: SHA-256 of the template's {@link CheckedTemplate} (§Receipts). */
   templateDigest: Uint8Array;
+  /** 32 bytes: SHA-256 of the BlockSubmission bytes as received. */
+  submissionDigest: Uint8Array;
 }
 /** `BlockReport`: the content of a kind:1736 block report, in protojson. */
 export interface BlockReportMsg extends Unknown {
   receipt?: SubmitReceipt;
   parent?: ChainHeader;
   aux: ChainHeader[];
-  /** A false-refusal claim on a parent refusal: the template's parent part. */
-  template?: TemplateParent;
-  /** With `template`: the parent coinbase submitted. */
-  coinbase: Uint8Array;
+  /** A false-refusal claim: the template the submission was checked against. */
+  template?: CheckedTemplate;
+  /** A false-refusal claim: the BlockSubmission bytes as sent, at most 64 KiB. */
+  submission: Uint8Array;
 }
-/** `TemplateParent`: the parent part of a template, as the NSP's step-4 check reads it; its digest is signed in receipts. */
-export interface TemplateParent extends Unknown {
+/** `CheckedTemplate`: the parts of a template the NSP's block check reads (§Blocks steps 3–4); its digest is signed in receipts. */
+export interface CheckedTemplate extends Unknown {
   chain: string;
   height: bigint;
   version: number;
@@ -348,6 +350,11 @@ export interface TemplateParent extends Unknown {
   coinbaseBranch: Uint8Array[];
   treeSize: number;
   merkleNonce: number;
+  /** The z-chain's slot. */
+  slot: number;
+  auxBranch: Uint8Array[];
+  /** The template's AuxCommits in full, references resolved. */
+  aux: AuxCommitMsg[];
 }
 /** `ChainHeader`. */
 export interface ChainHeader extends Unknown {
@@ -391,6 +398,7 @@ const receiptBodyDef = def("sharenote.snp07.v1.ReceiptBody", [
   M(9, "chains", () => chainResultDef, { repeated: true }),
   F(10, "journal_seq", "uint64"),
   F(11, "template_digest", "bytes"),
+  F(12, "submission_digest", "bytes"),
 ]);
 const submitReceiptDef = def("sharenote.snp07.v1.SubmitReceipt", [M(1, "body", () => receiptBodyDef), F(2, "sig", "bytes"), F(3, "tag", "string")]);
 const blockResultDef = def("sharenote.snp07.v1.BlockResult", [
@@ -416,10 +424,10 @@ const blockReportDef = def("sharenote.snp07.v1.BlockReport", [
   M(1, "receipt", () => submitReceiptDef),
   M(2, "parent", () => chainHeaderDef),
   M(3, "aux", () => chainHeaderDef, { repeated: true }),
-  M(4, "template", () => templateParentDef),
-  F(5, "coinbase", "bytes"),
+  M(4, "template", () => checkedTemplateDef),
+  F(5, "submission", "bytes"),
 ]);
-const templateParentDef = def("sharenote.snp07.v1.TemplateParent", [
+const checkedTemplateDef = def("sharenote.snp07.v1.CheckedTemplate", [
   F(1, "chain", "string"),
   F(2, "height", "uint64"),
   F(3, "version", "uint32"),
@@ -434,6 +442,9 @@ const templateParentDef = def("sharenote.snp07.v1.TemplateParent", [
   F(12, "coinbase_branch", "bytes", { repeated: true }),
   F(13, "tree_size", "uint32"),
   F(14, "merkle_nonce", "uint32"),
+  F(15, "slot", "uint32"),
+  F(16, "aux_branch", "bytes", { repeated: true }),
+  M(17, "aux", () => auxCommitDef, { repeated: true }),
 ]);
 
 // ---------------------------------------------------------------------------------------------- chain info
@@ -681,7 +692,7 @@ export const pb = {
   SubmitReceipt: messageType<SubmitReceipt>(submitReceiptDef),
   ReceiptBody: messageType<ReceiptBody>(receiptBodyDef),
   BlockReport: messageType<BlockReportMsg>(blockReportDef),
-  TemplateParent: messageType<TemplateParent>(templateParentDef),
+  CheckedTemplate: messageType<CheckedTemplate>(checkedTemplateDef),
   ChainHeader: messageType<ChainHeader>(chainHeaderDef),
   ChainInfoRequest: messageType<ChainInfoRequest>(chainInfoRequestDef),
   ChainInfoResponse: messageType<ChainInfoResponse>(chainInfoResponseDef),
