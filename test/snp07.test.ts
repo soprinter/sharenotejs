@@ -1,44 +1,38 @@
+// SNP-07 v1 Template Service: every vector of snp07.json through the source (the CLI test runs the built package),
+// then the JS-specific attacks (bigint precision, Uint8Array aliasing, signature malleability, JSON duplicate keys),
+// the canonical protobuf re-sort (D7-1) and property tests.
+import { schnorr } from "@noble/curves/secp256k1.js";
 import fc from "fast-check";
-import { concatBytes, fromHex, reversed, sha256Hex, toHex } from "../src/bytes.js";
-import { formatZBit, parseZBit, target, verifyRecord } from "../src/snp01/index.js";
-import { MARKER, REGISTRY, decodeHeader, encodeCompactSize } from "../src/snp02/index.js";
-import {
-  type ClientContext,
-  type Template,
-  ChainEventType,
-  ChainTip,
-  MAX_TIME_ROLL,
-  MarkerError,
-  TimeRollError,
-  clampZBit,
-  inRollingRange,
-  maxZBitForBits,
-  assembleCoinbase,
-  bitsToTarget,
-  buildJob,
-  callAuthTemplate,
-  callUrl,
-  checkSubmission,
-  checkTemplate,
-  classifyHeader,
-  headerHash,
-  shareTarget,
-  isBlock,
-  parseBlock,
-} from "../src/snp07/index.js";
-import { NOW, vector } from "./helpers.js";
+import { bytesEqual, concatBytes, fromHex, sha256Bytes, toHex } from "../src/bytes.js";
+import { type NostrEvent, signEvent } from "../src/nostr.js";
+import * as snp07 from "../src/snp07/index.js";
+import { pb } from "../src/snp07/index.js";
+import { SK, sk, vector } from "./helpers.js";
 
-const V = vector("snp07.json");
-
-// the vectors carry bytes as hex; the SDK's Template carries Uint8Array (protobuf bytes)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function template(j: any): Template {
+type Any = any;
+const V = vector("snp07.json");
+const caseOf = (section: string, name: string) => {
+  const c = V[section].find((x: { case: string }) => x.case === name);
+  if (!c) throw new Error(`no case ${section}/${name}`);
+  return c;
+};
+const fixedHex = (s: string, n: number) => {
+  const out = new Uint8Array(n);
+  out.set(fromHex(s).subarray(0, n));
+  return out;
+};
+
+function template(j: Any): snp07.Template {
   return {
-    id: j.id,
+    id: fromHex(j.id),
+    token: fromHex(j.token),
     announcement: j.announcement,
+    chain: j.chain,
+    handle: fromHex(j.handle),
     height: BigInt(j.height),
-    version: j.version,
-    prevBlock: fromHex(j.prev_block),
+    version: j.version | 0,
+    prevBlock: fixedHex(j.prev_block, 32),
     time: j.time,
     bits: j.bits,
     versionMask: j.version_mask,
@@ -47,328 +41,810 @@ function template(j: any): Template {
     coinbaseMiddle: fromHex(j.coinbase_middle),
     coinbaseTail: fromHex(j.coinbase_tail),
     extranonceSize: j.extranonce_size,
-    coinbaseBranch: j.coinbase_branch.map(fromHex),
-    treeSize: j.tree_size,
-    merkleNonce: j.merkle_nonce,
-    slot: j.slot,
-    auxBranch: j.aux_branch.map(fromHex),
+    coinbaseBranch: (j.coinbase_branch ?? []).map(fromHex),
+    tree: { treeSize: j.tree.tree_size, merkleNonce: j.tree.merkle_nonce, slot: j.tree.slot, auxBranch: (j.tree.aux_branch ?? []).map(fromHex) },
+    aux: (j.aux ?? []).map((a: Any) => ({
+      chain: a.chain,
+      scheme: a.scheme,
+      slot: a.slot,
+      height: BigInt(a.height),
+      header: fixedHex(a.header, 80),
+      coinbase: fromHex(a.coinbase),
+      coinbaseBranch: (a.coinbase_branch ?? []).map(fromHex),
+      handle: fromHex(a.handle),
+    })),
+    omitted: (j.omitted ?? []).map((o: Any) => ({ chain: o.chain, code: o.code, reason: o.reason, since: BigInt(o.since) })),
+    features: j.features ?? [],
   };
 }
 
-const T = template(V.template);
-const ctx: ClientContext = {
-  payoutScript: fromHex(V.payout_script),
-  accepted: { id: V.accepted_announcement, fee: V.announcement_fee_ppm },
-  tip: V.tip, // display order, as ChainEvents gives it
-};
-const J = V.job;
+function versionTerms(j: Any): snp07.VersionTerms {
+  return { id: j.id, parent: j.parent, aux: j.aux ?? [], fees: new Map(Object.entries(j.fees ?? {}).map(([c, f]: [string, Any]) => [c, { ppm: f.ppm, script: fromHex(f.script) }])) };
+}
 
-describe("snp07 vectors", () => {
-  it("the template passes the client checks", () => {
-    expect(checkTemplate(T, ctx)).toBeUndefined();
-  });
-
-  it("the vector tip is display order: the raw prev_block as tip is stale", () => {
-    expect(V.tip).toBe(toHex(reversed(fromHex(V.template.prev_block))));
-    expect(checkTemplate(T, { ...ctx, tip: V.template.prev_block })).toEqual({ check: 4, reason: "stale" });
-  });
-
-  it.each<{ case: string; check: number; template: unknown }>(V.dropped)("dropped: $case (check $check)", (c) => {
-    expect(checkTemplate(template(c.template), ctx)?.check).toBe(c.check);
-  });
-
-  // R4-C-10: check 3 against the version the client accepted for the stream, never another one the template names
-  it.each<{ case: string; accepted: string; fee_ppm: number; template: unknown; check: number | null }>(V.versions)("R4-C-10 versions: $case", (c) => {
-    const got = checkTemplate(template(c.template), { ...ctx, accepted: { id: c.accepted, fee: c.fee_ppm } });
-    expect(got?.check ?? null).toBe(c.check);
-    if (c.check === 3 && (c.template as { announcement: string }).announcement !== c.accepted) expect(got?.reason).toBe("version");
-  });
-
-  // R4-A-08: bits that encode no target fail check 1, so no template with them reaches shareTarget or classifyHeader
-  it("R4-A-08: bits with no target are dropped at check 1", () => {
-    const bits = V.dropped.filter((c: { check: number }) => c.check === 1);
-    expect(bits).toHaveLength(5);
-    for (const c of bits) expect(checkTemplate(template(c.template), ctx)).toEqual({ check: 1, reason: "bits" });
-  });
-
-  it("the job rebuilds from the template", () => {
-    const job = buildJob(T, { algorithm: J.algorithm, identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) }, fromHex(J.extranonce));
-    expect(toHex(job.zchainHash)).toBe(J.zchain_hash);
-    expect(toHex(job.auxRoot)).toBe(J.aux_root);
-    expect(toHex(job.commitment)).toBe(J.commitment);
-    expect(toHex(job.coinbase)).toBe(J.coinbase);
-    expect(toHex(job.merkleRoot)).toBe(J.merkle_root);
-    const header = job.header(decodeHeader(fromHex(J.header)).nonce);
-    expect(toHex(header)).toBe(J.header);
-    const note = job.note(header);
-    expect(toHex(note)).toBe(V.note.record);
-    const v = verifyRecord(note, REGISTRY);
-    expect(v.verdict).toBe(V.note.verdict);
-    expect(toHex(v.hash!)).toBe(V.note.H);
-    expect(isBlock(v.hash!, T.bits)).toBe(V.note.is_block);
-    expect(toHex(headerHash(J.algorithm, header))).toBe(V.note.H);
-  });
-});
-
-describe("snp07 client checks", () => {
-  const withTail = (outputs: [bigint, Uint8Array][]) => {
-    const enc = outputs.map(([v, s]) => {
-      const b = new Uint8Array(8);
-      for (let i = 0, x = v; i < 8; i++, x >>= 8n) b[i] = Number(x & 0xffn);
-      return concatBytes(b, encodeCompactSize(s.length), s);
-    });
-    return { ...T, coinbaseTail: concatBytes(fromHex("ffffffff"), encodeCompactSize(outputs.length), ...enc, new Uint8Array(4)) };
+function terms(j: Any): snp07.Terms {
+  const auto = new Map((j.auto_accept ?? []).map((a: Any) => [a.id, versionTerms(a)]));
+  const tips = j.tips ?? {};
+  return {
+    accepted: versionTerms(j.accepted),
+    autoAccept: (id) => auto.get(id) as snp07.VersionTerms | undefined,
+    payouts: new Map(Object.entries(j.payouts ?? {}).map(([c, s]) => [c, fromHex(s as string)])),
+    tips: { mineable: (chain, prev) => !tips[chain] || toHex(prev) === tips[chain].tip || !(tips[chain].known ?? []).includes(toHex(prev)) },
   };
-  const PAY = fromHex(V.payout_script);
-  const NSP = fromHex(V.nsp_script);
+}
 
-  it.each<[string, Template, number, string]>([
-    ["a branch hash of 31 bytes", { ...T, auxBranch: [new Uint8Array(31)] }, 1, "hash-size"],
-    ["31 coinbase branch hashes", { ...T, coinbaseBranch: Array.from({ length: 31 }, () => new Uint8Array(32)) }, 1, "branch-length"],
-    ["extra-nonce of 3 bytes", { ...T, extranonceSize: 3 }, 1, "extranonce-size"],
-    ["extra-nonce of 17 bytes", { ...T, extranonceSize: 17 }, 1, "extranonce-size"],
-    ["coinbase that does not parse", { ...T, coinbaseTail: T.coinbaseTail.subarray(1) }, 1, "coinbase"],
-    ["the extra-nonce outside the first input's script", { ...T, coinbaseMiddle: concatBytes(T.coinbaseMiddle, T.coinbaseTail.subarray(0, 4)), coinbaseTail: T.coinbaseTail.subarray(4) }, 1, "outside-script"],
-    ["a marker in an output script", withTail([[5000000000n, concatBytes(MARKER, PAY)]]), 2, "marker"],
-    ["tree size 1 with a branch", { ...T, treeSize: 1 }, 2, "tree-size"],
-    ["two NSP outputs", withTail([[4900000000n, PAY], [50000000n, NSP], [50000000n, NSP]]), 3, "outputs"],
-    ["another announcement version than the accepted one", { ...T, announcement: "ff".repeat(32) }, 3, "version"],
-    ["a stale previous block", { ...T, prevBlock: new Uint8Array(32) }, 4, "stale"],
-  ])("drops %s (check %d, %s)", (_n, t, check, reason) => {
-    expect(checkTemplate(t, ctx)).toEqual({ check, reason });
+function receipt(j: Any): snp07.SubmitReceipt {
+  return pb.SubmitReceipt.create({
+    body: pb.ReceiptBody.create({
+      instanceId: j.instance_id,
+      receiptPubkey: fromHex(j.receipt_pubkey),
+      announcer: fromHex(j.announcer),
+      group: j.group,
+      submitter: fromHex(j.submitter),
+      templateId: fromHex(j.template_id),
+      tokenDigest: fromHex(j.token_digest),
+      receivedAt: BigInt(j.received_at),
+      chains: (j.chains ?? []).map((c: Any) => pb.ChainResult.create({ chain: c.chain, block: fromHex(c.block), height: BigInt(c.height), state: c.state, reason: c.reason, delivered: c.delivered })),
+      journalSeq: BigInt(j.journal_seq),
+    }),
+    sig: fromHex(j.sig),
   });
+}
+const keys = (js: Any[]): snp07.AnnouncedKey[] =>
+  (js ?? []).map((k) => ({ announcer: fixedHex(k.announcer, 32), createdAt: BigInt(k.created_at), receiptPubkey: fixedHex(k.receipt_pubkey, 32) }));
 
-  it("zero-value outputs to anyone, an NSP output at exactly the fee, and no NSP output at all are fine", () => {
-    expect(checkTemplate(withTail([[4950000000n, PAY], [50000000n, NSP], [0n, fromHex("6a00")]]), ctx)).toBeUndefined();
-    expect(checkTemplate(withTail([[5000000000n, PAY]]), ctx)).toBeUndefined();
-    expect(checkTemplate(withTail([[4950000000n, PAY], [50000001n, NSP]]), ctx)).toEqual({ check: 3, reason: "fee" });
-  });
+const errOf = (f: () => unknown) => {
+  try {
+    f();
+    return null;
+  } catch (e) {
+    return snp07.errName(e);
+  }
+};
 
-  it("without a fee the NSP gets nothing", () => {
-    const noFee = { ...ctx, accepted: { id: V.accepted_announcement } };
-    expect(checkTemplate(T, noFee)).toEqual({ check: 3, reason: "fee" });
-    expect(checkTemplate(withTail([[5000000000n, PAY]]), noFee)).toBeUndefined();
-  });
+// ---------------------------------------------------------------------------------------------- vectors (source)
 
-  it("the tip is compared in display order", () => {
-    const prev = Uint8Array.from({ length: 32 }, (_, i) => i);
-    const t = { ...T, prevBlock: prev };
-    expect(checkTemplate(t, { ...ctx, tip: toHex(reversed(prev)) })).toBeUndefined();
-    expect(checkTemplate(t, { ...ctx, tip: toHex(prev) })).toEqual({ check: 4, reason: "stale" });
-  });
-
-  it("jobs: version rolling only within the mask, extra-nonce size, -aux only, no extra marker", () => {
-    const f = { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) };
-    const job = buildJob(T, f, fromHex(J.extranonce));
-    expect(decodeHeader(job.header(1, { version: T.version | 0x2000 })).version).toBe(T.version | 0x2000);
-    expect(() => job.header(1, { version: T.version | 1 })).toThrow(RangeError);
-    expect(decodeHeader(job.header(1, { time: T.time + 5 })).time).toBe(T.time + 5);
-    expect(() => buildJob(T, f, new Uint8Array(7))).toThrow(TypeError);
-    expect(() => buildJob(T, { ...f, algorithm: "sha256d" }, fromHex(J.extranonce))).toThrow(TypeError);
-    expect(() => buildJob(T, f, concatBytes(MARKER, new Uint8Array(4)))).toThrow(MarkerError);
-    expect(() => assembleCoinbase(T, new Uint8Array(43), fromHex(J.extranonce))).toThrow(TypeError);
-  });
-
-  it("property: a job on a checked template mines notes whose proof verifies up to the work", () => {
-    fc.assert(fc.property(fc.uint8Array({ minLength: 8, maxLength: 8 }), fc.uint8Array({ maxLength: 40 }), fc.nat(), (en, binding, nonce) => {
-      let job;
+describe("snp07 vectors through the source", () => {
+  it("checks: every case's check, error and version", () => {
+    for (const c of V.checks) {
+      let got: Any;
       try {
-        job = buildJob(T, { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 1, cc: 0 }, binding }, en);
-      } catch {
-        return; // an extra-nonce that forms a marker is refused
-      }
-      const v = verifyRecord(job.note(job.header(nonce)), REGISTRY);
-      expect(v.verdict === "ATTRIBUTED" || v.reason === "5.4").toBe(true);
-    }), { numRuns: 60 });
-  });
-});
-
-describe("snp07 time rolling, markers, block Z-bits", () => {
-  const f = { algorithm: "sha256d-aux", identity: fromHex(J.identity), zbit: { z: 8, cc: 0 }, binding: fromHex(J.binding) };
-
-  it("the header time rolls from time to time + 600", () => {
-    expect(MAX_TIME_ROLL).toBe(600);
-    const job = buildJob(T, f, fromHex(J.extranonce));
-    for (const [d, ok] of [[-1, false], [0, true], [1, true], [599, true], [600, true], [601, false]] as const) {
-      expect([d, inRollingRange(T, T.time + d)]).toEqual([d, ok]);
-      if (ok) expect(decodeHeader(job.header(7, { time: T.time + d })).time).toBe(T.time + d);
-      else expect(() => job.header(7, { time: T.time + d })).toThrow(TimeRollError);
-    }
-    expect(decodeHeader(job.header(7)).time).toBe(T.time);
-    expect(inRollingRange({ time: 0xffffff00 }, 0xffffffff)).toBe(true);
-    expect(inRollingRange({ time: 0xfffffda6 }, 0xffffffff)).toBe(false);
-    expect(inRollingRange(T, T.time + 0.5)).toBe(false);
-  });
-
-  it("refuses an extra-nonce or an aux root that adds a commitment marker", () => {
-    const n = T.extranonceSize;
-    const refused = (t: typeof T, en: Uint8Array, fields = f) => {
-      try {
-        buildJob(t, fields, en);
+        got = { check: null, error: null, version: snp07.check(template(c.input.template), terms(c.input.terms)).id };
       } catch (e) {
-        return e instanceof MarkerError ? e.part : "other";
+        got = { check: snp07.checkOf(e), error: snp07.errName(e), version: null };
       }
-      return undefined;
-    };
-    expect(refused(T, concatBytes(MARKER, new Uint8Array(n - 4)))).toBe("extranonce");
-    expect(refused(T, concatBytes(new Uint8Array(n - 4), MARKER))).toBe("extranonce");
-    expect(refused(T, concatBytes(new Uint8Array(2), MARKER, new Uint8Array(n - 6)))).toBe("extranonce");
-    expect(refused(T, concatBytes(new Uint8Array(n - 3), Uint8Array.of(0xfa, 0xbe, 0x6d)))).toBeUndefined();
-    // across the extra-nonce's edges
-    expect(refused({ ...T, coinbaseTail: concatBytes(Uint8Array.of(0x6d, 0x6d), T.coinbaseTail) }, concatBytes(new Uint8Array(n - 2), Uint8Array.of(0xfa, 0xbe)))).toBe("extranonce");
-    expect(refused({ ...T, coinbaseMiddle: concatBytes(T.coinbaseMiddle, Uint8Array.of(0xfa, 0xbe)) }, concatBytes(Uint8Array.of(0x6d, 0x6d), new Uint8Array(n - 2)))).toBe("extranonce");
-    // the root's last committed byte FA followed by tree_size BE 6D 6D: a marker across the root's end
-    const t = { ...T, treeSize: 0x006d6dbe };
-    let hit = 0;
-    for (let b = 0; b < 4096 && hit < 2; b++) {
-      const binding = Uint8Array.of(b >> 8, b & 0xff);
-      let commitment: Uint8Array | undefined;
+      expect(got, c.case).toEqual(c.expect);
+    }
+  });
+
+  it("outputs and fee_of", () => {
+    for (const c of V.outputs) {
+      const outs = c.input.outputs.map((o: Any) => ({ value: BigInt(o.value), script: fromHex(o.script) }));
+      expect(errOf(() => snp07.checkOutputs(outs, fromHex(c.input.payout), { ppm: c.input.fee.ppm, script: fromHex(c.input.fee.script) }, c.input.parent)), c.case).toBe(c.expect.error);
+    }
+    for (const c of V.fee_of) expect(snp07.feeOf(BigInt(c.input.value), c.input.ppm).toString(), c.case).toBe(c.expect.fee);
+  });
+
+  it("receipts: canonical encoding, digest, validity, naming", () => {
+    for (const c of V.receipts) {
+      const r = receipt(c.input.receipt);
+      const s = c.input.submitted;
+      const sub = { submitter: fixedHex(s.submitter, 32), templateId: fromHex(s.template_id), token: fromHex(s.token), blocks: s.blocks.map((b: Any) => ({ chain: b.chain, block: fixedHex(b.block, 32) })) };
+      let canonical: string | null = null;
+      let digest: string | null = null;
       try {
-        commitment = buildJob({ ...T }, { ...f, binding }, new Uint8Array(n)).commitment;
+        canonical = toHex(snp07.receiptBytes(r.body));
+        digest = toHex(snp07.receiptDigest(r.body));
+      } catch (e) {
+        expect(snp07.errName(e)).toBe("receipt-shape");
+      }
+      const got = { canonical, digest, valid: errOf(() => snp07.verifyReceipt(r, keys(c.input.keys))), names: errOf(() => snp07.receiptNames(r, sub)) };
+      expect(got, c.case).toEqual(c.expect);
+    }
+  });
+
+  it("reports, adjustments, order fit, zaps, refusals", () => {
+    for (const c of V.reports) {
+      let got: Any;
+      try {
+        got = { claim: snp07.verifyBlockReport(c.input.event, keys(c.input.keys)), valid: true };
       } catch {
-        continue;
+        got = { claim: null, valid: false };
       }
-      if (commitment[35] !== 0xfa) {
-        expect(refused(t, new Uint8Array(n), { ...f, binding })).not.toBe("aux-root");
-        continue;
+      expect(got, c.case).toEqual(c.expect);
+    }
+    for (const c of V.adjust) {
+      let got: Any;
+      try {
+        const b = snp07.verifyAdjustment(c.input.event, fromHex(c.input.body), c.input.announcer, c.input.operators ?? []);
+        got = { error: null, adjust_id: b.adjustId, credit_seq: Number(b.creditSeq) };
+      } catch (e) {
+        got = { error: snp07.errName(e), adjust_id: null, credit_seq: null };
       }
-      expect(refused(t, new Uint8Array(n), { ...f, binding })).toBe("aux-root");
-      hit++;
+      expect(got, c.case).toEqual(c.expect);
     }
-    expect(hit).toBe(2);
-  });
-
-  it("the largest Z-bit whose target reaches the parent's, and clamping to it", () => {
-    for (const [bits, want] of [
-      [0x207fffff, "1z00"], [0x1d00ffff, "32z00"], [0x17034219, "78z29"], [0x1903a30c, "62z13"],
-      [0x20008000, "9z00"], [0x21008000, "1z00"], [0x01010000, "255z99"],
-    ] as const) {
-      const m = maxZBitForBits(bits)!;
-      expect([bits, formatZBit(m)]).toEqual([bits, want]);
-      const t = bitsToTarget(bits);
-      expect(target(m) >= t).toBe(true);
-      const next = m.cc === 99 ? { z: m.z + 1, cc: 0 } : { z: m.z, cc: m.cc + 1 };
-      if (m.z !== 255 || m.cc !== 99) expect(target(next) < t).toBe(true);
+    for (const c of V.order_fit) {
+      const i = c.input;
+      const f = snp07.orderFit({ now: BigInt(i.now), capSeconds: BigInt(i.cap_seconds), paidUntil: BigInt(i.paid_until), expected: BigInt(i.expected), priceMsat: BigInt(i.price_msat), minHours: BigInt(i.min_hours), msat: BigInt(i.msat) });
+      expect({ kind: f.kind, paid: Number(f.paid), hours: Number(f.hours), renew_from: Number(f.renewFrom) }, c.case).toEqual(c.expect);
     }
-    for (const bits of [0, 0x1d80ffff, 0x2100ffff, 0x21010000, 0xff7fffff]) expect(maxZBitForBits(bits)).toBeUndefined();
-    const z = (s: string) => parseZBit(s)!;
-    expect(clampZBit(z("20z00"), 0x207fffff)).toEqual(z("1z00"));
-    expect(clampZBit(z("1z00"), 0x207fffff)).toEqual(z("1z00"));
-    expect(clampZBit(z("20z00"), 0x17034219)).toEqual(z("20z00"));
-    expect(clampZBit(z("33z00"), 0x1d00ffff)).toEqual(z("32z00"));
-    expect(clampZBit(z("20z00"), 0)).toBeUndefined();
-    expect(() => clampZBit({ z: 0, cc: 0 }, 0x207fffff)).toThrow(RangeError);
-  });
-});
-
-describe("snp07 transport, blocks, tips", () => {
-  it("call URLs and auth", () => {
-    expect(callUrl("https://nsp.example", "WorkStream")).toBe("https://nsp.example/snp07.v1.Templates/WorkStream");
-    const msg = Uint8Array.of(1, 2, 3);
-    expect(callAuthTemplate("https://nsp.example", "SubmitBlock", NOW, msg).tags).toEqual([
-      ["u", "https://nsp.example/snp07.v1.Templates/SubmitBlock"],
-      ["method", "POST"],
-      ["payload", sha256Hex(msg)],
-    ]);
-    expect(callAuthTemplate("https://nsp.example", "ChainEvents", NOW).tags.length).toBe(2);
-    expect(() => callAuthTemplate("https://nsp.example", "WorkStream", NOW)).toThrow(TypeError);
+    for (const c of V.refusals) {
+      const r = new snp07.Refusal(c.input.code, "x", { ...(c.input.metadata ?? {}) });
+      const back = snp07.parseRefusal(r.statusBytes())!;
+      expect({ class: snp07.classOf(c.input.code, c.input.metadata ?? {}), grpc: r.grpcCode(), downgrade: snp07.downgrade(c.input.code, c.input.features ?? []), round_trip: back.code === c.input.code }, c.case).toEqual(c.expect);
+    }
   });
 
-  it("compact bits", () => {
-    expect(bitsToTarget(0x1e0fffff)).toBe(0x0fffffn << (8n * 27n));
-    expect(bitsToTarget(0x207fffff)).toBe(0x7fffffn << (8n * 29n));
-    expect(bitsToTarget(0x03123456)).toBe(0x123456n);
-    expect(bitsToTarget(0x02123456)).toBe(0x1234n);
-    expect(() => bitsToTarget(0x1e800000)).toThrow(RangeError);
-    expect(() => bitsToTarget(0x22010000)).toThrow(RangeError);
-    expect(isBlock(new Uint8Array(32), 0x1d00ffff)).toBe(true);
-    expect(isBlock(new Uint8Array(32).fill(0xff), 0x207fffff)).toBe(false);
-    expect(() => headerHash("sha256d", new Uint8Array(80))).toThrow(TypeError);
-  });
-
-  it("tracks the tip through connects and disconnects", () => {
-    const tip = new ChainTip();
-    expect(tip.tip).toBeUndefined();
-    tip.apply({ type: ChainEventType.CONNECTED, height: 1n, block: "b1", prevBlock: "b0" });
-    tip.apply({ type: ChainEventType.CONNECTED, height: 2n, block: "b2", prevBlock: "b1" });
-    expect(tip.tip).toBe("b2");
-    tip.apply({ type: ChainEventType.DISCONNECTED, height: 2n, block: "b2", prevBlock: "b1" });
-    expect(tip.tip).toBe("b1");
-    tip.apply({ type: ChainEventType.DISCONNECTED, height: 9n, block: "zz", prevBlock: "yy" });
-    expect(tip.tip).toBe("b1");
-    tip.apply({ type: ChainEventType.TYPE_UNSPECIFIED, height: 0n, block: "x", prevBlock: "y" });
-    expect(tip.tip).toBe("b1");
-  });
-});
-
-describe("snp07 NSP answers (R2-A-01, -02, -03)", () => {
-  it("answers each submission: every header clearing bits is a block, share or not; a block sent again answers its earlier result", () => {
-    const n = V.nsp;
-    const ids = n.streams.flatMap((st: { templates: string[] }) => st.templates);
-    expect(new Set(ids).size).toBe(ids.length);
-    const submitted = new Set<string>();
-    let noShare = false;
-    for (const c of n.submissions) {
-      const rec = fromHex(c.record);
-      let got: { answer: string; block: string | null; share: boolean | null } = { answer: "INVALID_ARGUMENT", block: null, share: null };
-      const p = parseBlock(rec);
-      if (p.ok && submitted.has(p.block.id)) got = { answer: "earlier", block: p.block.id, share: p.block.share };
-      else if (p.ok && (!c.served.includes(c.template_id) || !n.templates[c.template_id])) got = { ...got, answer: "NOT_FOUND" };
-      else if (p.ok) {
-        const r = checkSubmission(template(n.templates[c.template_id]), rec);
-        if (r.ok) {
-          submitted.add(r.block.id);
-          got = { answer: "submit", block: r.block.id, share: r.block.share };
-          if (!r.block.share) noShare = true;
+  it("decode: a stream's messages in order, each resolved or refused as the vector says", () => {
+    for (const c of V.decode) {
+      const s = new snp07.Stream();
+      c.input.messages.forEach((m: string, k: number) => {
+        const want = c.expect[k];
+        let msg: snp07.TemplateMsg;
+        try {
+          msg = pb.Template.decode(fromHex(m));
+        } catch {
+          expect(want.error, `${c.case} #${k}`).toBe("wire");
+          return;
         }
-      }
-      expect(got, c.case).toEqual({ answer: c.expect, block: c.block, share: c.share });
+        try {
+          const t = s.apply(msg);
+          expect(want.error, `${c.case} #${k}`).toBeNull();
+          expect(toHex(t.id), `${c.case} #${k}`).toBe(want.template.id);
+          expect(t.aux.map((a) => a.chain)).toEqual(want.template.aux.map((a: Any) => a.chain));
+        } catch (e) {
+          expect(snp07.errName(e), `${c.case} #${k}`).toBe(want.error);
+          expect(snp07.reopens(e)).toBe(want.reopen);
+        }
+      });
     }
-    expect(noShare).toBe(true);
   });
 
-  it("refuses records that are not merged ones, and bits that encode no target", () => {
-    expect(parseBlock(new Uint8Array([1, 2, 3])).ok).toBe(false);
-    expect(checkSubmission({ bits: 0x01800000, time: T.time }, fromHex(V.note.record)).ok).toBe(false);
-    expect(checkSubmission(T, fromHex(V.note.record))).toMatchObject({ ok: true, block: { share: true } });
+  it("the block report Go wrote is the protojson this SDK writes, byte for byte", () => {
+    const ev = caseOf("reports", "withheld: valid").input.event as NostrEvent;
+    const rep = snp07.fromProtoJson(pb.BlockReport.def, ev.content) as unknown as snp07.BlockReportMsg;
+    const t = snp07.newBlockReport(rep.receipt!, rep.parent!, rep.aux, "withheld", ev.created_at);
+    expect(t.content).toBe(ev.content);
+    expect(t.tags).toEqual(ev.tags);
   });
 });
 
-// R3-A-16: a job's share target is the easier of T(z) and the parent target of bits; a client submits every header
-// that clears bits, a block that is no share included (SNP-07 §Blocks).
-describe("R3-A-16 share targets and headers", () => {
-  const hex64 = (n: bigint) => n.toString(16).padStart(64, "0");
-  it("share_targets, headers and the job's share target", () => {
-    expect(V.share_targets.length).toBeGreaterThan(0);
-    for (const c of V.share_targets) {
-      expect(hex64(shareTarget(parseZBit(c.zbit)!, c.bits)), c.case).toBe(c.share_target);
-      expect(hex64(bitsToTarget(c.bits)), c.case).toBe(c.block_target);
-    }
-    expect(V.headers.length).toBeGreaterThan(0);
-    for (const c of V.headers) expect(classifyHeader(fromHex(c.H), parseZBit(c.zbit)!, c.bits), c.case).toEqual({ share: c.share, block: c.block, submit: c.submit });
-    const j = V.job;
-    const job = buildJob(template(V.template), { algorithm: j.algorithm, identity: fromHex(j.identity), zbit: parseZBit(j.zbit)!, binding: fromHex(j.binding) }, fromHex(j.extranonce));
-    expect(hex64(job.shareTarget())).toBe(j.share_target);
-    expect(() => shareTarget(parseZBit("8z00")!, 0)).toThrow(RangeError);
-    expect(() => classifyHeader(new Uint8Array(32), { z: 0, cc: 0 }, 0x207fffff)).toThrow(RangeError);
+// ---------------------------------------------------------------------------------------------- fixtures for attacks
+
+const honest = caseOf("checks", "honest: every check passes").input;
+const HT = () => template(honest.template);
+const HTERMS = () => terms(honest.terms);
+const validReceiptCase = caseOf("receipts", "valid, naming the submission").input;
+const RSK = sk(0x5ec7n); // a receipt key of these tests
+
+function signed(body: snp07.ReceiptBody, key = RSK): snp07.SubmitReceipt {
+  return snp07.signReceipt(body, key, new Uint8Array(32));
+}
+function freshBody(over: Partial<snp07.ReceiptBody> = {}): snp07.ReceiptBody {
+  const b = receipt(validReceiptCase.receipt).body!;
+  return { ...b, receiptPubkey: schnorr.getPublicKey(RSK), ...over };
+}
+const myKeys = (b: snp07.ReceiptBody): snp07.AnnouncedKey[] => [{ announcer: b.announcer, createdAt: b.receivedAt / 1000n, receiptPubkey: b.receiptPubkey }];
+
+// ---------------------------------------------------------------------------------------------- wire, canonical (D7-1)
+
+describe("snp07 protobuf codec and canonical encoding (D7-1)", () => {
+  it("a submission round-trips; fields written out of number order decode and re-sort at every depth", () => {
+    const sub = pb.BlockSubmission.decode(fromHex(V.job[0].expect.submission));
+    expect(toHex(pb.BlockSubmission.encode(sub))).toBe(V.job[0].expect.submission);
+    // AdjustmentBody with its Prepaid's fields reversed, and the body's own fields reversed
+    const body = pb.AdjustmentBody.create({
+      adjustId: "adj",
+      key: new Uint8Array(32).fill(7),
+      group: "g",
+      entitlement: { case: "prepaid", value: pb.Prepaid.create({ announcement: "a", paidUntil: 99n, next: pb.NextVersion.create({ announcement: "b", from: 5n }) }) },
+      creditSeq: 65536n,
+      reason: "decrease",
+      createdAt: 1n,
+    });
+    const canon = pb.AdjustmentBody.canonical(body);
+    const shuffled = reverseFields(canon, (no) => (no === 4 ? (inner) => reverseFields(inner, (n) => (n === 3 ? (x) => reverseFields(x) : undefined)) : undefined));
+    expect(bytesEqual(shuffled, canon)).toBe(false);
+    const back = pb.AdjustmentBody.decode(shuffled);
+    expect(bytesEqual(pb.AdjustmentBody.canonical(back), canon)).toBe(true);
+    // the oneof case sits at its own number (4), before credit_seq (5): not where Go's encoder would put it
+    const fields = topFields(canon).map((f) => f.no);
+    expect(fields).toEqual([...fields].sort((a, b) => a - b));
+  });
+
+  it("unknown fields are kept by encode, refused by canonical, at any depth", () => {
+    const p = pb.Prepaid.create({ announcement: "a", paidUntil: 1n });
+    const withUnknown = concatBytes(pb.Prepaid.encode(p), Uint8Array.of(0xf8, 0x06, 0x01)); // field 99, varint 1
+    const d = pb.Prepaid.decode(withUnknown);
+    expect(toHex(pb.Prepaid.encode(d))).toBe(toHex(withUnknown));
+    expect(() => pb.Prepaid.canonical(d)).toThrow(snp07.UnknownFieldsError);
+    const nested = pb.AdjustmentBody.create({ entitlement: { case: "prepaid", value: d } });
+    expect(() => pb.AdjustmentBody.canonical(nested)).toThrow(snp07.UnknownFieldsError);
+    expect(errOf(() => snp07.adjustmentBytes(nested))).toBe("adjust-body");
+    expect(errOf(() => snp07.entryHash(new Uint8Array(32), "g", d))).toBe("adjust-body");
+  });
+
+  it("protobuf-go decoding rules: last scalar wins, messages merge, wrong wire type kept unknown, packed and unpacked", () => {
+    // credit_seq (5) twice: last wins
+    const twice = concatBytes(Uint8Array.of(0x28, 0x01), Uint8Array.of(0x28, 0x02));
+    expect(pb.Prepaid.decode(twice).creditSeq).toBe(2n);
+    // next (3) twice: merged
+    const n1 = pb.NextVersion.encode(pb.NextVersion.create({ announcement: "x" }));
+    const n2 = pb.NextVersion.encode(pb.NextVersion.create({ from: 9n }));
+    const merged = pb.Prepaid.decode(concatBytes(Uint8Array.of(0x1a, n1.length), n1, Uint8Array.of(0x1a, n2.length), n2));
+    expect([merged.next!.announcement, merged.next!.from]).toEqual(["x", 9n]);
+    // paid_until (2) as a length-delimited field: unknown, the field stays unset
+    const wrong = pb.Prepaid.decode(Uint8Array.of(0x12, 0x01, 0x00));
+    expect(wrong.paidUntil).toBe(0n);
+    expect(wrong.$unknown).toBeDefined();
+    // ChainInfoRequest.heights packed and unpacked
+    const packed = pb.ChainInfoRequest.decode(Uint8Array.of(0x12, 0x02, 0x01, 0x02));
+    const unpacked = pb.ChainInfoRequest.decode(Uint8Array.of(0x10, 0x01, 0x10, 0x02));
+    expect(packed.heights).toEqual([1n, 2n]);
+    expect(unpacked.heights).toEqual([1n, 2n]);
+    expect(toHex(pb.ChainInfoRequest.encode(unpacked))).toBe("12020102");
+    // a oneof switched mid-message: the last case wins
+    const tm = pb.Template.decode(concatBytes(Uint8Array.of(0x1a, 0x00), Uint8Array.of(0x22, 0x00)));
+    expect(tm.body?.case).toBe("auxDelta");
+  });
+
+  it("malformed wire is refused: varint past 64 bits or 10 bytes, truncation, field 0, bad wire type, invalid UTF-8, end group", () => {
+    const bad = [
+      [0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02], // 10th byte > 1
+      [0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], // 11 bytes
+      [0x0a, 0x05, 0x61], // length past the end
+      [0x00, 0x01], // field number 0
+      [0x0f], // wire type 7
+      [0x0a, 0x02, 0xc3, 0x28], // invalid UTF-8 in a string field
+      [0x0c], // a stray end group
+      [0x0b, 0x10, 0x01], // an unterminated group
+    ];
+    for (const b of bad) expect(() => pb.WorkRequest.decode(Uint8Array.from(b)), toHex(Uint8Array.from(b))).toThrow(snp07.WireError);
+    // a well-formed group is skipped as an unknown field (as protobuf-go does)
+    expect(pb.WorkRequest.decode(Uint8Array.from([0x5b, 0x08, 0x01, 0x5c])).$unknown).toBeDefined();
+    // uint32 keeps the low 32 bits of a 64-bit varint, as Go does
+    expect(pb.AuxTree.decode(Uint8Array.from([0x08, 0xff, 0xff, 0xff, 0xff, 0x1f])).treeSize).toBe(0xffffffff);
+  });
+
+  it("encode refuses values the wire cannot carry (bigint out of range, a number for a uint64, a lone surrogate)", () => {
+    expect(() => pb.Prepaid.encode(pb.Prepaid.create({ paidUntil: 1n << 64n }))).toThrow(RangeError);
+    expect(() => pb.Prepaid.encode(pb.Prepaid.create({ paidUntil: -1n }))).toThrow(RangeError);
+    expect(() => pb.Prepaid.encode(pb.Prepaid.create({ paidUntil: 5 as unknown as bigint }))).toThrow(RangeError);
+    expect(() => pb.AuxTree.encode(pb.AuxTree.create({ treeSize: 2 ** 32 }))).toThrow(RangeError);
+    expect(() => pb.Prepaid.encode(pb.Prepaid.create({ announcement: "\ud800" }))).toThrow(TypeError);
+  });
+
+  it("property: canonical(decode(canonical(x))) = canonical(x), and any field order decodes to the same canonical bytes", () => {
+    const arbPrepaid = fc.record({
+      announcement: fc.string(),
+      paidUntil: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
+      creditSeq: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
+      carry: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
+      seconds: fc.bigInt({ min: -(1n << 63n), max: (1n << 63n) - 1n }),
+      hash: fc.uint8Array({ maxLength: 40 }),
+      next: fc.option(fc.record({ announcement: fc.string(), from: fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }) }), { nil: undefined }),
+    });
+    fc.assert(
+      fc.property(arbPrepaid, fc.integer(), (a, seed) => {
+        const p = pb.Prepaid.create({
+          announcement: a.announcement,
+          paidUntil: a.paidUntil,
+          creditSeq: a.creditSeq,
+          carry: a.carry,
+          next: a.next ? pb.NextVersion.create(a.next) : undefined,
+          credits: [pb.CreditEntry.create({ creditSeq: 1n, seconds: a.seconds, source: { case: "zap", value: pb.ZapCredit.create({ paymentHash: a.hash }) } })],
+        });
+        const c = pb.Prepaid.canonical(p);
+        expect(bytesEqual(pb.Prepaid.canonical(pb.Prepaid.decode(c)), c)).toBe(true);
+        const shuffled = shuffleFields(c, seed);
+        expect(bytesEqual(pb.Prepaid.canonical(pb.Prepaid.decode(shuffled)), c)).toBe(true);
+      }),
+    );
+  });
+
+  it("fuzz: random bytes never crash the decoders beyond a WireError", () => {
+    fc.assert(
+      fc.property(fc.uint8Array({ maxLength: 200 }), (b) => {
+        for (const t of [pb.Template, pb.BlockSubmission, pb.AdjustmentBody, pb.Status]) {
+          try {
+            const m = t.decode(b);
+            t.encode(m as never);
+          } catch (e) {
+            expect(e).toBeInstanceOf(snp07.WireError);
+          }
+        }
+      }),
+      { numRuns: 500 },
+    );
   });
 });
 
-// R5-D-12: check 3 drops a template whose outputs sum past 2^64 - 1, and every template under a fee above 10^6 ppm,
-// as go-sharenote and sharenotelib do; a fee that is no non-negative integer is a caller error.
-describe("R5-D-12 check 3 bounds", () => {
-  it("outputs summing past 2^64 - 1 are dropped (value)", () => {
-    const c = V.dropped.find((d: { case: string }) => d.case === "outputs summing past 2^64 - 1, all to the client");
-    expect(checkTemplate(template(c.template), ctx)).toEqual({ check: 3, reason: "value" });
+/** The top-level fields of an encoding: number and raw bytes (tag + value). */
+function topFields(b: Uint8Array): { no: number; raw: Uint8Array; value?: Uint8Array }[] {
+  const out: { no: number; raw: Uint8Array; value?: Uint8Array }[] = [];
+  let i = 0;
+  const varint = () => {
+    let v = 0n;
+    for (let k = 0; ; k++) {
+      const c = b[i++]!;
+      v |= BigInt(c & 0x7f) << BigInt(7 * k);
+      if (c < 0x80) return v;
+    }
+  };
+  while (i < b.length) {
+    const start = i;
+    const t = varint();
+    const wt = Number(t & 7n);
+    let value: Uint8Array | undefined;
+    if (wt === 0) varint();
+    else if (wt === 2) {
+      const n = Number(varint());
+      value = b.subarray(i, i + n);
+      i += n;
+    } else throw new Error("unexpected wire type");
+    out.push({ no: Number(t >> 3n), raw: b.subarray(start, i), value });
+  }
+  return out;
+}
+
+const encLen = (n: number) => {
+  const out: number[] = [];
+  while (n >= 0x80) {
+    out.push((n & 0x7f) | 0x80);
+    n >>>= 7;
+  }
+  out.push(n);
+  return Uint8Array.from(out);
+};
+
+/** The encoding with its top-level fields reversed; `inner(no)` rewrites a length-delimited field's value. */
+function reverseFields(b: Uint8Array, inner?: (no: number) => ((v: Uint8Array) => Uint8Array) | undefined): Uint8Array {
+  const fs = topFields(b).reverse();
+  return concatBytes(
+    ...fs.map((f) => {
+      const g = inner?.(f.no);
+      if (!g || !f.value) return f.raw;
+      const v = g(f.value);
+      return concatBytes(Uint8Array.of(f.raw[0]!), encLen(v.length), v);
+    }),
+  );
+}
+
+/** The encoding with its top-level fields in a seeded order (repeated fields keep their relative order). */
+function shuffleFields(b: Uint8Array, seed: number): Uint8Array {
+  const fs = topFields(b);
+  const groups = new Map<number, Uint8Array[]>();
+  for (const f of fs) groups.set(f.no, [...(groups.get(f.no) ?? []), f.raw]);
+  const order = [...groups.keys()].sort((x, y) => ((x * 2654435761 + seed) >>> 0) - ((y * 2654435761 + seed) >>> 0));
+  return concatBytes(...order.flatMap((no) => groups.get(no)!));
+}
+
+// ---------------------------------------------------------------------------------------------- bigint precision
+
+describe("snp07 bigint precision (no float anywhere)", () => {
+  const U64 = (1n << 64n) - 1n;
+
+  it("fee and outputs at 2^64 − 1; a sum one past it is refused", () => {
+    expect(snp07.feeOf(U64, 1_000_000)).toBe(U64);
+    expect(snp07.feeOf(U64, 1)).toBe(U64 / 1_000_000n);
+    expect(snp07.feeOf(9007199254740993n, 3)).toBe((9007199254740993n * 3n) / 1_000_000n); // 2^53 + 1 stays exact
+    const script = Uint8Array.of(1);
+    const fee = { ppm: 10_000, script: Uint8Array.of(2) };
+    const f = snp07.feeOf(U64, 10_000);
+    expect(() => snp07.checkOutputs([{ value: U64 - f, script }, { value: f, script: fee.script }], script, fee, false)).not.toThrow();
+    expect(errOf(() => snp07.checkOutputs([{ value: U64, script }, { value: 1n, script: fee.script }], script, fee, false))).toBe("value");
+    expect(() => snp07.feeOf(U64 + 1n, 1)).toThrow(RangeError);
   });
 
-  it("a fee above 1000000 ppm drops every template (fee-terms)", () => {
-    const over = V.versions.filter((v: { fee_ppm: number }) => v.fee_ppm > 1_000_000);
-    expect(over).toHaveLength(2);
-    for (const v of over) expect(checkTemplate(template(v.template), { ...ctx, accepted: { id: v.accepted, fee: v.fee_ppm } })).toEqual({ check: 3, reason: "fee-terms" });
+  it("credit with 2^64 − 1 msat conserves every 1/3600 msat", () => {
+    const book: snp07.Book = { versions: [{ id: "v1", createdAt: 1n, effectiveAt: 1n, hourly: true, priceMsat: 7n, minHours: 1n }] };
+    const acc: snp07.Account = { creditSeq: 0n, carry: 3599n, zaps: [], graceUsed: {} };
+    const r = snp07.credit(acc, { hash: new Uint8Array(32), msat: U64, settledAt: 10n, version: "v1" }, book, 10n, 400n * 86400n);
+    const h = r.held!;
+    expect(h.reason).toBe(snp07.HeldReason.OVER_CAP);
+    expect(r.seconds * 7n + h.msat * 3600n + r.account.carry).toBe(U64 * 3600n + 3599n);
   });
 
-  it("a fee that is not a non-negative integer throws", () => {
-    for (const fee of [-1, 0.5, Number.NaN]) expect(() => checkTemplate(T, { ...ctx, accepted: { ...ctx.accepted, fee } })).toThrow(TypeError);
+  it("protojson integers: exact past 2^53 as numbers or strings, exponents only when integral, ranges enforced", () => {
+    const j = (v: string) => `{"receipt":{"body":{"received_at":${v}}}}`;
+    const read = (v: string) => (snp07.fromProtoJson(pb.BlockReport.def, j(v)) as Any).receipt.body.receivedAt;
+    expect(read("9007199254740993")).toBe(9007199254740993n);
+    expect(read('"18446744073709551615"')).toBe(U64);
+    expect(read("1.8e3")).toBe(1800n);
+    expect(read('"1e2"')).toBe(100n);
+    for (const bad of ["18446744073709551616", "-1", "1.5", '" 1"', '"0x10"', "true"]) expect(() => read(bad), bad).toThrow(snp07.ProtoJsonError);
+  });
+
+  it("order fit compares exactly at cap − 60 s with prices past 2^53", () => {
+    const price = 9007199254740993n;
+    const cap = 31n * 86400n;
+    const room = cap - 60n;
+    const o = { now: 0n, capSeconds: cap, paidUntil: 0n, expected: 0n, priceMsat: price, minHours: 1n };
+    // msat × 3600 ≤ room × price exactly at the edge
+    const edge = (room * price) / 3600n;
+    expect(snp07.orderFit({ ...o, msat: edge }).kind).toBe("pay");
+    expect(snp07.orderFit({ ...o, msat: edge + 1n }).kind).toBe("offer");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- aliasing
+
+describe("snp07 Uint8Array aliasing", () => {
+  it("decoded messages copy their bytes: mutating the input buffer changes nothing decoded", () => {
+    const buf = fromHex(V.job[0].expect.submission);
+    const sub = pb.BlockSubmission.decode(buf);
+    const before = toHex(pb.BlockSubmission.encode(sub));
+    buf.fill(0);
+    expect(toHex(pb.BlockSubmission.encode(sub))).toBe(before);
+  });
+
+  it("a stream keeps its own AuxCommits: a caller mutating a template cannot poison a later AuxRef", () => {
+    const first = caseOf("decode", V.decode[0].case).input.messages.map((m: string) => pb.Template.decode(fromHex(m)));
+    const s = new snp07.Stream();
+    const t0 = s.apply(first[0]);
+    const header = toHex(t0.aux[0]!.header);
+    t0.aux[0]!.header.fill(0xee); // the caller scribbles on what it got
+    t0.aux[0]!.coinbase = new Uint8Array();
+    const enc = new snp07.Encoder();
+    const tpl = template(V.checks[0].input.template);
+    enc.full(tpl);
+    const again = enc.full({ ...tpl, id: Uint8Array.of(9) }); // the aux commit as an AuxRef
+    expect(again.body?.case === "full" && again.body.value.aux[0]!.entry?.case).toBe("ref");
+    const s2 = new snp07.Stream();
+    const a = s2.apply(enc.full === undefined ? first[0] : pb.Template.decode(pb.Template.encode(new snp07.Encoder().full(tpl))));
+    a.aux[0]!.header.fill(0);
+    const b = s2.apply(pb.Template.decode(pb.Template.encode(again)));
+    expect(toHex(b.aux[0]!.header)).toBe(toHex(tpl.aux[0]!.header));
+    expect(header).toHaveLength(160);
+  });
+
+  it("a job holds its own template: mutating the template after building the job changes no coinbase", () => {
+    const i = V.job[0].input;
+    const t = template(i.template);
+    const job = new snp07.Job(t, { algorithm: i.record.algorithm, identity: fromHex(i.record.identity), zbit: { z: 1, cc: 0 }, binding: fromHex(i.record.binding) });
+    const cb = toHex(job.coinbase(fromHex(i.extranonce)));
+    t.coinbaseHead.fill(0);
+    t.tree.auxBranch[0]?.fill(0);
+    expect(toHex(job.coinbase(fromHex(i.extranonce)))).toBe(cb);
+    expect(cb).toBe(V.job[0].expect.coinbase);
+  });
+
+  it("a receipt body changed after signing no longer verifies (the signature covers the bytes, not the object)", () => {
+    const r = signed(freshBody());
+    expect(() => snp07.verifyReceipt(r, myKeys(r.body!))).not.toThrow();
+    r.body!.chains[0]!.block[0]! ^= 1;
+    expect(errOf(() => snp07.verifyReceipt(r, myKeys(r.body!)))).toBe("receipt-sig");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- signatures
+
+describe("snp07 receipt signatures: malleability and forgery", () => {
+  const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const P = 2n ** 256n - 2n ** 32n - 977n;
+  const be32 = (v: bigint) => fromHex(v.toString(16).padStart(64, "0"));
+
+  it("s → n − s, s = n, s = 2^256 − 1, r ≥ p, a high bit flipped, 63 or 65 bytes: all receipt-sig", () => {
+    const r = signed(freshBody());
+    const ks = myKeys(r.body!);
+    const rr = r.sig.subarray(0, 32);
+    const s = BigInt(`0x${toHex(r.sig.subarray(32))}`);
+    const variants = [concatBytes(rr, be32(N - s)), concatBytes(rr, be32(N)), concatBytes(rr, be32((1n << 256n) - 1n)), concatBytes(be32(P + 1n), r.sig.subarray(32)), r.sig.subarray(0, 63), concatBytes(r.sig, Uint8Array.of(0))];
+    const flipped = r.sig.slice();
+    flipped[0]! ^= 0x80;
+    variants.push(flipped);
+    for (const sig of variants) expect(errOf(() => snp07.verifyReceipt({ ...r, sig }, ks)), toHex(sig)).toBe("receipt-sig");
+  });
+
+  it("a receipt_pubkey off the curve, or a valid signature by another key, is receipt-sig", () => {
+    const r = signed(freshBody());
+    const off = new Uint8Array(32).fill(0xff); // x ≥ p
+    expect(errOf(() => snp07.verifyReceipt({ ...r, body: { ...r.body!, receiptPubkey: off } }, myKeys(r.body!)))).toBe("receipt-sig");
+    const other = signed(freshBody({ receiptPubkey: schnorr.getPublicKey(sk(SK.MALLORY)) }), sk(SK.MALLORY));
+    expect(errOf(() => snp07.verifyReceipt({ ...r, sig: other.sig }, myKeys(r.body!)))).toBe("receipt-sig");
+  });
+
+  it("signReceipt refuses a body naming another key; the key rule is created_at × 1000 ≤ received_at, ±1 ms", () => {
+    expect(errOf(() => snp07.signReceipt(freshBody({ receiptPubkey: new Uint8Array(32) }), RSK))).toBe("receipt-shape");
+    const b = freshBody({ receivedAt: 1_800_000_000_000n });
+    const r = signed(b);
+    const at = (createdAt: bigint) => [{ announcer: b.announcer, createdAt, receiptPubkey: b.receiptPubkey }];
+    expect(errOf(() => snp07.verifyReceipt(r, at(1_800_000_000n)))).toBeNull();
+    expect(errOf(() => snp07.verifyReceipt(signed({ ...b, receivedAt: 1_799_999_999_999n }), at(1_800_000_000n)))).toBe("receipt-key");
+    expect(errOf(() => snp07.verifyReceipt(r, [{ ...at(0n)[0]!, announcer: new Uint8Array(32) }]))).toBe("receipt-key");
+  });
+
+  it("chains are sorted in the canonical encoding (a reordered receipt verifies); a chain twice has none", () => {
+    const b = freshBody();
+    const r = signed(b);
+    const reordered = { ...r, body: { ...b, chains: [...b.chains].reverse() } };
+    expect(errOf(() => snp07.verifyReceipt(reordered, myKeys(b)))).toBeNull();
+    expect(errOf(() => snp07.receiptBytes({ ...b, chains: [b.chains[0]!, b.chains[0]!] }))).toBe("receipt-shape");
+    expect(errOf(() => snp07.receiptBytes({ ...b, instanceId: "x".repeat(65) }))).toBe("receipt-shape");
+    expect(errOf(() => snp07.receiptBytes({ ...b, instanceId: "é".repeat(33) }))).toBe("receipt-shape"); // 66 bytes of UTF-8
+    expect(errOf(() => snp07.receiptBytes({ ...b, tokenDigest: new Uint8Array(31) }))).toBe("receipt-shape");
+  });
+
+  it("answerCounts: a missing receipt, a valid one for another submission, a valid one for this one", () => {
+    const b = freshBody();
+    const r = signed(b);
+    const s = { submitter: b.submitter, templateId: b.templateId, token: fromHex(validReceiptCase.submitted.token), blocks: b.chains.map((c) => ({ chain: c.chain, block: c.block })) };
+    expect(errOf(() => snp07.answerCounts(undefined, myKeys(b), s))).toBe("receipt-other");
+    expect(errOf(() => snp07.answerCounts(r, myKeys(b), s))).toBeNull();
+    expect(errOf(() => snp07.answerCounts(r, myKeys(b), { ...s, token: Uint8Array.of(1) }))).toBe("receipt-other");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- JSON duplicate keys
+
+describe("snp07 block report content: JSON duplicate keys and spellings", () => {
+  const ev = caseOf("reports", "withheld: valid").input.event as NostrEvent;
+  const ks = keys(caseOf("reports", "withheld: valid").input.keys);
+  const MINER = sk(0x3141n);
+  const resign = (content: string) => signEvent({ kind: ev.kind, created_at: ev.created_at, tags: ev.tags, content }, MINER, new Uint8Array(32));
+  const claimOf = (content: string) => {
+    try {
+      return snp07.verifyBlockReport(resign(content), ks);
+    } catch (e) {
+      return snp07.errName(e);
+    }
+  };
+
+  it("re-signed by another key the report still verifies (the miner's key is not the receipt's)", () => {
+    expect(claimOf(ev.content)).toBe("withheld");
+  });
+
+  it("a field named twice — the same spelling, or proto and JSON names — is refused at any depth", () => {
+    const c = ev.content;
+    expect(claimOf(c.replace('{"receipt":', '{"parent":{"chain":"x"},"receipt":'))).toBe("report");
+    expect(claimOf(c.replace('"group":"scrypt-regtest"', '"group":"scrypt-regtest","group":"other"'))).toBe("report");
+    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"42","journalSeq":"42"'))).toBe("report");
+    expect(claimOf(c.replace('"instance_id":"nsp1-a"', '"instanceId":"nsp1-a"'))).toBe("withheld"); // the JSON name alone is fine
+  });
+
+  it("unknown fields are discarded; uint64 as a number; URL-safe base64; enum by number", () => {
+    const c = ev.content;
+    expect(claimOf(c.replace('{"receipt":', '{"extra":{"a":[1,{"b":null}]},"receipt":'))).toBe("withheld");
+    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":42'))).toBe("withheld");
+    expect(claimOf(c.replaceAll('"state":"STATE_ACCEPTED"', '"state":2'))).toBe("withheld");
+    const urlSafe = c.replace(/"sig":"([^"]+)"/, (_, s: string) => `"sig":"${s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}"`);
+    expect(claimOf(urlSafe)).toBe("withheld");
+    expect(claimOf(c.replace('"journal_seq":"42"', '"journal_seq":"43"'))).toBe("report"); // a signed field altered
+    expect(claimOf(`${c} x`)).toBe("report");
+    expect(claimOf(c.replace(/"sig":"([^"]+)"/, '"sig":"a+b_"'))).toBe("report"); // mixed base64 alphabets
+  });
+
+  it("the report's own signature, kind, p and x tags", () => {
+    expect(claimOf(ev.content)).toBe("withheld");
+    expect(errOf(() => snp07.verifyBlockReport({ ...ev, kind: 1 }, ks))).toBe("report");
+    expect(errOf(() => snp07.verifyBlockReport({ ...ev, sig: "00".repeat(64) }, ks))).toBe("report");
+    const upperP = signEvent({ ...ev, tags: ev.tags.map((t) => (t[0] === "p" ? ["p", t[1]!.toUpperCase()] : t)) }, MINER);
+    expect(errOf(() => snp07.verifyBlockReport(upperP, ks))).toBe("report");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- client checks: attacks
+
+describe("snp07 client checks: attack variants beyond the vectors", () => {
+  it("a coinbase output summing past 2^64 − 1 on the aux chain is check 4 value", () => {
+    const t = HT();
+    const a = t.aux[0]!;
+    // rewrite the aux coinbase's first output value to 2^64 − 1 (the second output keeps its value)
+    const cb = a.coinbase.slice();
+    const p = snp07.check(t, HTERMS());
+    expect(p.id).toBe(honest.terms.accepted.id);
+    const outStart = cb.length - 4 - 1 - 25 - 8; // one output: value, script length 25, script, lock time
+    cb.set(new Uint8Array(8).fill(0xff), outStart);
+    t.aux[0] = { ...a, coinbase: cb };
+    expect(errOf(() => snp07.check(t, HTERMS()))).not.toBeNull();
+  });
+
+  it("a version mask widened into the AuxPoW flag or a chain-id bit fails check 6; one bit inside the group's mask passes", () => {
+    const t = HT();
+    expect(errOf(() => snp07.check({ ...t, versionMask: t.versionMask | 0x100 }, HTERMS()))).toBe("mask");
+    expect(errOf(() => snp07.check({ ...t, versionMask: t.versionMask | 0x10000 }, HTERMS()))).toBe("mask");
+    expect(errOf(() => snp07.check({ ...t, versionMask: 0x2000 }, HTERMS()))).toBeNull();
+  });
+
+  it("property: checkOutputs accepts exactly V − f′, f′ for f′ = f (and f − 1 on the parent)", () => {
+    const pay = Uint8Array.of(0x51);
+    const feeScript = Uint8Array.of(0x52);
+    fc.assert(
+      fc.property(fc.bigInt({ min: 1n, max: (1n << 64n) - 1n }), fc.integer({ min: 0, max: 1_000_000 }), fc.boolean(), fc.bigInt({ min: -2n, max: 2n }), (v, ppm, parent, d) => {
+        const f = snp07.feeOf(v, ppm);
+        const fp = f + d;
+        if (fp < 0n || fp > v) return;
+        const outs = fp > 0n ? [{ value: v - fp, script: pay }, { value: fp, script: feeScript }] : [{ value: v, script: pay }];
+        const ok = d === 0n || (parent && d === -1n && f > 0n);
+        expect(errOf(() => snp07.checkOutputs(outs, pay, { ppm, script: feeScript }, parent)) === null).toBe(ok);
+      }),
+    );
+  });
+
+  it("property: feeOf is the floor of V × ppm / 10⁶", () => {
+    fc.assert(
+      fc.property(fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), fc.integer({ min: 0, max: 1_000_000 }), (v, ppm) => {
+        const f = snp07.feeOf(v, ppm);
+        expect(f * 1_000_000n <= v * BigInt(ppm) && v * BigInt(ppm) < (f + 1n) * 1_000_000n).toBe(true);
+      }),
+    );
+  });
+
+  it("markerEdge finds a partial marker on either side of the extra-nonce, k = 1 to 3", () => {
+    const en = new Uint8Array(4);
+    for (let k = 1; k <= 3; k++) {
+      expect(snp07.markerEdge(concatBytes(Uint8Array.of(0xfa, 0xbe, 0x6d).subarray(0, k), en), k, k + 4)).toBe(true);
+      expect(snp07.markerEdge(concatBytes(en, Uint8Array.of(0xbe, 0x6d, 0x6d).subarray(3 - k)), 0, 4)).toBe(true);
+    }
+    expect(snp07.markerEdge(concatBytes(Uint8Array.of(0x6d), en, Uint8Array.of(0xfa)), 1, 5)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- delivery round trip
+
+describe("snp07 delivery: Encoder and Stream agree", () => {
+  it("property: a Full, its repeat with AuxRefs, an AuxDelta upserting, an AuxDelta removing, all resolve to the templates sent", () => {
+    const base = HT();
+    fc.assert(
+      fc.property(fc.uint8Array({ minLength: 80, maxLength: 80 }), fc.integer({ min: 0, max: 3 }), (newHeader, removeAt) => {
+        const enc = new snp07.Encoder();
+        const s = new snp07.Stream();
+        const send = (m: snp07.TemplateMsg) => s.apply(pb.Template.decode(pb.Template.encode(m)));
+        const t1 = { ...base, id: Uint8Array.of(1) };
+        expect(eq(send(enc.full(t1)), t1)).toBe(true);
+        const t2 = { ...base, id: Uint8Array.of(2) };
+        const m2 = enc.full(t2);
+        expect(m2.body?.case === "full" && m2.body.value.aux.every((e) => e.entry?.case === "ref")).toBe(true);
+        expect(eq(send(m2), t2)).toBe(true);
+        const t3 = { ...t2, id: Uint8Array.of(3), clean: false, aux: [{ ...base.aux[0]!, header: newHeader }] };
+        const m3 = enc.delta(t3);
+        expect(m3.body?.case).toBe("auxDelta");
+        expect(eq(send(m3), t3)).toBe(true);
+        const t4 = { ...t3, id: Uint8Array.of(4), aux: removeAt % 2 === 0 ? [] : t3.aux };
+        expect(eq(send(enc.delta(t4)), t4)).toBe(true);
+      }),
+      { numRuns: 25 },
+    );
+  });
+
+  it("a delta changing the parent is refused by the encoder (delta-parent)", () => {
+    const enc = new snp07.Encoder();
+    expect(errOf(() => enc.delta(HT()))).toBe("other");
+    enc.full(HT());
+    expect(() => enc.delta({ ...HT(), time: HT().time + 1 })).toThrow(snp07.Snp07Error);
+  });
+});
+
+function eq(a: snp07.Template, b: snp07.Template): boolean {
+  const norm = (t: snp07.Template) => JSON.stringify(t, (_, v) => (v instanceof Uint8Array ? toHex(v) : typeof v === "bigint" ? v.toString() : v));
+  return norm(a) === norm(b);
+}
+
+// ---------------------------------------------------------------------------------------------- access properties
+
+describe("snp07 access: properties", () => {
+  const book: snp07.Book = {
+    versions: [
+      { id: "a".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 50_000n, minHours: 24n },
+      { id: "b".repeat(64), createdAt: 200n, effectiveAt: 10_000n, hourly: true, priceMsat: 60_000n, minHours: 24n },
+    ],
+  };
+
+  it("property: crediting conserves value — s × price + held × 3600 + carry′ = msat × 3600 + carry", () => {
+    fc.assert(
+      fc.property(
+        fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }),
+        fc.bigInt({ min: 0n, max: 3599n }),
+        fc.bigInt({ min: 0n, max: 40n * 86400n }),
+        fc.boolean(),
+        fc.bigInt({ min: 0n, max: 20_000n }),
+        (msat, carry, cap, older, settled) => {
+          const e = book.versions[older ? 0 : 1]!;
+          const r = snp07.credit({ creditSeq: 0n, carry, zaps: [{ settledAt: 0n, seconds: 3600n }], graceUsed: {} }, { hash: new Uint8Array(32), msat, settledAt: settled, version: e.id }, book, settled, cap);
+          if (r.held?.whole && !r.credited && r.account.carry === carry) return; // held whole before any seconds
+          const held = r.held ? r.held.msat : 0n;
+          expect(r.seconds * e.priceMsat + held * 3600n + r.account.carry).toBe(msat * 3600n + carry);
+          if (r.credited) expect(r.account.entitlement!.paidUntil <= settled + cap).toBe(true);
+        },
+      ),
+    );
+  });
+
+  it("property: orderFit pays only when paid + msat × 3600 / price ≤ cap − 60 s, exactly", () => {
+    fc.assert(
+      fc.property(fc.bigInt({ min: 0n, max: 1n << 40n }), fc.bigInt({ min: 1n, max: 1n << 40n }), fc.bigInt({ min: 0n, max: 400n * 86400n }), fc.bigInt({ min: 0n, max: 400n * 86400n }), (msat, price, cap, paid) => {
+        const f = snp07.orderFit({ now: 1_000_000n, capSeconds: cap, paidUntil: 1_000_000n + paid, expected: 0n, priceMsat: price, minHours: 1n, msat });
+        if (f.kind === "pay") expect(paid * price + msat * 3600n <= (cap - 60n) * price).toBe(true);
+        if (f.kind === "offer") expect(f.hours * 3600n <= cap - 60n - paid).toBe(true);
+      }),
+    );
+  });
+
+  it("property: the state digest is order-independent and remove undoes add", () => {
+    fc.assert(
+      fc.property(fc.array(fc.uint8Array({ minLength: 32, maxLength: 32 }), { maxLength: 8 }), (hs) => {
+        const a = new snp07.StateDigest();
+        const b = new snp07.StateDigest();
+        hs.forEach((h) => a.add(h));
+        [...hs].reverse().forEach((h) => b.add(h));
+        expect(toHex(a.bytes())).toBe(toHex(b.bytes()));
+        hs.forEach((h) => a.remove(h));
+        expect(toHex(a.bytes())).toBe("00".repeat(32));
+      }),
+    );
+  });
+
+  it("adjustment credit_seq refuses overflow; the fold window is now + 60 s inclusive", () => {
+    expect(snp07.adjustmentCreditSeq(5n)).toBe(5n + 65536n);
+    expect(snp07.adjustmentCreditSeq((1n << 64n) - 65536n)).toBeUndefined();
+    const held = pb.Prepaid.create({ announcement: "a", paidUntil: 10n, creditSeq: 3n, next: pb.NextVersion.create({ announcement: "b", from: 160n }) });
+    const entry = pb.Prepaid.create({ announcement: "b", paidUntil: 10n, creditSeq: 3n });
+    expect(snp07.isFold(held, entry, 100n)).toBe(true);
+    expect(snp07.isFold(held, entry, 99n)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------- auth, refusals
+
+describe("snp07 auth and refusals", () => {
+  const ok = caseOf("auth", "NIP-98 over the exact request bytes").input;
+  const check = (over: Partial<snp07.AuthCheck> = {}): snp07.AuthCheck => ({ endpointUrl: ok.endpoint, started: ok.started, seen: new snp07.SeenIds(), now: () => ok.now, ...over });
+
+  it("an accepted event is spent once; the second use is auth-replayed; a re-encoded request is payload-mismatch", () => {
+    const c = check();
+    const req = fromHex(ok.request);
+    expect("key" in snp07.verifyAuth(c, ok.event, ok.method, req)).toBe(true);
+    const again = snp07.verifyAuth(c, ok.event, ok.method, req);
+    expect("refusal" in again && again.refusal.code).toBe("auth-replayed");
+    const reenc = snp07.verifyAuth(check(), ok.event, ok.method, concatBytes(req, Uint8Array.of(0xf8, 0x06, 0x00)));
+    expect("refusal" in reenc && [reenc.refusal.code, reenc.refusal.metadata.why, reenc.refusal.metadata.server_time]).toEqual(["auth-invalid", "payload-mismatch", String(ok.now * 1000)]);
+  });
+
+  it("a full replay memory answers rate-limited, never accepts unchecked", () => {
+    const seen = new snp07.SeenIds(1);
+    seen.use("x".repeat(64), ok.now + 1000, ok.now);
+    const r = snp07.verifyAuth(check({ seen }), ok.event, ok.method, fromHex(ok.request));
+    expect("refusal" in r && r.refusal.code).toBe("rate-limited");
+  });
+
+  it("the client's event over its exact bytes verifies; signed by a client key it names that key", () => {
+    const req = pb.WorkRequest.encode(pb.WorkRequest.create({ group: "g", announcement: "a" }));
+    const ev = signEvent(snp07.authEvent("https://nsp", snp07.METHODS.WorkStream, req, 1000), sk(SK.ALICE));
+    const r = snp07.verifyAuth({ endpointUrl: "https://nsp", started: 0, now: () => 1000 }, ev, snp07.METHODS.WorkStream, req);
+    expect("key" in r && r.key).toBe(ev.pubkey);
+    const upper = { ...ev, pubkey: ev.pubkey.toUpperCase() };
+    const u = snp07.verifyAuth({ endpointUrl: "https://nsp", started: 0, now: () => 1000 }, upper, snp07.METHODS.WorkStream, req);
+    expect("refusal" in u && u.refusal.metadata.why).toBe("bad-sig");
+  });
+
+  it("refusals: unknown codes are faults on UNAVAILABLE; metadata.class never read; a receipt detail round-trips", () => {
+    const r = new snp07.Refusal("brand-new-code", "?", { class: "config" });
+    expect([r.grpcCode(), snp07.classOf(r.code, r.metadata), snp07.downgrade(r.code, ["snp07.x"])]).toEqual([14, "fault", "refused-fault"]);
+    expect(snp07.classOf("auth-invalid", { class: "fault" })).toBe("config");
+    expect(snp07.classOf("group-unknown", { why: "served-elsewhere" })).toBe("fault");
+    const cm = new snp07.Refusal("coinbase-mismatch", "m");
+    cm.receipt = signed(freshBody());
+    const back = snp07.parseRefusal(cm.statusBytes())!;
+    expect(back.code).toBe("coinbase-mismatch");
+    expect(back.metadata.class).toBeUndefined();
+    expect(toHex(pb.SubmitReceipt.encode(back.receipt!))).toBe(toHex(pb.SubmitReceipt.encode(cm.receipt)));
+    expect(snp07.parseRefusal(Uint8Array.of(0xff))).toBeUndefined();
+    expect(snp07.parseRefusal(pb.Status.create({ code: 3, message: "no detail" }))).toBeUndefined();
+    expect(snp07.parseFeatures(" snp07.a, bad, snp07.a ,x.y,  .z")).toEqual(["snp07.a", "x.y"]);
+  });
+
+  it("the reopen budget: the fourth reopen within 10 minutes is a fault, the window slides", () => {
+    const b = new snp07.ReopenBudget();
+    expect([b.reopen(0), b.reopen(1), b.reopen(2), b.reopen(3)]).toEqual([false, false, false, true]);
+    const c = new snp07.ReopenBudget();
+    expect([c.reopen(0), c.reopen(1), c.reopen(2), c.reopen(600_000)]).toEqual([false, false, false, false]);
+  });
+
+  it("the block check never signs a refusal before the proof of work", () => {
+    for (const c of V.block_checks) if (c.expect.code && ["template-unknown", "target-not-met"].includes(c.expect.code)) expect(c.expect.signable, c.case).toBe(false);
+    const big = snp07.checkSubmissionSize(snp07.MAX_SUBMISSION + 1)!;
+    expect([big.code, big.signable()]).toEqual(["block-malformed", false]);
+    expect(snp07.checkSubmissionSize(snp07.MAX_SUBMISSION)).toBeUndefined();
+    expect(sha256Bytes(new Uint8Array()).length).toBe(32);
   });
 });

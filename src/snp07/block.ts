@@ -1,0 +1,184 @@
+/**
+ * Blocks (SNP-07 §Blocks): the chains a header clears, the client's submission, and the NSP's block check, separate
+ * from the note check (B-5).
+ *
+ * @module
+ */
+import { bytesEqual, sha256Bytes } from "../bytes.js";
+import { sha256d } from "../snp01/index.js";
+import { COMMITMENT_SIZE, HEADER_SIZE, PARENT_POW, branchRoot, commitment, isBlock, parentHash } from "../snp02/index.js";
+import { type ChainId, DEFAULT_REGISTRY, type Registry } from "./chains.js";
+import { auxRoot, headerBits } from "./check.js";
+import type { Job } from "./job.js";
+import { type BlockSubmission, pb } from "./messages.js";
+import { Refusal } from "./refusal.js";
+import { type AuxCommit, type Template, auxCommitMsg, auxEqual, auxOf, checkTime, coinbaseLen, commitAt, decodeAuxCommit, extraAt } from "./template.js";
+
+/** The largest SubmitBlock request, in bytes (SNP-07 §Blocks step 1). */
+export const MAX_SUBMISSION = 64 << 10;
+/** The ChainResult reason of an aux chain whose part of a submission failed its check. */
+export const REASON_AUX_ROOT_MISMATCH = "aux-root-mismatch";
+
+/** One chain whose target a header cleared: its block hash (raw order), height and, when rejected, why. */
+export interface ChainBlock {
+  chain: ChainId;
+  block: Uint8Array;
+  height: bigint;
+  /** "" or {@link REASON_AUX_ROOT_MISMATCH}. */
+  reason: string;
+}
+
+/**
+ * The proof of work `H` of `header` under the group's SNP-02 algorithm (big-endian) and the chains of `t` whose
+ * target it clears — the parent's bits (and the header's bits the template's) and each aux header's bits — parent
+ * first, then the aux chains in the template's order.
+ */
+export function cleared(t: Template, algorithm: string, header: Uint8Array, reg: Registry = DEFAULT_REGISTRY): { pow: Uint8Array; chains: ChainBlock[] } {
+  const p = PARENT_POW.get(algorithm);
+  if (!p) throw new RangeError(`snp07: ${JSON.stringify(algorithm)} is not an -aux algorithm`);
+  if (header.length !== HEADER_SIZE) throw new RangeError("snp07: a header is 80 bytes");
+  const h = parentHash(p, header);
+  const chains: ChainBlock[] = [];
+  if (isBlock(h, t.bits) && headerBits(header) === t.bits) {
+    if (!reg.lookup(t.chain)) throw new RangeError(`snp07: the parent ${t.chain} is not in the registry`);
+    chains.push({ chain: t.chain, block: reg.blockHash(header)!, height: t.height, reason: "" });
+  }
+  for (const a of t.aux) {
+    if (!isBlock(h, headerBits(a.header))) continue;
+    if (!reg.lookup(a.chain)) throw new RangeError(`snp07: the aux chain ${a.chain} is not in the registry`);
+    chains.push({ chain: a.chain, block: reg.blockHash(a.header)!, height: a.height, reason: "" });
+  }
+  return { pow: h, chains };
+}
+
+/** The BlockSubmission for a header found on `job` with `coinbase`: every field, the AuxCommits in full. */
+export function submission(job: Job, group: string, coinbase: Uint8Array, header: Uint8Array): BlockSubmission {
+  const t = job.template;
+  return pb.BlockSubmission.create({
+    templateId: t.id.slice(),
+    group,
+    token: t.token.slice(),
+    announcement: t.announcement,
+    header: header.slice(),
+    coinbase: coinbase.slice(),
+    coinbaseBranch: t.coinbaseBranch.map((b) => b.slice()),
+    handle: t.handle.slice(),
+    zchainLeaf: job.zchainHash.slice(),
+    aux: t.aux.map(auxCommitMsg),
+  });
+}
+
+/** The outcome of the NSP's check of a submission: the proof of work and every chain cleared. */
+export interface BlockCheck {
+  pow: Uint8Array;
+  chains: ChainBlock[];
+}
+
+/** The chains to submit to their nodes: those cleared whose check passed. */
+export function toSubmit(b: BlockCheck): ChainBlock[] {
+  return b.chains.filter((c) => c.reason === "");
+}
+
+/** Step 1: a request of more than 64 KiB is refused (block-malformed) before it is parsed. */
+export function checkSubmissionSize(n: number): Refusal | undefined {
+  return n > MAX_SUBMISSION ? new Refusal("block-malformed", "submission larger than 64 KiB") : undefined;
+}
+
+/**
+ * The NSP's block check (SNP-07 §Blocks steps 3–4, B-5) of a submission for the template it holds, under the
+ * group's SNP-02 algorithm, after the size check and the template lookup. Pure. Returns the check (chains each to
+ * submit unless their reason is set) and, when the submission is refused, the refusal: block-malformed or
+ * template-unknown or target-not-met before the proof of work (never signable), then block-malformed or
+ * coinbase-mismatch after it (signable).
+ */
+export function checkBlock(t: Template, algorithm: string, m: BlockSubmission, reg: Registry = DEFAULT_REGISTRY): { check: BlockCheck; refusal?: Refusal } {
+  const none: BlockCheck = { pow: new Uint8Array(32), chains: [] };
+  if (m.header.length !== HEADER_SIZE || m.zchainLeaf.length !== 32) return { check: none, refusal: new Refusal("block-malformed", "header or zchain_leaf of the wrong size") };
+  if (!bytesEqual(m.token, t.token) || m.announcement !== t.announcement || !bytesEqual(m.templateId, t.id))
+    return { check: none, refusal: new Refusal("template-unknown", "token, announcement or id not the template's") };
+  const hdr = m.header;
+  if (headerBits(hdr) !== t.bits) return { check: none, refusal: new Refusal("target-not-met", "the header's bits are not the template's") };
+  let c: { pow: Uint8Array; chains: ChainBlock[] };
+  try {
+    c = cleared(t, algorithm, hdr, reg);
+  } catch (e) {
+    return { check: none, refusal: new Refusal("block-malformed", (e as Error).message) };
+  }
+  if (c.chains.length === 0) return { check: none, refusal: new Refusal("target-not-met", "the header clears no chain's target") };
+  const bc: BlockCheck = { pow: c.pow, chains: c.chains };
+  const after = (code: string, msg: string) => {
+    const r = new Refusal(code, msg);
+    r.afterPoW = true;
+    return { check: bc, refusal: r };
+  };
+  const version = (hdr[0]! | (hdr[1]! << 8) | (hdr[2]! << 16) | (hdr[3]! << 24)) | 0;
+  const time = (hdr[68]! | (hdr[69]! << 8) | (hdr[70]! << 16) | (hdr[71]! << 24)) >>> 0;
+  if (((version ^ t.version) & ~t.versionMask) >>> 0 !== 0) return after("block-malformed", "header version outside version_mask");
+  try {
+    checkTime(t, time);
+  } catch {
+    return after("block-malformed", "header time outside the rolling range");
+  }
+  if (!bytesEqual(hdr.subarray(4, 36), t.prevBlock)) return after("block-malformed", "header prev_block is not the template's");
+  if (m.coinbaseBranch.length > 30) return after("block-malformed", "a branch holds more than 30 hashes");
+  if (m.coinbaseBranch.some((b) => b.length !== 32)) return after("block-malformed", "a branch hash is not 32 bytes");
+  const cb = m.coinbase;
+  if (!bytesEqual(branchRoot(sha256d(cb), m.coinbaseBranch, 0), hdr.subarray(36, 68))) return after("block-malformed", "coinbase and branch do not reach the header's merkle root");
+  if (!branchesEqual(m.coinbaseBranch, t.coinbaseBranch) || !coinbaseMatches(t, cb)) return after("coinbase-mismatch", "coinbase differs from the template's");
+  // Each aux chain.
+  let rootOK: boolean;
+  try {
+    const root = auxRoot(reg, t.tree, t.aux, m.zchainLeaf);
+    const ca = commitAt(t);
+    const committed = cb.slice(ca + 4, ca + 36).reverse();
+    rootOK = bytesEqual(root, committed);
+  } catch {
+    rootOK = false;
+  }
+  for (const ch of bc.chains) {
+    if (ch.chain === t.chain) continue;
+    if (!rootOK || !submittedAux(m, auxOf(t, ch.chain)!)) ch.reason = REASON_AUX_ROOT_MISMATCH;
+  }
+  return { check: bc };
+}
+
+const branchesEqual = (a: readonly Uint8Array[], b: readonly Uint8Array[]) => a.length === b.length && a.every((x, i) => bytesEqual(x, b[i]!));
+
+/** Whether `cb` is t's coinbase byte for byte except the aux root inside the commitment and the extra-nonce. */
+function coinbaseMatches(t: Template, cb: Uint8Array): boolean {
+  if (cb.length !== coinbaseLen(t)) return false;
+  const c = commitment(new Uint8Array(32), t.tree.treeSize, t.tree.merkleNonce);
+  const ca = commitAt(t);
+  const ea = extraAt(t);
+  return (
+    bytesEqual(cb.subarray(0, ca), t.coinbaseHead) &&
+    bytesEqual(cb.subarray(ca, ca + 4), c.subarray(0, 4)) &&
+    bytesEqual(cb.subarray(ca + 36, ca + COMMITMENT_SIZE), c.subarray(36)) &&
+    bytesEqual(cb.subarray(ca + COMMITMENT_SIZE, ea), t.coinbaseMiddle) &&
+    bytesEqual(cb.subarray(ea + t.extranonceSize), t.coinbaseTail)
+  );
+}
+
+/** Whether the submission carries `want` exactly once, equal field for field. */
+function submittedAux(m: BlockSubmission, want: AuxCommit): boolean {
+  let n = 0;
+  let ok = false;
+  for (const a of m.aux) {
+    if (a.chain !== want.chain) continue;
+    n++;
+    try {
+      ok = auxEqual(decodeAuxCommit(a), want);
+    } catch {
+      ok = false;
+    }
+  }
+  return n === 1 && ok;
+}
+
+/**
+ * SHA-256 of a submission's canonical encoding: with the block id, the key an NSP dedupes submissions by. A
+ * submission carrying unknown fields hashes its encoding with them appended (as the reference does).
+ */
+export function submissionDigest(m: BlockSubmission): Uint8Array {
+  return sha256Bytes(pb.BlockSubmission.encode(m));
+}

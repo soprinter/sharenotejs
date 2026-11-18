@@ -1,0 +1,376 @@
+/**
+ * Access as pure functions (SNP-07 §Paying, §Crediting): the order-fit rule, crediting (the version rule with the
+ * 20-minute grace and its budget, seconds and carry, the cap, the entitlement, held reasons), the fold of next and
+ * the access zap request. Every amount and time is a `bigint` (msat, Unix seconds); nothing passes through a float.
+ *
+ * @module
+ */
+import { Snp07Error } from "./errors.js";
+import { HeldReason } from "./messages.js";
+
+/** The margin an order keeps below the cap, and the skew allowed for a fold (seconds). */
+export const CLOCK_MARGIN = 60n;
+/** How long after a newer version's effective time a payment at the older one is still credited at its price (U-4). */
+export const OLD_PRICE_GRACE = 20n * 60n;
+/** What an adjustment adds to the held credit_seq. */
+export const ADJUSTMENT_HEADROOM = 1n << 16n;
+/** The bounds of credit_cap_seconds when known (31 to 400 days). */
+export const MIN_CAP_SECONDS = 31n * 86400n;
+export const MAX_CAP_SECONDS = 400n * 86400n;
+
+const U64 = (1n << 64n) - 1n;
+const max = (a: bigint, b: bigint) => (a > b ? a : b);
+
+function u64(name: string, v: bigint): void {
+  if (typeof v !== "bigint" || v < 0n || v > U64) throw new RangeError(`snp07: ${name} is not a uint64`);
+}
+
+// ---------------------------------------------------------------------------------------------- order fit
+
+/** A purchase a client considers: times in Unix seconds on the NSP's clock. */
+export interface Order {
+  readonly now: bigint;
+  /** ChainInfo.credit_cap_seconds; 0 = unknown. */
+  readonly capSeconds: bigint;
+  /** The entitlement's paid_until (0 = none). */
+  readonly paidUntil: bigint;
+  /** The paid_until the client expects from payments not yet credited (0 = none). */
+  readonly expected: bigint;
+  /** The version's price per hour. */
+  readonly priceMsat: bigint;
+  readonly minHours: bigint;
+  /** What the client would pay. */
+  readonly msat: bigint;
+}
+
+/** The verdict of {@link orderFit}. */
+export type FitKind = "pay" | "offer" | "renew-from" | "cannot-be-bought" | "cap-unknown";
+
+/** The order-fit answer. */
+export interface Fit {
+  readonly kind: FitKind;
+  /** Time already paid, seconds. */
+  readonly paid: bigint;
+  /** The whole hours that fit now (offer: at least min_hours; renew-from: fewer). */
+  readonly hours: bigint;
+  /** renew-from: Unix seconds. */
+  readonly renewFrom: bigint;
+}
+
+/**
+ * The order-fit rule (U-2): with paid = max(0, max(paid_until, expected) − now) and asked = msat × 3600 / price, a
+ * client pays only when paid + asked ≤ cap − 60 s (exactly, on integers); else it offers ⌊(cap − paid − 60) / 3600⌋
+ * hours when that is at least min_hours, else renewal from max(paid_until, expected) − cap + min_hours × 3600 + 60.
+ * When ⌊(cap − 60) / 3600⌋ < min_hours nothing ever fits.
+ */
+export function orderFit(o: Order): Fit {
+  for (const k of ["now", "capSeconds", "paidUntil", "expected", "priceMsat", "minHours", "msat"] as const) u64(k, o[k]);
+  if (o.minHours > 0xffffffffn) throw new RangeError("snp07: min_hours is a uint32");
+  const none = { paid: 0n, hours: 0n, renewFrom: 0n };
+  if (o.capSeconds === 0n) return { kind: "cap-unknown", ...none };
+  const base = max(o.paidUntil, o.expected);
+  const paid = base > o.now ? base - o.now : 0n;
+  const room = o.capSeconds >= CLOCK_MARGIN + paid ? o.capSeconds - CLOCK_MARGIN - paid : 0n;
+  if (o.capSeconds < CLOCK_MARGIN || o.priceMsat === 0n || o.minHours === 0n || (o.capSeconds - CLOCK_MARGIN) / 3600n < o.minHours) return { kind: "cannot-be-bought", ...none, paid };
+  if (o.capSeconds >= CLOCK_MARGIN + paid && o.msat * 3600n <= room * o.priceMsat) return { kind: "pay", ...none, paid };
+  const h = room / 3600n;
+  if (h >= o.minHours) return { kind: "offer", paid, hours: h, renewFrom: 0n };
+  const from = base + o.minHours * 3600n + CLOCK_MARGIN;
+  return { kind: "renew-from", paid, hours: h, renewFrom: from > o.capSeconds ? from - o.capSeconds : 0n };
+}
+
+// ---------------------------------------------------------------------------------------------- crediting
+
+/** One version of a group's terms as the crediting rule needs it. */
+export interface Version {
+  readonly id: string;
+  readonly createdAt: bigint;
+  /** When the NSP published it. */
+  readonly effectiveAt: bigint;
+  readonly hourly: boolean;
+  readonly priceMsat: bigint;
+  readonly minHours: bigint;
+  /** The signed kind:31725 event, as JSON, for HeldPayment.superseded_by. */
+  readonly event?: string;
+}
+
+/** Whether `a` is older than `b` in the version order (created_at, then the lower event id). */
+export function versionBefore(a: Version, b: Version): boolean {
+  return a.createdAt < b.createdAt || (a.createdAt === b.createdAt && a.id < b.id);
+}
+
+/** A group's versions and the auto-accept relation between them for the group. */
+export interface Book {
+  readonly versions: readonly Version[];
+  /** Whether `newer` is auto-acceptable from `old` for the group; absent: never. */
+  readonly autoAcceptable?: (old: string, newer: string) => boolean;
+}
+
+/** Compares two version ids by the version order; an unknown id sorts first. */
+export function bookOrder(book: Book, x: string, y: string): number {
+  if (x === y) return 0;
+  const vx = book.versions.find((v) => v.id === x);
+  const vy = book.versions.find((v) => v.id === y);
+  if (!vx || !vy) return (vx ? 1 : 0) - (vy ? 1 : 0);
+  return versionBefore(vx, vy) ? -1 : 1;
+}
+
+/** A newer version bought while paid time ran, in force from `from`. */
+export interface Next {
+  readonly announcement: string;
+  readonly from: bigint;
+}
+
+/** A key's paid time in a group. */
+export interface Entitlement {
+  readonly announcement: string;
+  readonly paidUntil: bigint;
+  readonly next?: Next;
+}
+
+/** The version a renewal extends: next's when set. */
+export function lastVersion(e: Entitlement): string {
+  return e.next ? e.next.announcement : e.announcement;
+}
+
+/** The entitlement with a passed next folded in (from ≤ now); paid_until never changes. */
+export function fold(e: Entitlement, now: bigint): Entitlement {
+  if (!e.next || e.next.from > now) return e;
+  return { announcement: e.next.announcement, paidUntil: e.paidUntil };
+}
+
+/** One zap credit of a key in a group. */
+export interface ZapRecord {
+  readonly settledAt: bigint;
+  readonly seconds: bigint;
+}
+
+/** The crediting state of one (key, group). Immutable: {@link credit} returns a new one. */
+export interface Account {
+  readonly entitlement?: Entitlement;
+  readonly creditSeq: bigint;
+  /** Units of 1/3600 msat, applied at the next credit whatever its price. */
+  readonly carry: bigint;
+  readonly zaps: readonly ZapRecord[];
+  /** Seconds credited in the grace of each superseding version. */
+  readonly graceUsed: Readonly<Record<string, bigint>>;
+}
+
+/** A settled zap for access. */
+export interface Payment {
+  readonly hash: Uint8Array;
+  readonly msat: bigint;
+  readonly settledAt: bigint;
+  /** The version its zap request's e names. */
+  readonly version: string;
+}
+
+/** The part of a payment not credited. */
+export interface Held {
+  readonly reason: number;
+  readonly msat: bigint;
+  /** version-superseded: the superseding version. */
+  readonly supersededBy?: Version;
+  /** over-cap: the cap applied. */
+  readonly capSeconds: bigint;
+  /** Worth at least one hour at the price of the payment's version: listed in held[]. */
+  readonly listed: boolean;
+  /** No credit for this hash. */
+  readonly whole: boolean;
+}
+
+/** What crediting one payment does. */
+export interface CreditOutcome {
+  readonly credited: boolean;
+  readonly seconds: bigint;
+  readonly uncreditedMsat: bigint;
+  readonly held?: Held;
+  readonly account: Account;
+  /** `unmappable` when the payment names no hourly version of the group. */
+  readonly error?: Snp07Error;
+}
+
+/**
+ * The crediting rule of SNP-07 §Crediting for one payment of (key, group) at `now` under the cap. Pure.
+ *
+ * 0. A passed next is folded first.
+ * 1. Version: among the group's versions newer than e and not auto-acceptable from it, one effective earlier than
+ *    settled_at − 20 min holds the payment version-superseded (by the earliest-effective such version); else it is
+ *    credited at e's price, and while such a version is effective at settled_at, at most the grace budget
+ *    max(seconds of the key's last zap credit settled before its effective time, min_hours × 3600), shared.
+ * 2. Seconds: s = ⌊(msat × 3600 + carry) / price⌋, carry ← the remainder.
+ * 3. Cap: paid_until never passes now + cap; a binding limit credits the smaller one, the rest held (over-cap, or
+ *    version-superseded when the grace budget is the smaller), carry ← rest mod 3600; 0 s held whole.
+ * 4. Entitlement: e = last ⇒ extend from max(paid_until, now); e older ⇒ version-superseded; e newer and lapsed ⇒
+ *    replace; e newer, running, no next ⇒ next = {e, paid_until}; e newer than a pending next ⇒ next-pending.
+ * 5. A held part is listed when worth at least one hour at e's price.
+ */
+export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
+  for (const [k, v] of [
+    ["msat", p.msat],
+    ["settledAt", p.settledAt],
+    ["now", now],
+    ["capSeconds", capSeconds],
+    ["carry", acc0.carry],
+    ["creditSeq", acc0.creditSeq],
+  ] as const)
+    u64(k, v);
+  let ent = acc0.entitlement ? fold(acc0.entitlement, now) : undefined;
+  let acc: Account = { ...acc0, entitlement: ent, zaps: [...acc0.zaps], graceUsed: { ...acc0.graceUsed } };
+  const e = book.versions.find((v) => v.id === p.version);
+  if (!e || !e.hourly || e.priceMsat === 0n) {
+    return {
+      credited: false,
+      seconds: 0n,
+      uncreditedMsat: 0n,
+      held: { reason: HeldReason.UNMAPPABLE, msat: p.msat, capSeconds: 0n, listed: false, whole: true },
+      account: acc,
+      error: new Snp07Error("unmappable"),
+    };
+  }
+  const whole = (reason: number, by?: Version): CreditOutcome => ({
+    credited: false,
+    seconds: 0n,
+    uncreditedMsat: 0n,
+    held: { reason, msat: p.msat, supersededBy: by, capSeconds: 0n, listed: p.msat >= e.priceMsat, whole: true },
+    account: acc,
+  });
+
+  // 1. Version.
+  let superseding: Version | undefined;
+  for (const v of book.versions) {
+    if (!versionBefore(e, v) || book.autoAcceptable?.(e.id, v.id)) continue;
+    if (!superseding || v.effectiveAt < superseding.effectiveAt || (v.effectiveAt === superseding.effectiveAt && versionBefore(v, superseding))) superseding = v;
+  }
+  let grace: Version | undefined;
+  if (superseding) {
+    if (superseding.effectiveAt + OLD_PRICE_GRACE < p.settledAt) return whole(HeldReason.VERSION_SUPERSEDED, superseding);
+    if (superseding.effectiveAt <= p.settledAt) grace = superseding;
+  }
+
+  // 4, the holds: decided before any seconds are counted.
+  let move: "create" | "extend" | "replace" | "setNext" = "create";
+  if (ent) {
+    const last = book.versions.find((v) => v.id === lastVersion(ent!));
+    if (lastVersion(ent) === e.id) move = "extend";
+    else if (last && versionBefore(e, last)) return whole(HeldReason.VERSION_SUPERSEDED, last);
+    else if (ent.paidUntil <= now) move = "replace";
+    else if (!ent.next) move = "setNext";
+    else return whole(HeldReason.NEXT_PENDING);
+  }
+
+  // 2. Seconds.
+  const total = p.msat * 3600n + acc.carry;
+  const s = total / e.priceMsat;
+  const rem = total % e.priceMsat;
+
+  // 3. Cap and grace budget.
+  let start = now;
+  if (ent && ent.paidUntil > now) start = ent.paidUntil;
+  if (move === "replace") start = now;
+  const capLimit = now + capSeconds > start ? now + capSeconds - start : 0n;
+  let limit = capLimit;
+  let reason: number = HeldReason.OVER_CAP;
+  if (grace) {
+    let budget = e.minHours * 3600n;
+    let last: ZapRecord | undefined;
+    for (const z of acc.zaps) if (z.settledAt < grace.effectiveAt && (!last || z.settledAt >= last.settledAt)) last = z;
+    if (last) budget = max(budget, last.seconds);
+    const used = acc.graceUsed[grace.id] ?? 0n;
+    const left = used < budget ? budget - used : 0n;
+    if (left < limit) {
+      limit = left;
+      reason = HeldReason.VERSION_SUPERSEDED;
+    }
+  }
+  let seconds: bigint;
+  let held: Held | undefined;
+  let uncredited = 0n;
+  if (s <= limit) {
+    seconds = s;
+    acc = { ...acc, carry: rem };
+  } else {
+    seconds = limit;
+    const rest = total - limit * e.priceMsat;
+    const heldMsat = rest / 3600n;
+    acc = { ...acc, carry: rest % 3600n };
+    held = {
+      reason,
+      msat: heldMsat,
+      listed: heldMsat >= e.priceMsat,
+      whole: limit === 0n,
+      capSeconds: reason === HeldReason.OVER_CAP ? capSeconds : 0n,
+      supersededBy: reason === HeldReason.OVER_CAP ? undefined : grace,
+    };
+    if (limit === 0n) return { credited: false, seconds: 0n, uncreditedMsat: 0n, held, account: acc };
+    uncredited = heldMsat;
+  }
+  if (grace) acc = { ...acc, graceUsed: { ...acc.graceUsed, [grace.id]: (acc.graceUsed[grace.id] ?? 0n) + seconds } };
+
+  // 4. Entitlement.
+  switch (move) {
+    case "create":
+      ent = { announcement: e.id, paidUntil: now + seconds };
+      break;
+    case "extend":
+      ent = { ...ent!, paidUntil: start + seconds };
+      break;
+    case "replace":
+      ent = { announcement: e.id, paidUntil: now + seconds };
+      break;
+    case "setNext":
+      ent = { announcement: ent!.announcement, paidUntil: ent!.paidUntil + seconds, next: { announcement: e.id, from: ent!.paidUntil } };
+      break;
+  }
+  acc = { ...acc, entitlement: ent, creditSeq: acc.creditSeq + 1n, zaps: [...acc.zaps, { settledAt: p.settledAt, seconds }] };
+  return { credited: true, seconds, uncreditedMsat: uncredited, held, account: acc };
+}
+
+/** Whether a held payment of `msat` is listed in Prepaid.held[]: worth at least one hour at its version's price. */
+export function heldListed(msat: bigint, priceMsat: bigint): boolean {
+  return priceMsat > 0n && msat >= priceMsat;
+}
+
+/** A payer's check of a ZapCredit: |seconds × price − (msat − uncredited) × 3600| < max(price, prevPrice). */
+export function creditPlausible(seconds: bigint, priceMsat: bigint, msat: bigint, uncredited: bigint, prevPriceMsat: bigint): boolean {
+  if (uncredited > msat || priceMsat === 0n) return false;
+  let d = seconds * priceMsat - (msat - uncredited) * 3600n;
+  if (d < 0n) d = -d;
+  return d < max(priceMsat, prevPriceMsat);
+}
+
+// ---------------------------------------------------------------------------------------------- access zaps
+
+/**
+ * The tags of an access zap request: p = the announcer, amount, relays (the Zap's relays first, then up to 8 of the
+ * payer's own not already listed), e = the accepted version, group.
+ */
+export function accessZapTags(announcer: string, version: string, group: string, msat: bigint, zapRelays: readonly string[], own: readonly string[]): string[][] {
+  u64("msat", msat);
+  const relays = ["relays", ...zapRelays];
+  let n = 0;
+  for (const r of own) {
+    if (n === 8 || relays.slice(1).includes(r)) continue;
+    relays.push(r);
+    n++;
+  }
+  return [["p", announcer], ["amount", msat.toString()], relays, ["e", version], ["group", group]];
+}
+
+/**
+ * What an access zap request pays for: its e and group, when it has exactly one p equal to the announcer and
+ * exactly one e and one group; else `access-zap`.
+ */
+export function accessZapTarget(tags: readonly (readonly string[])[], announcer: string): { version: string; group: string } {
+  const p: string[] = [];
+  const e: string[] = [];
+  const g: string[] = [];
+  for (const t of tags) {
+    if (t.length < 2) continue;
+    if (t[0] === "p") p.push(t[1]!);
+    else if (t[0] === "e") e.push(t[1]!);
+    else if (t[0] === "group") g.push(t[1]!);
+  }
+  if (p.length !== 1 || p[0] !== announcer || e.length !== 1 || g.length !== 1) throw new Snp07Error("access-zap");
+  return { version: e[0]!, group: g[0]! };
+}

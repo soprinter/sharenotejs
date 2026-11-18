@@ -124,14 +124,19 @@ describe("parity CLI over the vectors", () => {
     expect(got.status_split).toEqual(want.status_split.map((c: { case: string; expect: unknown }) => ({ case: c.case, parts: c.expect })));
   });
 
-  it("snp07: dropped templates and the job", () => {
+  it("snp07: every case of every section equals its expect", () => {
     const got = outcomes("snp07.json");
     const want = vector("snp07.json");
-    want.dropped.forEach((r: { case: string; check: number }, i: number) => expect(got.dropped[i].check, r.case).toBe(r.check));
-    want.versions.forEach((r: { case: string; check: number | null }, i: number) => expect(got.versions[i].check, r.case).toBe(r.check));
-    for (const k of ["coinbase", "header", "merkle_root", "commitment"]) expect(got.job[k], k).toBe(want.job[k]);
-    expect(got.job.note).toBe(want.note.record);
-    expect(got.template.check).toBeNull();
+    const sections = Object.keys(want).filter((k) => Array.isArray(want[k]));
+    expect(Object.keys(got).sort()).toEqual(sections.sort());
+    let n = 0;
+    for (const s of sections)
+      want[s].forEach((c: { case: string; expect: unknown }, i: number) => {
+        expect(got[s][i].case).toBe(c.case);
+        expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
+        n++;
+      });
+    expect(n).toBe(275);
   });
 
   it("snp08: every step's statuses", () => {
