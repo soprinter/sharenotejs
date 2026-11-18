@@ -28,15 +28,20 @@ export type Scope = "owner" | "guest";
 export type RigState = "mining" | "standby";
 /** A report's `work` (owners only). */
 export type Work = "ask" | "usual";
-/** Why some of a balance is not paid yet. */
-export type Flag = "held" | "cap-reached";
+/**
+ * Why some of a balance is not paid yet (SNP-08 §Amounts): `no-pay-address` — the guest has no usable Pay
+ * announcement (SNP-05 §Zaps), its pay waits until it publishes one; `cap-reached` — the current period's cap is
+ * spent, notes until its end are not paid (SNP-04 §Per note); `below-min` — some unpaid amount is below the guest's
+ * Pay min (SNP-03) and carried to a later zap (SNP-05).
+ */
+export type Flag = "no-pay-address" | "cap-reached" | "below-min";
 /** A balance's unit, as the `balance` tag spells a sharenote.types.v1 Amount unit. */
 export type UnitName = "lightning-msat" | "chain-sat" | "chain-msat";
 /** A found block's state. */
 export type BlockState = "pending" | "accepted" | "stale" | "rejected" | "matured" | "orphaned";
 
 export const UNIT_NAMES: readonly UnitName[] = Object.freeze(["lightning-msat", "chain-sat", "chain-msat"]);
-export const FLAGS: readonly Flag[] = Object.freeze(["held", "cap-reached"]);
+export const FLAGS: readonly Flag[] = Object.freeze(["no-pay-address", "cap-reached", "below-min"]);
 export const BLOCK_STATES: readonly BlockState[] = Object.freeze(["pending", "accepted", "stale", "rejected", "matured", "orphaned"]);
 
 const isUnitName = (s: unknown): s is UnitName => typeof s === "string" && (UNIT_NAMES as readonly string[]).includes(s);
@@ -78,10 +83,13 @@ export interface Worker {
 }
 
 /**
- * A guest's pay in one (unit, chain): earned, paid and unpaid (= earned − paid), and why some is not paid yet.
- * Amounts of different (unit, chain) are never added. `chain` is `""` for lightning-msat.
+ * A guest's pay under one offer in one (unit, chain): earned, paid and unpaid (= earned − paid) over every period of
+ * that offer since the guest's identity first worked under it at this rig (SNP-08 §Amounts), and why some is not
+ * paid yet. Amounts of different (unit, chain) are never added. `chain` is `""` for lightning-msat.
  */
 export interface Balance {
+  /** The SNP-04 offer's event id, 64 lowercase hex. */
+  readonly offer: string;
   readonly unit: UnitName;
   readonly chain: string;
   readonly earned: bigint;
@@ -139,6 +147,7 @@ export function isRejectReason(s: unknown): s is string {
 
 function checkBalance(b: Balance): string | undefined {
   if (typeof b !== "object" || b === null) return "balance";
+  if (!hex64(b.offer)) return "balance: the offer is an event id, 64 lowercase hex";
   if (b.unit === "lightning-msat") {
     if (b.chain !== "") return "balance: lightning-msat names no chain";
   } else if (b.unit === "chain-sat" || b.unit === "chain-msat") {
@@ -203,8 +212,8 @@ export function checkReport(rp: Report): string | undefined {
   for (const b of balances) {
     const why = checkBalance(b);
     if (why) return why;
-    const k = `${b.unit}\u0000${b.chain}`;
-    if (tags.has(k)) return "two balances of one unit and chain";
+    const k = `${b.offer}\u0000${b.unit}\u0000${b.chain}`;
+    if (tags.has(k)) return "two balances of one offer, unit and chain";
     tags.add(k);
   }
   const blocks = new Set<string>();
@@ -226,7 +235,7 @@ function globalTags(rp: Report, count: number): Tag[] {
   }
   for (const r of rp.rates) tags.push(["rate", r.algorithm, r.rate.toString()]);
   tags.push(["workers", String(count)]);
-  if (rp.scope === "guest") for (const b of rp.balances ?? []) tags.push(["balance", b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), ...b.flags]);
+  if (rp.scope === "guest") for (const b of rp.balances ?? []) tags.push(["balance", b.offer, b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), ...b.flags]);
   return tags;
 }
 
@@ -296,22 +305,26 @@ export class ReportItemSizeError extends RangeError {
 
 const at = (t: Tag, i: number): string => (i < t.length && typeof t[i] === "string" ? t[i]! : "");
 
-/** Reads `["balance", unit, chain, earned, paid, unpaid, flag…]`: `skip` for an unknown unit or flag, else the balance or why not. */
+/**
+ * Reads `["balance", offer, unit, chain, earned, paid, unpaid, flag…]`: `skip` for an unknown unit or flag, else the
+ * balance or why not — a malformed offer id makes the report invalid whatever the unit.
+ */
 function parseBalance(t: Tag): { skip: true } | { skip: false; balance?: Balance; reason?: string } {
-  if (t.length < 6) return { skip: false, reason: "balance: unit, chain, earned, paid, unpaid" };
-  const unit = t[1];
+  if (t.length < 7) return { skip: false, reason: "balance: offer, unit, chain, earned, paid, unpaid" };
+  if (!hex64(t[1])) return { skip: false, reason: "balance: the offer is an event id, 64 lowercase hex" };
+  const unit = t[2];
   if (!isUnitName(unit)) return { skip: true };
   const flags: Flag[] = [];
-  for (const f of t.slice(6)) {
+  for (const f of t.slice(7)) {
     if (!isFlag(f)) return { skip: true };
     flags.push(f);
   }
   const amounts: bigint[] = [];
-  for (let i = 3; i < 6; i++) {
+  for (let i = 4; i < 7; i++) {
     if (!isDecimal(t[i]!)) return { skip: false, reason: "balance: amounts are numbers" };
     amounts.push(BigInt(t[i]!));
   }
-  const b: Balance = { unit, chain: t[2]!, earned: amounts[0]!, paid: amounts[1]!, unpaid: amounts[2]!, flags };
+  const b: Balance = { offer: t[1]!, unit, chain: t[3]!, earned: amounts[0]!, paid: amounts[1]!, unpaid: amounts[2]!, flags };
   const why = checkBalance(b);
   return why ? { skip: false, reason: why } : { skip: false, balance: b };
 }
@@ -423,8 +436,8 @@ export function parseReport(r: { kind: number; tags: Tag[]; created_at?: number 
           break;
         }
         if (!b.balance) return bad(b.reason!);
-        const k = `${b.balance.unit}\u0000${b.balance.chain}`;
-        if (balanceTags.has(k)) return bad("two balances of one unit and chain");
+        const k = `${b.balance.offer}\u0000${b.balance.unit}\u0000${b.balance.chain}`;
+        if (balanceTags.has(k)) return bad("two balances of one offer, unit and chain");
         balanceTags.add(k);
         balances.push(b.balance);
         break;

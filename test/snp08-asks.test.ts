@@ -35,9 +35,9 @@ function step(rig: Rig, i: Any): Status[] {
 }
 
 describe("snp08-asks.json", () => {
-  it("has the 39 cases go-sharenote p3/integration writes: 6 rig scripts, 17 asks, 16 report requests", () => {
-    expect(CASES.length).toBe(39);
-    expect([of("rig").length, of("ask").length, of("report_request").length]).toEqual([6, 17, 16]);
+  it("has the 40 cases go-sharenote p3/integration writes: 7 rig scripts, 17 asks, 16 report requests", () => {
+    expect(CASES.length).toBe(40);
+    expect([of("rig").length, of("ask").length, of("report_request").length]).toEqual([7, 17, 16]);
   });
 
   describe.each([false, true])("rig scripts (restarted: %s)", (restart) => {
@@ -82,5 +82,50 @@ describe("snp08-asks.json", () => {
   it.each(of("report_request").map((c) => [c.case, c]))("report request: %s", (_name, c) => {
     const r = readReportRequest(c.rumor, c.now);
     expect(r.ok ? "valid" : r.reason).toBe(c.expect.answer);
+  });
+
+  // P3 R1 PAR-03: an ask created after 2^53 − 1 is refused created-at-range before any tag is read, and the status
+  // names its rumor; a later in-range version is not blocked by it, and a running ask is never displaced by one
+  describe("attack: created_at past 2^53 − 1", () => {
+    const OWNER = "a64db41e2968c849c2a5615ba0d6e816734a6d3e6ea6ecd6f3acb7d59daa9102";
+    const D = "dd".repeat(32);
+    const ask = (createdAt: number, tags: string[][] = []) => ({
+      kind: 1728,
+      pubkey: OWNER,
+      created_at: createdAt,
+      tags: [["d", D], ["expiration", String(NOW + 3600)], ["b", ""], ...tags],
+      content: "",
+    });
+    const rig = () => new Rig({ owners: { [OWNER]: 1 }, algorithms: ["scrypt-aux"], defaultZ: "10z00", store: new MemoryRigStore() });
+
+    it("at 2^53 − 1 accepted, at 2^53 and past refused created-at-range naming the rumor", () => {
+      const ok = rig();
+      expect(ok.ask(ask(Number.MAX_SAFE_INTEGER), NOW).map((st) => st.state)).not.toContain("refused");
+      expect(ok.running?.d).toBe(D);
+      for (const c of [2 ** 53, 2 ** 53 + 2, 1e300]) {
+        const [st] = rig().ask(ask(c), NOW);
+        expect(st, String(c)).toMatchObject({ d: D, state: "refused", reason: "created-at-range" });
+        expect(st!.e).toMatch(/^[0-9a-f]{64}$/);
+        expect(parseStatus(statusTemplate(st!, NOW))).toEqual(st);
+      }
+    });
+
+    it("refused even when its tags are also malformed: the bound is checked first", () => {
+      const [st] = rig().ask(ask(2 ** 53, [["want", "not-a-zbit"]]), NOW);
+      expect(st?.reason).toBe("created-at-range");
+    });
+
+    it("an out-of-range version of a running ask leaves it running, and a replay is answered alike", () => {
+      const r = rig();
+      expect(r.ask(ask(NOW), NOW).map((st) => st.state)).not.toContain("refused");
+      expect(r.running?.d).toBe(D);
+      for (let i = 0; i < 2; i++) expect(r.ask(ask(2 ** 53), NOW + 1)[0]).toMatchObject({ state: "refused", reason: "created-at-range" });
+      expect(r.running?.d).toBe(D);
+    });
+
+    it("parseAsk refuses it as a rumor (no ask), and the reason is a refusal code only", () => {
+      expect(parseAsk(ask(2 ** 53)).ok).toBe(false);
+      expect(() => statusTemplate({ d: D, e: "ee".repeat(32), state: "failed", reason: "created-at-range" }, NOW)).toThrow();
+    });
   });
 });

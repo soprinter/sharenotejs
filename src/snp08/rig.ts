@@ -5,7 +5,7 @@
  * @module
  */
 import { isLowerHexOf } from "../bytes.js";
-import { type UnsignedEvent, eventId, tagsNamed } from "../nostr.js";
+import { type UnsignedEvent, createdAtOutOfRange, eventId, tagsNamed } from "../nostr.js";
 import { type ZBit, formatZBit, parseZBit, weight, zbitOfWeight } from "../snp01/index.js";
 import { type Ask, type AskReason, type AskState, type Status, KIND_ASK, parseAsk, parseExpiration } from "./rumors.js";
 
@@ -201,6 +201,7 @@ export class Rig {
       return [...out, s];
     };
 
+    if (createdAtOutOfRange(r)) return refuse("created-at-range"); // before any tag is read; the status names the rumor
     const p = parseAsk(r);
     if (!p.ok) return refuse("invalid-tag");
     let g = p.ask.g;

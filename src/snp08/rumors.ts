@@ -122,6 +122,7 @@ export type AskReason =
   | "ambiguous-algorithm"
   | "immutable"
   | "invalid-tag"
+  | "created-at-range"
   | "queue-full"
   | "over-limit"
   | "unavailable"
@@ -172,7 +173,7 @@ export function statusTemplate(s: Status, createdAt: number, extras: StatusExtra
 }
 
 const STATES: readonly string[] = ["queued", "running", "done", "expired", "failed", "refused"];
-const REFUSED_REASONS: readonly string[] = ["unsupported-algorithm", "ambiguous-algorithm", "immutable", "invalid-tag", "queue-full", "over-limit"];
+const REFUSED_REASONS: readonly string[] = ["unsupported-algorithm", "ambiguous-algorithm", "immutable", "invalid-tag", "created-at-range", "queue-full", "over-limit"];
 const FAILED_REASONS: readonly string[] = ["unavailable", "stopped"];
 
 /** Whether `reason` is a code of `state`: a refusal code for `refused`, `unavailable` or `stopped` for `failed`. */

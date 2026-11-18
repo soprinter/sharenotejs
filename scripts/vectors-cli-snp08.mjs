@@ -39,7 +39,7 @@ function reportOut(rumor, scope) {
     state: rp.state ?? null,
     work: rp.work ?? null,
     workers: rp.workers.map((w) => w.name),
-    balances: (rp.balances ?? []).map((b) => [b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), [...b.flags]]),
+    balances: (rp.balances ?? []).map((b) => [b.offer, b.unit, b.chain, b.earned.toString(), b.paid.toString(), b.unpaid.toString(), [...b.flags]]),
     found: (rp.found ?? []).map((f) => [f.chain, f.hash, f.state]),
     skipped: (rp.skipped ?? []).map((t) => t[0]),
   };
@@ -83,8 +83,8 @@ function rigView(r) {
     balances.set(
       id,
       bs.map((t) => {
-        if (!snp08.UNIT_NAMES.includes(t[0]) || t.length < 5) throw new Error(`balance ${JSON.stringify(t)}`);
-        return { unit: t[0], chain: t[1], earned: big(t[2]), paid: big(t[3]), unpaid: big(t[4]), flags: t.slice(5) };
+        if (t.length < 6 || !snp08.UNIT_NAMES.includes(t[1])) throw new Error(`balance ${JSON.stringify(t)}`);
+        return { offer: t[0], unit: t[1], chain: t[2], earned: big(t[3]), paid: big(t[4]), unpaid: big(t[5]), flags: t.slice(6) };
       }),
     );
   }

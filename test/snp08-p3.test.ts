@@ -47,6 +47,7 @@ const named = (name: string): Case => {
 };
 
 const E = "ee".repeat(32);
+const OF = "0f".repeat(32); // an SNP-04 offer id
 const D = "aa".repeat(32);
 const A = pk(SK.ALICE);
 const B = pk(SK.BOB);
@@ -70,7 +71,7 @@ const viewOf = (r: Case): RigView => ({
     ...(w.reject?.length ? { rejects: w.reject.map(([reason, count]: [string, number]) => ({ reason, count })) } : {}),
     ...(w.diff ? { diff: parseZBit(w.diff)! } : {}),
   })),
-  balances: new Map(Object.entries(r.balances ?? {}).map(([k, bs]) => [k, (bs as string[][]).map((t) => ({ unit: t[0] as Balance["unit"], chain: t[1]!, earned: BigInt(t[2]!), paid: BigInt(t[3]!), unpaid: BigInt(t[4]!), flags: t.slice(5) as Balance["flags"] }))])),
+  balances: new Map(Object.entries(r.balances ?? {}).map(([k, bs]) => [k, (bs as string[][]).map((t) => ({ offer: t[0]!, unit: t[1] as Balance["unit"], chain: t[2]!, earned: BigInt(t[3]!), paid: BigInt(t[4]!), unpaid: BigInt(t[5]!), flags: t.slice(6) as Balance["flags"] }))])),
   found: (r.found ?? []).map((f: Case) => ({ chain: f.chain, hash: f.hash, state: f.state, identities: f.identities ?? [] })),
 });
 const zev = (e: Case) => ({ id: "", pubkey: "", created_at: 0, kind: 0, tags: [], content: "", sig: "", ...e });
@@ -87,8 +88,8 @@ const guest = (extra: string[][] = []) => ({
 });
 
 describe("snp08.json: every case's exact outcome", () => {
-  it("has the cases go-sharenote p3/snp08 writes (171: auxpow cap and report_split included)", () => {
-    expect(P3.cases.length).toBe(171);
+  it("has the cases go-sharenote p3/integration writes (177: auxpow cap, report_split and P3 R1 balances included)", () => {
+    expect(P3.cases.length).toBe(177);
     expect(byKind("report_split").some((c) => c.expect.error === "report-item-size")).toBe(true);
     expect(byKind("found").some((c) => c.expect.error === "auxpow-size")).toBe(true);
   });
@@ -105,7 +106,7 @@ describe("snp08.json: every case's exact outcome", () => {
       state: r.state ?? null,
       work: r.work ?? null,
       workers: r.workers.map((w) => w.name),
-      balances: (r.balances ?? []).map((b) => [b.unit, b.chain, String(b.earned), String(b.paid), String(b.unpaid), [...b.flags]]),
+      balances: (r.balances ?? []).map((b) => [b.offer, b.unit, b.chain, String(b.earned), String(b.paid), String(b.unpaid), [...b.flags]]),
       found: (r.found ?? []).map((f) => [f.chain, f.hash, f.state]),
       skipped: (r.skipped ?? []).map((t) => t[0]),
     }).toEqual(c.expect);
@@ -169,8 +170,8 @@ describe("snp08 reports: scope rules", () => {
     expect(parseReport(owner([["work", "usual"]]), "owner").ok).toBe(false);
     const usual = owner().tags.map((t) => (t[0] === "work" ? ["work", "usual"] : t));
     expect(parseReport({ ...owner(), tags: usual }, "owner").ok).toBe(false); // d with no ask running
-    expect(parseReport(owner([["balance", "lightning-msat", "", "1", "0", "1"]]), "owner").ok).toBe(false);
-    expect(parseReport(owner([["balance", "sat-of-the-future", "", "1", "0", "1"]]), "owner").ok).toBe(false); // even skipped, a balance is guests'
+    expect(parseReport(owner([["balance", OF, "lightning-msat", "", "1", "0", "1"]]), "owner").ok).toBe(false);
+    expect(parseReport(owner([["balance", OF, "sat-of-the-future", "", "1", "0", "1"]]), "owner").ok).toBe(false); // even skipped, a balance is guests'
   });
 
   it("R-0: the old mining tag is unknown — skipped — and a report without state is not valid", () => {
@@ -181,8 +182,8 @@ describe("snp08 reports: scope rules", () => {
   });
 
   it("a guest's report: no work, d or queue; balances; at most 256 workers", () => {
-    const g = parseReport(guest([["balance", "chain-sat", "dogecoin", "10", "4", "6", "held", "cap-reached"], ["balance", "lightning-msat", "", "0", "0", "0"]]), "guest");
-    expect(g).toMatchObject({ ok: true, report: { scope: "guest", balances: [{ unit: "chain-sat", chain: "dogecoin", earned: 10n, paid: 4n, unpaid: 6n, flags: ["held", "cap-reached"] }, { unit: "lightning-msat", chain: "" }] } });
+    const g = parseReport(guest([["balance", OF, "chain-sat", "dogecoin", "10", "4", "6", "no-pay-address", "cap-reached", "below-min"], ["balance", OF, "lightning-msat", "", "0", "0", "0"]]), "guest");
+    expect(g).toMatchObject({ ok: true, report: { scope: "guest", balances: [{ offer: OF, unit: "chain-sat", chain: "dogecoin", earned: 10n, paid: 4n, unpaid: 6n, flags: ["no-pay-address", "cap-reached", "below-min"] }, { offer: OF, unit: "lightning-msat", chain: "" }] } });
     for (const t of [["work", "usual"], ["d", D], ["queue", "0"]]) expect(parseReport(guest([t]), "guest").ok, t[0]).toBe(false);
     const many = (n: number) => ({
       kind: 1730,
@@ -194,8 +195,8 @@ describe("snp08 reports: scope rules", () => {
     expect(parseReport(many(257), "owner").ok).toBe(false); // an owner's needs work and queue
   });
 
-  it("balances: unpaid = earned − paid, a ChainId for chain units only, distinct flags, one per unit and chain", () => {
-    const b = (...t: string[]) => parseReport(guest([["balance", ...t]]), "guest").ok;
+  it("balances: unpaid = earned − paid, a ChainId for chain units only, distinct flags, one per offer, unit and chain", () => {
+    const b = (...t: string[]) => parseReport(guest([["balance", OF, ...t]]), "guest").ok;
     expect(b("chain-msat", "flokicoin-regtest", "100000000000000000000000000000000000000000", "1", "99999999999999999999999999999999999999999")).toBe(true); // no upper bound
     expect(b("chain-sat", "dogecoin", "10", "4", "5")).toBe(false);
     expect(b("chain-sat", "", "1", "0", "1")).toBe(false);
@@ -203,13 +204,36 @@ describe("snp08 reports: scope rules", () => {
     expect(b("lightning-msat", "dogecoin", "1", "0", "1")).toBe(false);
     expect(b("chain-sat", "dogecoin", "01", "0", "1")).toBe(false);
     expect(b("chain-sat", "dogecoin", "-1", "0", "-1")).toBe(false);
-    expect(b("chain-sat", "dogecoin", "1", "0", "1", "held", "held")).toBe(false);
+    expect(b("chain-sat", "dogecoin", "1", "0", "1", "below-min", "below-min")).toBe(false);
     expect(b("chain-sat", "dogecoin", "1", "0")).toBe(false);
-    const two = parseReport(guest([["balance", "chain-sat", "dogecoin", "1", "0", "1"], ["balance", "chain-sat", "dogecoin", "2", "0", "2"]]), "guest");
+    const two = parseReport(guest([["balance", OF, "chain-sat", "dogecoin", "1", "0", "1"], ["balance", OF, "chain-sat", "dogecoin", "2", "0", "2"]]), "guest");
     expect(two.ok).toBe(false);
     // unknown units and flags are values this reader does not know: the tag is skipped
-    expect(parseReport(guest([["balance", "chain-btc", "x", "y", "z", "w"]]), "guest")).toMatchObject({ ok: true, report: { balances: [], skipped: [["balance", "chain-btc", "x", "y", "z", "w"]] } });
-    expect(parseReport(guest([["balance", "chain-sat", "dogecoin", "1", "0", "1", "frozen"]]), "guest")).toMatchObject({ ok: true, report: { balances: [] } });
+    expect(parseReport(guest([["balance", OF, "chain-btc", "x", "y", "z", "w"]]), "guest")).toMatchObject({ ok: true, report: { balances: [], skipped: [["balance", OF, "chain-btc", "x", "y", "z", "w"]] } });
+    expect(parseReport(guest([["balance", OF, "chain-sat", "dogecoin", "1", "0", "1", "frozen"]]), "guest")).toMatchObject({ ok: true, report: { balances: [] } });
+    // P3 R1 UX-05/13: held is no longer a flag (an SNP-07 held payment is not the guest's to act on): skipped
+    expect(parseReport(guest([["balance", OF, "chain-sat", "dogecoin", "1", "0", "1", "held"]]), "guest")).toMatchObject({ ok: true, report: { balances: [] } });
+  });
+
+  it("attack: a balance names its offer — a malformed offer id makes the report invalid whatever the unit; one balance per (offer, unit, chain)", () => {
+    const r = (...ts: string[][]) => parseReport(guest(ts), "guest");
+    for (const bad of ["", "0F".repeat(32), "0f".repeat(31), "0f".repeat(33), `${"0f".repeat(31)}0g`])
+      for (const unit of ["chain-sat", "unit-of-the-future"]) expect(r(["balance", bad, unit, "dogecoin", "1", "0", "1"]).ok, `${bad} ${unit}`).toBe(false);
+    // the pre-R1 layout (no offer) is not read as a balance under another offer
+    expect(r(["balance", "chain-sat", "dogecoin", "1", "0", "1"]).ok).toBe(false);
+    // the same (unit, chain) under two offers: two balances, never added
+    const OG = "1e".repeat(32);
+    const two = r(["balance", OF, "chain-sat", "dogecoin", "1", "0", "1"], ["balance", OG, "chain-sat", "dogecoin", "2", "1", "1"]);
+    expect(two).toMatchObject({ ok: true, report: { balances: [{ offer: OF, earned: 1n }, { offer: OG, earned: 2n }] } });
+    // a replayed tag (same offer, unit and chain) is refused, even with other amounts
+    expect(r(["balance", OF, "chain-sat", "dogecoin", "1", "0", "1"], ["balance", OF, "chain-sat", "dogecoin", "1", "0", "1"]).ok).toBe(false);
+    // checkReport refuses what parseReport refuses
+    const base: Report = { scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [], count: 0 };
+    const bal = { offer: OF, unit: "chain-sat" as const, chain: "dogecoin", earned: 1n, paid: 0n, unpaid: 1n, flags: [] };
+    expect(checkReport({ ...base, balances: [bal] })).toBeUndefined();
+    expect(checkReport({ ...base, balances: [{ ...bal, offer: "0F".repeat(32) }] })).toMatch(/offer/);
+    expect(checkReport({ ...base, balances: [bal, { ...bal, earned: 2n, unpaid: 2n }] })).toMatch(/two balances/);
+    expect(checkReport({ ...base, balances: [{ ...bal, flags: ["held" as never] }] })).toMatch(/flag/);
   });
 
   it("per-worker tags name a worker of this report, once each; reject once per reason; unknown reasons skipped", () => {
@@ -293,9 +317,9 @@ describe("snp08 reports: building", () => {
     expect(checkReport({ ...base, workers: [{ ...W(1), lastShare: -1 }] })).toMatch(/worker/);
     expect(checkReport({ ...base, workers: [{ ...W(1), rejects: [{ reason: "x", count: 1n as unknown as number }] }] })).toBe("reject");
     expect(checkReport({ ...base, workers: [{ ...W(1), shares: { accepted: 1, rejected: 2 ** 53, stale: 0 } }] })).toBe("shares");
-    expect(checkReport({ ...base, balances: [{ unit: "lightning-msat", chain: "", earned: 1n, paid: 0n, unpaid: 1n, flags: [] }] })).toMatch(/owner/);
+    expect(checkReport({ ...base, balances: [{ offer: OF, unit: "lightning-msat", chain: "", earned: 1n, paid: 0n, unpaid: 1n, flags: [] }] })).toMatch(/owner/);
     const g: Report = { scope: "guest", e: E, state: "mining", since: 1, rates: [], workers: [] };
-    const bal = (b: Partial<Balance>): Report => ({ ...g, balances: [{ unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [], ...b }] });
+    const bal = (b: Partial<Balance>): Report => ({ ...g, balances: [{ offer: OF, unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [], ...b }] });
     expect(checkReport(bal({}))).toBeUndefined();
     expect(checkReport(bal({ earned: 3 as unknown as bigint }))).toMatch(/balance/);
     expect(checkReport(bal({ unpaid: 1n }))).toMatch(/balance/);
@@ -317,7 +341,7 @@ describe("snp08 reports: building", () => {
     fc.assert(
       fc.property(fc.uniqueArray(worker, { selector: (w) => w.name, maxLength: 8 }), fc.boolean(), fc.option(fc.integer({ min: 600, max: 2000 }), { nil: undefined }), (workers, isGuest, maxBytes) => {
         const rp: Report = isGuest
-          ? { scope: "guest", e: E, state: "mining", since: 7, rates: [{ algorithm: "scrypt-aux", rate: 9n }], workers, balances: [{ unit: "lightning-msat", chain: "", earned: 5n, paid: 2n, unpaid: 3n, flags: ["held"] }], found: [{ chain: "dogecoin", hash: "22".repeat(32), state: "pending" }] }
+          ? { scope: "guest", e: E, state: "mining", since: 7, rates: [{ algorithm: "scrypt-aux", rate: 9n }], workers, balances: [{ offer: OF, unit: "lightning-msat", chain: "", earned: 5n, paid: 2n, unpaid: 3n, flags: ["no-pay-address"] }], found: [{ chain: "dogecoin", hash: "22".repeat(32), state: "pending" }] }
           : { scope: "owner", e: E, state: "standby", since: 7, work: "ask", d: D, queue: 3, rates: [], workers };
         let rumors;
         try {
@@ -352,7 +376,7 @@ describe("snp08 reports: building", () => {
     askD: D,
     queue: 2,
     workers,
-    balances: new Map([[C, [{ unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [] }]], [M, [{ unit: "lightning-msat", chain: "", earned: 9n, paid: 0n, unpaid: 9n, flags: [] }]]]),
+    balances: new Map([[C, [{ offer: OF, unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [] }]], [M, [{ offer: OF, unit: "lightning-msat", chain: "", earned: 9n, paid: 0n, unpaid: 9n, flags: [] }]]]),
     found: [{ chain: "dogecoin", hash: "11".repeat(32), state: "pending", identities: [C] }, { chain: "pepecoin", hash: "33".repeat(32), state: "accepted", identities: [M] }],
   });
 
@@ -363,7 +387,7 @@ describe("snp08 reports: building", () => {
     const g = rigReport(v, E, C, "guest");
     expect(g.workers.map((w) => w.name)).toEqual(["w1", "w3"]);
     expect([g.work, g.d, g.queue]).toEqual([undefined, undefined, undefined]);
-    expect(g.balances).toEqual([{ unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [] }]);
+    expect(g.balances).toEqual([{ offer: OF, unit: "chain-sat", chain: "dogecoin", earned: 3n, paid: 1n, unpaid: 2n, flags: [] }]);
     expect(g.found).toEqual([{ chain: "dogecoin", hash: "11".repeat(32), state: "pending" }]);
     expect(g.rates).toEqual([{ algorithm: "scrypt-aux", rate: 1n }, { algorithm: "sha256d-aux", rate: 3n }]); // sorted by id
     expect(rigReport(v, E, "__proto__", "guest")).toMatchObject({ workers: [], balances: [], found: [] });
