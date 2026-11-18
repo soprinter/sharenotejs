@@ -449,9 +449,30 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     `signature`; every other entry point that verifies a signature (`verifyAdjustment`, `verifyBlockReport`,
     `verifyAuth` for a struct input, `readZapReceipt`, the SNP-03/06/08 readers) already refused one, now pinned by
     tests.
+- P3 R12 (parity with go-sharenote p3/integration b545d18 and snps eaeb1e0: all 23 files of the parity run
+  byte-identical to the Go CLI, `extra.json` included; `fuzz-receipts.sh` go = js):
+  - SNP-05 (P3F12-1), **breaking**: `readZapReceipt` refuses a receipt whose `created_at` is above 2^53 − 1
+    (`receipt-invalid`, as every SNP-01 event; 2^53 − 1 reads). `ReceiptReason` has no `created-at-range`, and
+    `PaidZap.receiptCreatedAt` is a `number`.
+  - SNP-05 (P3F12-3), **breaking**: `payoutRead(z)` — the zap level of `judgePayouts` / `judgeLnPayouts` that needs no
+    ledger: exactly one `payee` (64 lowercase hex or `ln:<address>`), then `parseSettles` with no single of 0 msat
+    and one `e`, or `parseLnPeriods`. `checkPayoutRequest(zr)` takes the zap request event and returns
+    `parseZapRequest`'s refusal, then `payout-unreadable` (an `lnurl` or `nonce` tag, `payoutRead`, the `P` rule).
+    `checkPayoutInvoice` runs it before every invoice check.
+  - SNP-05 (P3R12-PAR-L01): `parseZapRequest` drops an empty tag `[]` from `ZapRequest.tags`.
+  - SNP-08 (P3R12-PAR-L02): `Rig.ask` drops an ask whose struct `created_at` is not a whole number from 0 (−1, 1.5,
+    NaN: malformed); `parseReport` refuses one `malformed`. `nostr.createdAtOutOfRange` counts `Infinity` as past the
+    bound; new `nostr.isCreatedAt`.
+  - Parity CLI (P3R12-ATT-03, MON-01): a `zap_receipt` case's receipt is read from the file's text with `readEvent`;
+    a `payout_destination` announcement that `parsePay` refuses gives `null`.
+  - Docs (P3R12-COR-03, UX-L03): `payoutDestination` takes the payee's current valid version only; `checkInvoice`
+    points to `checkPayoutInvoice` for payouts.
 
 ### Removed
 
+- P3 R12: the receipt `created-at-range` reason and the "past 2^53 − 1, last by receipt id" order of `judgePayouts` /
+  `judgeLnPayouts` (with their tests); `readZapReceipt`'s private `shaped()` / `signed()` (`isEventShape` +
+  `verifyEvent`); the `exact()` bigint `receipt_created_at` of the parity CLI.
 - P3 R11: `snp08`'s local `signed()` (the case-folding signature check of `parseFound`); the `isZappable` parameter
   of `payoutDestination` and its fallback to a later destination; the unbounded decimal reading (`BigInt` of any
   length) and SNP-08's "an amount past 40 digits is shown as written"; `snp07`'s private `parseU64` (replaced by
