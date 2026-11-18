@@ -130,7 +130,8 @@ describe("snp03 provider", () => {
     expect(() => providerTemplate({ d: "m", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 0, prices: [], content: "" }, NOW)).toThrow(TypeError);
     expect(providerTemplate({ d: "m", algorithms: [{ algorithm: "sha256d", max: { z: 1, cc: 0 } }], max: 1, prices: [], content: "" }, NOW).tags.some((t) => t[0] === "url")).toBe(false);
     expect(() => nspContentTemplate("m", "[]", NOW)).toThrow(TypeError);
-    expect(() => nspContentTemplate("m", '{"groups":[],"x":1}', NOW)).toThrow(TypeError);
+    expect(() => nspContentTemplate("m", '{"groups":7}', NOW)).toThrow(TypeError);
+    expect(nspContentTemplate("m", '{"groups":[],"x":1}', NOW).kind).toBe(31725); // an unknown top-level key is ignored
     expect(() => payTemplate({ d: "lightning", pay: [{ method: "lightning", destination: "nostr+walletconnect://x" }], relays: [] }, NOW)).toThrow(TypeError);
     expect(providersFilter("sha256d")).toEqual({ kinds: [31724], "#g": ["sha256d"] });
   });

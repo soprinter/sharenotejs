@@ -108,6 +108,8 @@ export interface Entry {
   /** When the quote was issued. */
   readonly quotedAt?: number;
   readonly paid: boolean;
+  /** The payment hash of the payment that took the order: the same payment seen again changes nothing. */
+  readonly paidHash?: string;
   /**
    * Payments received for the order that do not take it — settled after its quote expired, a second one, or another
    * amount — kept for the operator to refund, never silently (SNP-06 §Paying, step 5). An entry holding one is not
@@ -170,8 +172,9 @@ export type PaymentOutcome =
   /** Naming an order the provider does not hold: the caller holds it for refund. */
   | "unknown";
 
-/** A payment kept for the operator to refund. */
+/** A payment kept for the operator to refund: one per payment hash, so exactly that payment is refunded. */
 export interface HeldPayment {
+  readonly paymentHash: string;
   readonly outcome: PaymentOutcome;
   readonly amountMsat: bigint;
   readonly settledAt: number;
@@ -359,6 +362,11 @@ export class OrderBook {
    * after it — and queues it. A payment settled later, a second one, or one of another amount is held on the order
    * for refund, never silently kept; one naming an order the provider does not hold is `unknown`, for the caller to
    * hold. A zap receipt alone credits nothing.
+   *
+   * A payment is its payment hash: the same hash matched again — a wallet re-delivering a notification, a lookup
+   * after a restart — returns the outcome it got the first time and changes nothing (no message, no second held
+   * entry); a payment with another hash is another payment, even for the same zap request. The hashes are kept on the
+   * entry (`paidHash`, `held[].paymentHash`), so this holds across a restart.
    */
   payment(zr: unknown, s: Settled, now: number): { messages: ProviderMessage[]; outcome: PaymentOutcome } {
     const z = received(zr, s);
@@ -369,14 +377,18 @@ export class OrderBook {
     if (orderId === "") return none;
     const e = this.orders.get(orderId);
     if (!e) return { messages: [], outcome: "unknown" };
+    if (e.paidHash === s.paymentHash) return { messages: [], outcome: "taken" };
+    const seen = e.held?.find((h) => h.paymentHash === s.paymentHash);
+    if (seen) return { messages: [], outcome: seen.outcome };
     const hold = (outcome: PaymentOutcome) => {
-      e.held = [...(e.held ?? []), { outcome, amountMsat: z.zap.amountMsat, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id }];
+      e.held = [...(e.held ?? []), { paymentHash: s.paymentHash, outcome, amountMsat: z.zap.amountMsat, settledAt: s.settledAt, zapRequest: (zr as { id: string }).id }];
       this.save(e);
       return { messages: [], outcome };
     };
     if (!quoted(e)) return hold("second");
     if (z.zap.amountMsat !== e.quote!.amountMsat) return hold("amount");
     if (s.settledAt > e.quote!.expiration) return hold("late");
+    e.paidHash = s.paymentHash;
     return { messages: this.paid(orderId, s.settledAt, now), outcome: "taken" };
   }
 

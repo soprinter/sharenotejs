@@ -131,7 +131,7 @@ describe("snp06 vectors", () => {
   it.each(zcases("quote"))("quote: $case", (c) => {
     const po = parseOrder(c.order);
     if (!po.ok) throw new Error(po.error);
-    const r = checkQuote({ quote: c.quote, order: po.order, orderId: eventId(c.order), terms: terms(c.announcement), now: c.now, margin: c.margin, paidBefore: c.paid_before });
+    const r = checkQuote({ quote: c.quote, order: po.order, orderId: eventId(c.order), terms: terms(c.announcement), now: c.now, margin: c.margin, paidBefore: c.paid_before, ...(c.max_msat ? { maxMsat: BigInt(c.max_msat) } : {}) });
     expect({ pay: r.pay, reason: r.pay ? null : r.reason }).toEqual(c.expect);
   });
 

@@ -8,7 +8,7 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
 import { MAX_DEPTH, ProtoJsonError, canonicalJson, parseStrictJson, strictDecode } from "../src/snp03/protojson.js";
-import { parseUsername } from "../src/snp04/index.js";
+import { checkUsername, parseUsername } from "../src/snp04/index.js";
 import * as T from "../src/types/index.js";
 import { NOW, SK, vector, sk } from "./helpers.js";
 
@@ -35,7 +35,10 @@ describe("protojson reader: JSON abuse", () => {
     expect(Object.getPrototypeOf(r.value.groups[0]!.terms)).toBeNull();
     expect(r.value.groups[0]!.unknowns.map((u) => u.path)).toEqual(["__proto__", "constructor"]);
     expect(snp03.usableGroups(r.value)).toEqual(["scrypt-main", "other"]); // an unknown in a group never breaks it
-    expect(parse(BASE.replace("{", '{"__proto__":{},'))).toEqual({ ok: false, reason: "content" }); // unknown in NspTerms itself
+    const top = parse(BASE.replace("{", '{"__proto__":{"polluted":true},'));
+    expect(top.ok && top.value.unknowns).toEqual([{ path: "__proto__", value: '{"polluted":true}' }]); // unknown in NspTerms itself: kept, ignored
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(top.ok && snp03.usableGroups(top.value)).toEqual(["scrypt-main", "other"]);
   });
 
   it("a duplicate key anywhere makes the content not protojson — two readers would disagree", () => {
@@ -69,7 +72,8 @@ describe("protojson reader: JSON abuse", () => {
       const r = parse(BASE.replace('"value":"50000"', `"value":${v}`));
       return r.ok ? snp03.usableGroups(r.value) : r.reason;
     };
-    expect(priced('"' + "9".repeat(40) + '"')).toEqual(["scrypt-main", "other"]);
+    expect(priced('"' + "9".repeat(40) + '"')).toEqual(["other"]); // a valid Amount, but past 2^64 − 1 msat: unusable
+    expect(priced('"18446744073709551615"')).toEqual(["scrypt-main", "other"]); // 2^64 − 1, the most
     expect(priced('"' + "1" + "0".repeat(40) + '"')).toEqual(["other"]); // 41 digits
     expect(priced("50000")).toEqual(["other"]); // a number for a string field: malformed
     expect(priced('"050000"')).toEqual(["other"]);
@@ -157,9 +161,10 @@ describe("Unicode tricks", () => {
     expect(parseUsername("Kelvin@example.com")).toBeUndefined(); // Kelvin sign never becomes k
     expect(parseUsername("İ@example.com")).toBeUndefined(); // dotted capital I never becomes i
     expect(parseUsername("alice@example.coK")).toBeUndefined();
-    const nfc = parseUsername("café"); // a rig worker name
-    const nfd = parseUsername("café");
-    expect(nfc && nfd && nfc.kind === "rig" && nfd.kind === "rig" && nfc.name !== nfd.name).toBe(true);
+    // a rig name is ASCII only: neither the NFC nor the NFD "café" is one, and neither folds into "cafe"
+    expect(checkUsername("caf\u00e9")).toEqual({ ok: false, why: "rig-name" });
+    expect(checkUsername("cafe\u0301")).toEqual({ ok: false, why: "rig-name" });
+    expect(parseUsername("cafe")).toMatchObject({ kind: "rig", name: "cafe" });
     for (const s of ["al‮ice", "alice\u0007", "ali‏ce", "\ud800x"]) expect(parseUsername(s), JSON.stringify(s)).toBeUndefined();
   });
 
@@ -350,7 +355,8 @@ describe("snp06 payments: replay, lateness, wrong amounts, held for refund", () 
     await b.receive(c.order, c.now, () => BigInt(c.price));
     return b;
   };
-  const settle = (s: { zap_request: unknown; amount: string; settled_at: number }) => ({
+  const settle = (s: { zap_request: unknown; amount: string; settled_at: number; payment_hash?: string }) => ({
+    paymentHash: s.payment_hash ?? "ab".repeat(32),
     amountMsat: BigInt(s.amount),
     descriptionHash: snp05.descriptionHash(s.zap_request as never) ?? "00".repeat(32),
     settledAt: s.settled_at,

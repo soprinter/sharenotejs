@@ -49,7 +49,11 @@ export type QuoteRefusal =
   /** Priced in a unit other than `sat` or `msat`. */
   | "unit"
   /** More than the announced cap. */
-  | "over-cap";
+  | "over-cap"
+  /** The terms price nothing and the customer set no limit: ask the user, showing the amount. */
+  | "unpriced"
+  /** More than the customer's own limit: ask the user. */
+  | "over-limit";
 
 /** What the customer checks a quote against. */
 export interface QuoteCheck {
@@ -66,12 +70,17 @@ export interface QuoteCheck {
   readonly margin?: number;
   /** Whether a quote was already paid for this order (or the order is taken). */
   readonly paidBefore: boolean;
+  /** The most the customer pays for this quote, in msat, set before it ordered; absent or ≤ 0: none. */
+  readonly maxMsat?: bigint;
 }
 
 /**
  * Whether to pay a quote (SNP-06 §Paying, step 2): from the order's provider and naming the order; a valid quote; no
  * quote paid for the order before; not within `margin` seconds of its expiration or past it; and, when the terms
- * price the order's algorithm, a price in `sat` or `msat` and an amount of at most the cap. A quote to pay is paid by
+ * price the order's algorithm, a price in `sat` or `msat` and an amount of at most the cap; and at most `maxMsat`, the
+ * limit the customer set before ordering. A quote whose terms price nothing is never paid without that limit
+ * (`unpriced`): its amount is the provider's word alone, so the UI asks the user, showing the amount; one above the
+ * limit is `over-limit`. A quote to pay is paid by
  * zap ({@link orderZap}). Throws {@link TermsVersionError} for
  * terms of another version than the order names ({@link termsForOrder}).
  */
@@ -90,5 +99,8 @@ export function checkQuote(c: QuoteCheck): { pay: true; quote: Quote } | { pay: 
     if (cap.unit !== "sat" && cap.unit !== "msat") return no("unit");
     if (msat > (cap.unit === "sat" ? cap.amount * 1000n : cap.amount)) return no("over-cap");
   }
+  const limited = c.maxMsat !== undefined && c.maxMsat > 0n;
+  if (!cap && !limited) return no("unpriced");
+  if (limited && msat > c.maxMsat!) return no("over-limit");
   return { pay: true, quote: q };
 }

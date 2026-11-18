@@ -188,12 +188,20 @@ describe("snp05 zaps (snp05.json)", () => {
   });
 
   it("attack: a received payment counts only with the request's exact amount and description hash; a forged request never", () => {
-    const settled = { amountMsat: S.parseZapRequest(zr).ok ? (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat : 0n, descriptionHash: hash, settledAt: NOW };
+    const settled = { paymentHash: "ab".repeat(32), amountMsat: S.parseZapRequest(zr).ok ? (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat : 0n, descriptionHash: hash, settledAt: NOW };
     expect(S.received(zr, settled).ok).toBe(true);
     expect(S.received(zr, { ...settled, amountMsat: settled.amountMsat + 1n })).toEqual({ ok: false, reason: "invoice amount is not the zap request's amount" });
     expect(S.received(zr, { ...settled, descriptionHash: "00".repeat(32) })).toEqual({ ok: false, reason: "invoice description hash is not the SHA-256 of the canonical serialization" });
     expect(S.received({ ...zr, content: "tampered" }, settled).ok).toBe(false);
     expect(S.received({ ...zr, tags: [...zr.tags, ["amount", "1"]] }, settled).ok).toBe(false);
+  });
+
+  it("attack: a settled payment without its payment hash (absent, zero, short, upper case) never counts", () => {
+    const amountMsat = (S.parseZapRequest(zr) as { zap: S.ZapRequest }).zap.amountMsat;
+    const base = { amountMsat, descriptionHash: hash, settledAt: NOW };
+    for (const paymentHash of ["", "00".repeat(32), "ab".repeat(31), "AB".repeat(32), "ab".repeat(33), "zz".repeat(32)])
+      expect(S.received(zr, { ...base, paymentHash }), paymentHash).toEqual({ ok: false, reason: "a settled payment without its payment hash" });
+    expect(S.received(zr, { ...base, paymentHash: `${"00".repeat(31)}01` }).ok).toBe(true);
   });
 
   it("zap relays: the payee's then at most 8 of the payer's, deduplicated, each wss", () => {
@@ -227,17 +235,23 @@ describe("snp05 zaps (snp05.json)", () => {
 describe("snp05 settles (snp05.json)", () => {
   it.each(cases("plan_settles"))("$case", (c) => {
     let tags: string[][] | null;
+    let rest: number[] | null;
     try {
-      tags = S.planSettles(c.owed.map((d: { receipt: string; period: number; msat: string }) => ({ ...d, msat: BigInt(d.msat) }))).map(S.settlesTag);
+      const p = S.planSettles(c.owed.map((d: { receipt: string; period: number; msat: string }) => ({ ...d, msat: BigInt(d.msat) })));
+      tags = p.tags.map(S.settlesTag);
+      rest = p.rest.map((d) => d.period);
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
       tags = null;
+      rest = null;
     }
-    expect(tags).toEqual(c.expect.tags);
+    expect({ tags, rest }).toEqual(c.expect);
   });
 
   it.each(cases("check_payout"))("$case", (c) => {
     const ledger: S.Ledger = {
+      payee: () => c.payee ?? "",
+      allFinal: (s) => !(c.not_final ?? []).some((p: number) => p >= s.from && p <= s.to),
       receipt: (id) => (Object.hasOwn(c.receipts, id) ? c.receipts[id] : undefined),
       owed: (s) => (s.pot ? BigInt(c.pot_owed || 0) : Object.entries(c.period_owed ?? {}).reduce((sum, [k, v]) => (Number(k) >= s.from && Number(k) <= s.to ? sum + BigInt(v as string) : sum), 0n)),
       paid: (s) => (c.paid ?? []).some((p: number) => !s.pot && p >= s.from && p <= s.to),
@@ -248,6 +262,18 @@ describe("snp05 settles (snp05.json)", () => {
     } catch (e) {
       if (!(e instanceof S.SettlesError)) throw e;
       out = { ok: false, spans: null };
+    }
+    expect(out).toEqual(c.expect);
+  });
+
+  it.each(cases("ln_payout"))("$case", (c) => {
+    const paid = (offer: string, start: number) => (c.ln_paid ?? []).some((p: unknown[]) => p.length === 2 && p[0] === offer && String(p[1]) === String(start));
+    let out: { ok: boolean; periods: unknown };
+    try {
+      out = { ok: true, periods: S.checkLnGuestPayout({ amountMsat: BigInt(c.amount), tags: c.tags }, c.guest, paid).map((p) => [p.offer, p.start, p.end, p.msat.toString()]) };
+    } catch (e) {
+      if (!(e instanceof S.SettlesError)) throw e;
+      out = { ok: false, periods: null };
     }
     expect(out).toEqual(c.expect);
   });
@@ -267,9 +293,10 @@ describe("snp05 settles (snp05.json)", () => {
     fc.assert(
       fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 70n }), { minLength: 1, maxLength: 80 }), (msats) => {
         const owed = msats.map((m, i) => ({ receipt: id(i + 1), period: i, msat: m }));
-        const ss = S.planSettles(owed);
+        const { tags: ss, rest } = S.planSettles(owed);
         const total = msats.reduce((a, b) => a + b, 0n);
         expect(ss.length).toBeLessThanOrEqual(S.MAX_SETTLES);
+        expect(rest).toEqual([]); // contiguous periods: the oldest fold into one range, nothing left
         expect(S.parseSettles(ss.map(S.settlesTag), total)).toEqual(ss);
       }),
       { numRuns: 60 },

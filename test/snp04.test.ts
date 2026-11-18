@@ -29,6 +29,7 @@ import {
   partAmounts,
   lnGuestPay,
   parseUsername,
+  checkUsername,
   parseOptions,
   CODE_BAD_USERNAME,
   CODE_BAD_OPTION,
@@ -97,10 +98,14 @@ describe("snp04 (snp04.json) through the API", () => {
   });
 
   it.each(cases("username"))("$case", (c) => {
-    const u = parseUsername(c.input);
+    const r = checkUsername(c.input);
+    const u = r.ok ? r.username : undefined;
     expect(
-      u ? { error: null, identity: u.kind, key: u.kind === "key" ? u.key : null, name: u.kind === "key" ? null : u.name, worker: u.worker } : { error: CODE_BAD_USERNAME, identity: null, key: null, name: null, worker: null },
+      u
+        ? { error: null, why: null, identity: u.kind, key: u.kind === "key" ? u.key : null, name: u.kind === "key" ? null : u.name, worker: u.worker }
+        : { error: CODE_BAD_USERNAME, why: r.ok ? null : r.why, identity: null, key: null, name: null, worker: null },
     ).toEqual(c.expect);
+    expect(parseUsername(c.input)).toEqual(u);
   });
 
   it.each(cases("options"))("$case", (c) => {
