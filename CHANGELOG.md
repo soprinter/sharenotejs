@@ -575,6 +575,17 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   - Parity CLI: `{"error": "books-behind", "receipts": [...], "payments": [...]}`. Attack tests in
     `test/n2-fix2-attacks.test.ts` rewritten (`TestSettlesLedgerBehindItsReceipts`, `TestBooksBehindWithoutETag`,
     `TestOwnZapOfANewerFormBlocks`, refusal order, `FuzzNamed`, `TestDisjointAtTheBounds`).
+- N2 SDK fix 4 (parity with go-sharenote n2/sdk-fix4 cea7d5e and snps f0ae1d6; N2SF-34, N2SF-35):
+  - SNP-05 (SNPS-0065), behaviour: `planSettles` / `planLnPeriods` put an issuer-signed, non-failed payment whose
+    `payee` tag the books cannot read (none, two, renamed `payee2`, empty, upper-case hex, `LN:`, a mis-cased address,
+    `ln:` alone) in `BooksBehindError.payments`, never "another payee's"; it stops the payee on every offer.
+  - SNP-05, **breaking**: a `Sent` whose zap request has no `signer` (absent or `""`) is `SentError`.
+  - SNP-05: one payee reader `readPayee` (64 lowercase hex, or `ln:` and a non-empty lower-case address) for
+    `payoutRead` and the books: `checkPayoutRequest` now holds `ln:Alice@…` (`payout-unreadable`).
+  - SNP-05 (SNPS-0066): `BooksBehindError` docs — how each list clears, every offer stops, the operator MUST NOT mark a
+    payment failed or drop it unless the wallet shows it failed.
+  - Vectors: `snp05.json` synced (577 cases). Attack tests `test/n2-fix4-attacks.test.ts`; `test/n2-fix2-attacks`
+    now expects books-behind for two payee tags and `SentError` for an empty signer.
 
 ### Removed
 

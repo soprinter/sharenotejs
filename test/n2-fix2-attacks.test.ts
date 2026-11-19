@@ -186,11 +186,14 @@ describe("SNP-05 §Settling: each tag on its own, whatever the zap level (SNPS-0
       for (const st of STATES) mustBehind(() => plan(dueAll(30), [sentOf(z, 4, st), sentOf(noE, 3, st)], ledger), [], [hash(4)], `${name} ${st}`);
       expect(plan(dueAll(30), [sentOf(z, 4, "failed")], ledger).tags.length, `${name}: failed`).toBeGreaterThan(0);
     }
-    for (const signer of [STRANGER, ""]) expect(plan(dueAll(2), [sentOf({ ...bonus, signer }, 4, "settled")], ledger).tags.length, "another signer").toBe(2);
+    expect(plan(dueAll(2), [sentOf({ ...bonus, signer: STRANGER }, 4, "settled")], ledger).tags.length, "another signer").toBe(2);
+    // N2SF-34 (fix 4): a Sent without its signer is no wallet's list.
+    expect(() => plan(dueAll(2), [sentOf({ ...bonus, signer: "" }, 4, "settled")], ledger), "no signer").toThrow(S.SentError);
     const otherPayee: S.PayoutZap = { ...bonus, tags: [["payee", STRANGER], ["e", OF], S.settlesTag(one(0))] };
     expect(plan(dueAll(2), [sentOf(otherPayee, 5, "settled")], ledger).tags.length, "another payee").toBe(2);
     const twoPayees: S.PayoutZap = { ...bonus, tags: [["payee", PAYEE], ["payee", PAYEE], ["e", OF], S.settlesTag(one(0))] };
-    expect(plan(dueAll(2), [sentOf(twoPayees, 6, "settled")], ledger).tags.length, "two payee tags").toBe(2);
+    // N2SF-34 (fix 4): an own zap with two payee tags may have paid this payee: books-behind, never another payee's.
+    mustBehind(() => plan(dueAll(2), [sentOf(twoPayees, 6, "settled")], ledger), [], [hash(6)], "two payee tags");
   });
 
   it("attack (ln:): a bonus tag or period2 refuses the plan naming the payment; a failed one reads nothing; its own good tag blocks its period", () => {
