@@ -504,9 +504,22 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     Lightning-address Pay destination is lower case as written.
   - Parity CLI: `plan_settles` / `plan_ln_periods` read `max_sendable`, `ln_due` is `[offer, start]`;
     `min_payments` / `min_due` read `payment_msat`; `where_to_pay` reads a Pay that is not valid as none.
+- N2 SDK follow-up R1 fixes (parity with go-sharenote n2/sdk-followup 4e33475 and snps d603d89):
+  - SNP-05 (SNPS-0038/0040/0041; N2SF-1/3/4), **breaking**: `planSettles(due, sent, l, minSendable, maxSendable)`
+    and `planLnPeriods(due, sent, guest, l, minSendable, maxSendable)` take both server bounds and return a third
+    list, `held`: a period owing more than the bound on its own is held (SNP-08 `no-pay-address`), left out before
+    folding as a gap, so the run behind it still folds; a plan below `minSendable` restarts after its oldest period,
+    and when none reaches it nothing is planned and every open period waits in `rest` (SNP-08 `below-min`). A missing
+    or non-positive `maxSendable`, or a `minSendable` above it, holds everything (no longer a `SettlesError`).
+  - SNP-06 (SNPS-0039, N2SF-2): `OrderBook.receive` refuses a price past `MAX_ZAP_MSAT` (`PriceError`): nothing is
+    sent, the order is not held.
+  - Parity CLI: plans read `min_sendable` (absent: 1 msat) and an absent `max_sendable` (everything held) and print
+    `held`; `payment_script` prints `{"refused": "ask", "kept"}` for a refused price; the Pay output has no `min`.
 
 ### Removed
 
+- N2 R1 (SNPS-0038, N2SF-1): the Pay `min` tag (ignored when present), `Pay.min`, `minDue`, the `Due` of a Pay and
+  the `min` failure reason; the parity CLI's `min_payments` and `min_due`.
 - N2: the cross-unit branch of `minDue` (a payment in another unit than msat); `planLnPeriods`' refusal of a due
   period whose caller-given end or msat differs from the ledger's (the caller gives neither); the trial-build report
   packer.
