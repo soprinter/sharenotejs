@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import * as snp03 from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
-import { type DueAt, SK, dueLedger, pk, vector, lnOwedBy } from "./helpers.js";
+import { type DueAt, SK, dueLedger, pk, vector, lnTable } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xd0000 + n).toString(16).padStart(64, "0");
@@ -179,7 +179,7 @@ describe("SNP-05 ln: guests: the same bounds and lists (N2SF-1/4/10/14)", () => 
     [21600, { end: 25200, msat: 500_000_000n }],
     [25200, { end: 28800, msat: 96_000n }],
   ]);
-  const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: lnOwedBy((o, s) => (o === OF ? owed.get(s) : undefined)) };
+  const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, ...lnTable((o, s) => (o === OF ? owed.get(s) : undefined)) };
   const due: S.LnDue[] = [...owed.entries()].map(([start, o]) => ({ offer: OF, start, end: o.end }));
 
   it("95 000…100 000: the oldest-first plan [90 000] is below the least; 25200 owes 96 000 alone and goes, every older one carried, 21600 held over the most; the zap builds", () => {

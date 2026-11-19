@@ -278,6 +278,11 @@ describe("snp05 settles (snp05.json)", () => {
       }
       return undefined;
     },
+    // the end of the ln_owed period starting at start (N2SF-25)
+    periodEnd: (offer, start) => {
+      const o = ((c.ln_owed ?? []) as unknown[][]).find((o) => o.length === 4 && o[0] === offer && Number(o[1]) === start);
+      return o ? Number(o[2]) : undefined;
+    },
   });
   type Zap = { id: string; created_at: number; signer: string; p: string; amount: string; tags: string[][] };
   const zapOf = (z: Zap): S.PayoutZap => ({ id: z.id, createdAt: z.created_at, signer: z.signer, payee: z.p, amountMsat: BigInt(z.amount), tags: z.tags });
@@ -317,7 +322,7 @@ describe("snp05 settles (snp05.json)", () => {
   });
 
   it.each(cases("plan_ln_periods"))("$case", (c) => {
-    const due = c.ln_due.map((d: string[]) => ({ offer: d[0]!, start: Number(d[1]), end: Number(d[2]) })); // [offer, start, end]: the msat is the ledger's
+    const due = c.ln_due.map((d: string[]) => ({ offer: d[0]!, start: Number(d[1]) })); // [offer, start]: the end and the msat are the ledger's (N2SF-25)
     const list = (xs: S.LnPeriod[]) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
     let out: unknown;
     try {

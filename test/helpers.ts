@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bigIntToBytes, fromHex, sha256Hex, utf8ToBytes } from "../src/bytes.js";
 import { getPublicKey, signEvent } from "../src/nostr.js";
-import { type Due, type Ledger, type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
+import { type Due, type Ledger, type LnLedger, type PaidZap, type PayoutZap, descriptionHash, zapRequestTemplate } from "../src/snp05/index.js";
 import type { OrderBook, ProviderMessage } from "../src/snp06/index.js";
 
 /** test/fixtures/vectors: a byte-identical copy of the snps repository's vectors/ (all 14 files), SHA-256s in MANIFEST. */
@@ -95,6 +95,22 @@ export function dueLedger(due: readonly DueAt[], offer = "0f".repeat(32)): Ledge
 }
 
 /**
+ * `l` where every period between the oldest and the newest of `listed` that is not listed has no final part yet: a gap
+ * no run spans (N2SF-27 folds only across a gap that is final, owes nothing and is unpaid; go-sharenote `sparse`).
+ */
+export function gapsNotFinal(l: Ledger, listed: Iterable<number>): Ledger {
+  const has = new Set(listed);
+  const [lo, hi] = [Math.min(...has), Math.max(...has)];
+  return {
+    ...l,
+    allFinal: (s) => {
+      for (let q = Math.max(s.from, lo); q <= Math.min(s.to, hi); q++) if (!has.has(q)) return false;
+      return l.allFinal(s);
+    },
+  };
+}
+
+/**
  * The `e` tags a zap receipt copies from its request (NIP-57 Appendix E; P3F11-3: a reader checks the copy) — each
  * `e` of 2 or more elements as `["e", value]`, as go-sharenote's snp05test.Receipt writes them.
  */
@@ -102,13 +118,14 @@ export const copiedE = (request: { readonly tags: readonly (readonly string[])[]
   request.tags.filter((t) => t.length > 1 && t[0] === "e").map((t) => ["e", t[1]!]);
 
 /**
- * A test ledger's span answer (LnLedger `owed`, N2SF-17) from a per-period table: `per(offer, start)` gives the ended
- * period starting at `start`. It walks the table — fine for a small test ledger; a real ledger answers by grid
- * arithmetic in one step (n2sf-r3-attacks gridLedger).
+ * A test ledger's period answers (LnLedger `owed`, N2SF-17, and `periodEnd`, N2SF-25) from a per-period table:
+ * `per(offer, start)` gives the ended period starting at `start`. `owed` walks the table — fine for a small test
+ * ledger; a real ledger answers by grid arithmetic in one step (n2sf-r3-attacks gridLedger).
  */
-export const lnOwedBy =
-  (per: (offer: string, start: number) => { readonly end: number; readonly msat: bigint } | undefined) =>
-  (offer: string, start: number, end: number): bigint | undefined => {
+export const lnTable = (
+  per: (offer: string, start: number) => { readonly end: number; readonly msat: bigint } | undefined,
+): Pick<LnLedger, "owed" | "periodEnd"> => ({
+  owed: (offer, start, end) => {
     let sum = 0n;
     for (let s = start; ; ) {
       const o = per(offer, s);
@@ -117,4 +134,41 @@ export const lnOwedBy =
       if (o.end === end) return sum;
       s = o.end;
     }
+  },
+  periodEnd: (offer, start) => per(offer, start)?.end,
+});
+
+/**
+ * An LnLedger as SNP-05 asks a reader to keep one (N2SF-17): the offer's period grid (created, length) up to its last
+ * ended period (`ended`, settable), and the guest's pay in the few periods that owe something. `owed` answers by grid
+ * arithmetic and a binary search over the periods with pay — never one step per period — and counts its calls;
+ * `periodEnd` is grid arithmetic (N2SF-25).
+ */
+export function gridLnLedger(offer: string, issuer: string, created: number, length: number, pay: Map<number, bigint>) {
+  const onGrid = (t: number) => t >= created && (t - created) % length === 0;
+  const g = {
+    ended: 0, // the end of the last ended period
+    pay,
+    calls: 0, // owed calls
+    issuer: () => issuer,
+    serverKey: () => true,
+    owed(o: string, start: number, end: number): bigint | undefined {
+      g.calls++;
+      if (o !== offer || start >= end || end > g.ended || !onGrid(start) || !onGrid(end)) return undefined;
+      const starts = [...g.pay.keys()].sort((a, b) => a - b);
+      let [lo, hi] = [0, starts.length];
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (starts[mid]! >= start) hi = mid;
+        else lo = mid + 1;
+      }
+      let s = 0n;
+      for (let i = lo; i < starts.length && starts[i]! < end; i++) s += g.pay.get(starts[i]!)!;
+      return s;
+    },
+    periodEnd(o: string, start: number): number | undefined {
+      return o === offer && onGrid(start) && start + length <= g.ended ? start + length : undefined;
+    },
   };
+  return g;
+}

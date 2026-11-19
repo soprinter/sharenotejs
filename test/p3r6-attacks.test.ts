@@ -11,7 +11,7 @@ import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { verifyCallerProof } from "../src/snp09/index.js";
-import { SK, paidZap, sk, vector, lnOwedBy } from "./helpers.js";
+import { SK, paidZap, sk, vector, lnTable } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -100,7 +100,7 @@ describe("judgePayouts: one pure function in payment order (P3F6-4, P3F7-4)", ()
 
   it("ln: payouts are judged the same way: in payment order, the first paid keeps the period", () => {
     const OFFER = "ab".repeat(32);
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: lnOwedBy((o, s) => (o === OFFER && s % 10 === 0 && s < 100 ? { end: s + 10, msat: 5n } : undefined)) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, ...lnTable((o, s) => (o === OFFER && s % 10 === 0 && s < 100 ? { end: s + 10, msat: 5n } : undefined)) };
     const lz = (n: number, at: number, starts: number[]): S.PaidZap =>
       paidZap({ ...S.lnGuestPayout("g@example.com", starts.map((s) => ({ offer: OFFER, start: s, end: s + 10, msat: 5n }))), signer: ISSUER, id: id(n), createdAt: 1 }, at, id(n));
     const zs = [lz(1, 3, [0, 10]), lz(2, 1, [10]), lz(3, 2, [20, 0])];

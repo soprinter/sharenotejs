@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { signEvent } from "../src/nostr.js";
 import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
-import { type DueAt, SK, dueLedger, paidZap, pk, sk, lnOwedBy } from "./helpers.js";
+import { type DueAt, SK, dueLedger, gapsNotFinal, paidZap, pk, sk, lnTable } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xe0000 + n).toString(16).padStart(64, "0");
@@ -28,6 +28,11 @@ function owing(m: ReadonlyMap<number, bigint>): { due: DueAt[]; l: S.Ledger } {
   };
   return { due, l: { ...dueLedger(due, OF), issuer: () => ISSUER, payee: () => PAYEE, owed } }; // O(span) owed: the attack times the planner, not the ledger
 }
+/** owing(m) where every period between the listed ones has no final part yet: a gap no run spans (N2SF-27). */
+function sparse(m: ReadonlyMap<number, bigint>): { due: DueAt[]; l: S.Ledger } {
+  const o = owing(m);
+  return { due: o.due, l: gapsNotFinal(o.l, m.keys()) };
+}
 const sum = (ts: readonly { msat: bigint }[]) => ts.reduce((s, t) => s + t.msat, 0n);
 
 /** An ln: ledger of one offer: start → [end, msat]. */
@@ -35,7 +40,7 @@ function lnLedger(periods: ReadonlyMap<number, readonly [number, bigint]>): S.Ln
   return {
     issuer: () => ISSUER,
     serverKey: () => true,
-    owed: lnOwedBy((o, s) => {
+    ...lnTable((o, s) => {
       const p = o === OF ? periods.get(s) : undefined;
       return p && { end: p[0], msat: p[1] };
     }),
@@ -43,7 +48,7 @@ function lnLedger(periods: ReadonlyMap<number, readonly [number, bigint]>): S.Ln
 }
 /** n consecutive hourly periods, the k-th owing msat(k). */
 const hourly = (n: number, msat: (k: number) => bigint) => new Map(Array.from({ length: n }, (_, k) => [k * H, [(k + 1) * H, msat(k)] as const]));
-const dueOf = (m: ReadonlyMap<number, readonly [number, bigint]>): S.LnDue[] => [...m.entries()].sort((a, b) => a[0] - b[0]).map(([start, [end]]) => ({ offer: OF, start, end }));
+const dueOf = (m: ReadonlyMap<number, readonly [number, bigint]>): S.LnDue[] => [...m.entries()].sort((a, b) => a[0] - b[0]).map(([start]) => ({ offer: OF, start }));
 let zapN = 0;
 const lnZap = (ps: readonly S.LnPeriod[]) => ({ ...S.lnGuestPayout(GUEST, ps), id: id(0xe000 + ++zapN), createdAt: 1, signer: ISSUER });
 const judgeLn = (l: S.LnLedger, ...zaps: ReturnType<typeof lnZap>[]) => S.judgeLnPayouts(zaps.map((z, i) => paidZap(z, i + 1)), GUEST, l);
@@ -53,7 +58,7 @@ describe("SNP-05 §Settling: one linear planner frame (SNPS-0043, SNPS-0044; N2S
   it("N2SDKR2-ATT-02: past 24 the range pushes out an older period that fits alone; planned again without a range from it: 950 + five × 10", () => {
     const m = new Map<number, bigint>([[1, 950n]]);
     for (let k = 3; k <= 32; k++) m.set(k, 10n);
-    const o = owing(m);
+    const o = sparse(m); // period 2 not final yet: 950 is no part of the run (N2SF-27)
     const p = S.planSettles(o.due, [], o.l, 900n, 1000n);
     expect([p.tags.length, p.tags[0]!.first, sum(p.tags), p.rest.length, p.held.length, p.carried.length]).toEqual([6, id(2), 1000n, 25, 0, 0]);
     expect(p.tags.every((t) => t.last === undefined)).toBe(true);
@@ -163,19 +168,19 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     expect([q.periods.length, q.carried.length, q.carried[0]!.start]).toEqual([0, 10, 30 * H]);
   });
 
-  it("27 open periods (Go TestPlanLnPeriods): the run 5…29 folds into one range, 2 and 3 one tag each", () => {
+  it("26 open periods (Go TestPlanLnPeriods): the run 5…29 folds into one range, 3 one tag; 2 settled short stays out (N2SF-24)", () => {
     const m = hourly(30, () => 100n);
     const l = lnLedger(m);
     const P = (k: number, msat = 100n): S.LnPeriod => ({ offer: OF, start: k * H, end: (k + 1) * H, msat });
     const sent = [
       sentOf(lnZap([P(0), P(1)]), 1, "settled", 1),
-      sentOf(lnZap([P(2, 99n)]), 2, "settled", 2), // amount: 2 owed again
+      sentOf(lnZap([P(2, 99n)]), 2, "settled", 2), // settled: 2 out, whatever its amount (N2SF-24)
       sentOf(lnZap([P(3)]), 3, "failed"), // failed: 3 open
       sentOf(lnZap([P(4)]), 4, "pending"), // pending: 4 out
       sentOf(lnZap([P(0)]), 5, "settled", 3), // already paid by the first
     ];
     const p = S.planLnPeriods(dueOf(m), sent, GUEST, l, undefined, S.MAX_ZAP_MSAT);
-    expect(p.periods).toEqual([{ offer: OF, start: 5 * H, end: 30 * H, msat: 2500n }, P(2), P(3)]);
+    expect(p.periods).toEqual([{ offer: OF, start: 5 * H, end: 30 * H, msat: 2500n }, P(3)]);
     expect(p.rest).toEqual([]);
     const [v] = judgeLn(l, lnZap(p.periods));
     expect([v!.error, v!.refused]).toEqual([undefined, []]);
@@ -185,7 +190,7 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     fc.assert(
       fc.property(fc.array(fc.integer({ min: 0, max: 255 }), { maxLength: 80 }), fc.integer({ min: 0, max: 65535 }), fc.integer({ min: 0, max: 65535 }), (owed, cap, min) => {
         const m = new Map(owed.map((b, k) => [k * H, [(k + 1) * H, b >= 0xf0 ? 1n << 20n : BigInt(b)] as const]));
-        const due = owed.flatMap((b, k) => (b % 7 !== 3 ? [{ offer: OF, start: k * H, end: (k + 1) * H }] : [])); // some not due: gaps
+        const due = owed.flatMap((b, k) => (b % 7 !== 3 ? [{ offer: OF, start: k * H }] : [])); // some not due: gaps
         const some = due.filter((d) => m.get(d.start)![1] > 0n).length;
         const l = lnLedger(m);
         const max = cap > 0 ? BigInt(cap) : S.MAX_ZAP_MSAT;

@@ -5,7 +5,7 @@
 // its attack.
 import { describe, expect, it } from "vitest";
 import * as S from "../src/snp05/index.js";
-import { type DueAt, SK, dueLedger, lnOwedBy, paidZap, pk } from "./helpers.js";
+import { type DueAt, SK, dueLedger, gridLnLedger, lnTable, paidZap, pk } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xf0000 + n).toString(16).padStart(64, "0");
@@ -15,39 +15,13 @@ const GUEST = "alice@ln.example";
 const H = 3600;
 const sum = (ts: readonly { msat: bigint }[]) => ts.reduce((s, t) => s + t.msat, 0n);
 
-/**
- * An LnLedger as SNP-05 asks a reader to keep one (N2SF-17): the offer's period grid (created, length) up to its last
- * ended period, and the guest's pay in the few periods that owe something. `owed` answers by grid arithmetic and a
- * binary search over the periods with pay — never one step per period.
- */
-function gridLedger(created: number, length: number, pay: Map<number, bigint>) {
-  const g = {
-    ended: 0, // the end of the last ended period
-    pay,
-    issuer: () => ISSUER,
-    serverKey: () => true,
-    owed(offer: string, start: number, end: number): bigint | undefined {
-      if (offer !== OF || start >= end || start < created || end > g.ended || (start - created) % length !== 0 || (end - created) % length !== 0) return undefined;
-      const starts = [...g.pay.keys()].sort((a, b) => a - b);
-      let [lo, hi] = [0, starts.length];
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (starts[mid]! >= start) hi = mid;
-        else lo = mid + 1;
-      }
-      let s = 0n;
-      for (let i = lo; i < starts.length && starts[i]! < end; i++) s += g.pay.get(starts[i]!)!;
-      return s;
-    },
-  };
-  return g;
-}
+const gridLedger = (created: number, length: number, pay: Map<number, bigint>) => gridLnLedger(OF, ISSUER, created, length, pay);
 
-/** An ln: ledger of one offer from a table start → [end, msat] (a small test table: lnOwedBy walks it). */
+/** An ln: ledger of one offer from a table start → [end, msat] (a small test table: lnTable walks it). */
 const tableLedger = (periods: ReadonlyMap<number, readonly [number, bigint]>): S.LnLedger => ({
   issuer: () => ISSUER,
   serverKey: () => true,
-  owed: lnOwedBy((o, s) => {
+  ...lnTable((o, s) => {
     const p = o === OF ? periods.get(s) : undefined;
     return p && { end: p[0], msat: p[1] };
   }),
@@ -81,54 +55,33 @@ describe("SNP-05 §Settling: an ln: ledger answers a span in one step (SNPS-0048
     // the issuer's books: that settled range keeps its periods out
     g.pay.set(far * H - H, 0n);
     const due: S.LnDue[] = [
-      { offer: OF, start: 0, end: H },
-      { offer: OF, start: 5 * H, end: 6 * H },
-      { offer: OF, start: far * H - H, end: far * H },
+      { offer: OF, start: 0 },
+      { offer: OF, start: 5 * H },
+      { offer: OF, start: far * H - H },
     ];
     expect(S.planLnPeriods(due, [settled(past, 1)], GUEST, g, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     expect(performance.now() - t).toBeLessThan(1000);
   });
-
-  it("a due period whose bounds are not one ended period, or periods overlapping, is the caller's error", () => {
-    const g = gridLedger(0, H, new Map([[0, 30n]]));
-    g.ended = 4 * H;
-    for (const due of [
-      [{ offer: OF, start: 0, end: 5 * H }], // past the last ended period
-      [{ offer: OF, start: H, end: H }], // empty
-      [{ offer: OF, start: 1, end: H }], // off the grid
-      [
-        { offer: OF, start: 0, end: 2 * H },
-        { offer: OF, start: H, end: 3 * H },
-      ], // overlapping
-    ])
-      expect(() => S.planLnPeriods(due, [], GUEST, g, undefined, S.MAX_ZAP_MSAT), JSON.stringify(due)).toThrow(S.SettlesError);
-    // a due entry may name a run of ended periods: it is one period of the plan, at the ledger's sum
-    expect(S.planLnPeriods([{ offer: OF, start: 0, end: 4 * H }], [], GUEST, g, undefined, S.MAX_ZAP_MSAT).periods).toEqual([{ offer: OF, start: 0, end: 4 * H, msat: 30n }]);
-  });
 });
 
 describe("SNP-05 §Settling: the ln: gift rule in the issuer's books (SNPS-0049; N2SF-18)", () => {
-  it("B paid alone, then A..C settled: at its full pay the range is a gift, A and C never paid a third time; short or over, both owed again", () => {
+  it("B paid alone, then A..C settled: A and C never paid a third time, at its full pay, short or over (N2SF-24: never re-judged)", () => {
     const l = tableLedger(new Map([[0, [H, 100n]], [H, [2 * H, 100n]], [2 * H, [3 * H, 100n]]] as const));
-    const due: S.LnDue[] = [0, 1, 2].map((k) => ({ offer: OF, start: k * H, end: (k + 1) * H }));
+    const due: S.LnDue[] = [0, 1, 2].map((k) => ({ offer: OF, start: k * H }));
     const b = lnZap({ offer: OF, start: H, end: 2 * H, msat: 100n });
-    for (const [msat, open] of [
-      [300n, []],
-      [299n, [0, 2 * H]],
-      [301n, [0, 2 * H]],
-    ] as const) {
+    for (const msat of [300n, 299n, 301n]) {
       const ac = lnZap({ offer: OF, start: 0, end: 3 * H, msat });
       expect(judgeLn(l, b, ac).refused, String(msat)).toEqual([{ index: 0, reason: "already-paid" }]);
       const p = S.planLnPeriods(due, [settled(b, 10), settled(ac, 11)], GUEST, l, undefined, S.MAX_ZAP_MSAT);
-      expect([...p.periods, ...p.rest].map((x) => x.start), String(msat)).toEqual(open);
+      expect([...p.periods, ...p.rest].map((x) => x.start), String(msat)).toEqual([]);
     }
   });
 });
 
-describe("SNP-05 §Settling: due lists every final unpaid period, those owing 0 included (SNPS-0050; N2SF-19)", () => {
+describe("SNP-05 §Settling: a payee owed in alternate periods folds (SNPS-0050, SNPS-0056; N2SF-19, N2SF-27)", () => {
   const odd = Array.from({ length: 59 }, (_, k) => ((k + 1) % 2 === 1 ? 40n : 0n)); // periods 1..59 → index 0..58
 
-  it("40 msat in the odd periods at [1000, 10^8]: one range of 1200 that judges clean; without the 0-owing periods, all 30 carried", () => {
+  it("40 msat in the odd periods at [1000, 10^8]: one range of 1200 that judges clean, the 0-owing periods listed or not", () => {
     const o = owing(odd);
     const p = S.planSettles(o.due, [], o.l, 1000n, 100_000_000n);
     expect([p.tags.length, p.tags[0]!.first, p.tags[0]!.last, sum(p.tags), p.rest.length + p.held.length + p.carried.length]).toEqual([1, id(1), id(59), 1200n, 0]);
@@ -136,13 +89,15 @@ describe("SNP-05 §Settling: due lists every final unpaid period, those owing 0 
     const [v] = S.judgePayouts([paidZap(z, 1)], { ...o.l, issuer: () => ISSUER, payee: () => pk(SK.ALICE) });
     expect([v!.error, v!.refused, v!.paidMsat]).toEqual([undefined, [], 1200n]);
     const q = S.planSettles(o.due.filter((d) => d.msat > 0n), [], o.l, 1000n, 100_000_000n);
-    expect([q.tags.length, q.carried.length]).toEqual([0, 30]);
+    expect([q.tags, q.rest.length + q.held.length + q.carried.length]).toEqual([p.tags, 0]);
   });
 
-  it("ln: every ended period listed, the even ones owing nothing: one range of 1200", () => {
+  it("ln: the even ones owing nothing, listed or not: one range of 1200", () => {
     const l = tableLedger(new Map(odd.map((m, k) => [(k + 1) * H, [(k + 2) * H, m] as const])));
-    const due = odd.map((_, k) => ({ offer: OF, start: (k + 1) * H, end: (k + 2) * H }));
-    expect(S.planLnPeriods(due, [], GUEST, l, 1000n, 100_000_000n)).toEqual({ periods: [{ offer: OF, start: H, end: 60 * H, msat: 1200n }], rest: [], held: [], carried: [] });
+    const due = odd.map((_, k) => ({ offer: OF, start: (k + 1) * H }));
+    const want = { periods: [{ offer: OF, start: H, end: 60 * H, msat: 1200n }], rest: [], held: [], carried: [] };
+    expect(S.planLnPeriods(due, [], GUEST, l, 1000n, 100_000_000n)).toEqual(want);
+    expect(S.planLnPeriods(due.filter((_, k) => odd[k]! > 0n), [], GUEST, l, 1000n, 100_000_000n)).toEqual(want);
   });
 });
 

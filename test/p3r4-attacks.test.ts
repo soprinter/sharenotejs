@@ -24,7 +24,7 @@ import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { KIND_GIFT_WRAP, KIND_SEAL, type Sealer, secretKeySealer, unwrap, unwrapWith } from "../src/snp08/index.js";
-import { NOW, SK, paidZaps, sk, vector, lnOwedBy } from "./helpers.js";
+import { NOW, SK, paidZaps, sk, vector, lnTable } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -225,7 +225,7 @@ describe("paid_msat: a range counts once, a refused payout adds nothing (P3F4-7)
   });
 
   it("ln: the period tags' msat, each once", () => {
-    const l: S.LnLedger = { issuer: () => issuer, serverKey: () => true, owed: lnOwedBy((_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined)) };
+    const l: S.LnLedger = { issuer: () => issuer, serverKey: () => true, ...lnTable((_o, s) => (s === 1 ? { end: 2, msat: 5n } : s === 2 ? { end: 3, msat: 7n } : undefined)) };
     const off = "ab".repeat(32);
     const z = { ...S.lnGuestPayout("g@example.com", [{ offer: off, start: 1, end: 2, msat: 5n }, { offer: off, start: 2, end: 3, msat: 7n }]), signer: issuer, id: id(1), createdAt: 1 };
     expect(S.judgeLnPayouts(paidZaps([z]), "g@example.com", l)[0]!.paidMsat).toBe(12n);

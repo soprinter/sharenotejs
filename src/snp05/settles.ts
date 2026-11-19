@@ -77,6 +77,7 @@ export interface Due {
 
 /** A {@link Due} with the msat the ledger says the payee is owed for it. */
 interface OwedDue extends Due {
+  readonly pot: boolean;
   readonly msat: bigint;
 }
 
@@ -823,9 +824,16 @@ export interface LnLedger {
    * `undefined` otherwise: another offer, bounds off the grid, or an end past the last period that has ended (a period
    * still running, or one in the future, has no pay yet). It answers in one step by grid arithmetic, summing only the
    * periods that owe the guest something, never one step per period: a paid, issuer-signed range may span 2^40
-   * periods, and every reader resolves it (N2SF-17).
+   * periods, and every reader resolves it (N2SF-17). A share counts in the period holding the time the issuer accepted
+   * it, so an ended period's pay is fixed: the issuer's ledger never changes it and never un-ends a period (SNP-04
+   * §Lightning-address guests, N2SF-24).
    */
   owed(offer: string, start: number, end: number): bigint | undefined;
+  /**
+   * The end of the offer's ended period that starts at `start`, by grid arithmetic (SNP-04 §Per note); `undefined` when
+   * `start` is not the start of one of the offer's ended periods (N2SF-25).
+   */
+  periodEnd(offer: string, start: number): number | undefined;
 }
 
 /**
@@ -859,40 +867,32 @@ export function judgeLnPayouts(payments: readonly PaidZap[], guest: string, l: L
   const paid = new Settled(); // the time of each offer a good tag settled
   return readerOrder(payments, l).map(({ pz, why }) => {
     if (why) return { paid: pz, error: why, periods: [], refused: [], paidMsat: 0n };
-    const { gifts: _, ...v } = judgeLnOne(pz.zap, guest, l, paid);
-    return { paid: pz, ...v };
+    return { paid: pz, ...judgeLnOne(pz.zap, guest, l, paid) };
   });
 }
 
 /** The time an `ln:` period tag names, as a {@link Span}: from its start to the last second before its end. */
 const lnSpan = (p: LnPeriod): Span => ({ offer: p.offer, pot: false, from: p.start, to: p.end - 1 });
 
-/**
- * One `ln:` payout zap judged against `paid`, the periods its good tags settle then added to `paid`. `gifts` are the
- * period tags refused `already-paid` whose msat is the guest's pay over their periods: that msat reached the guest, so
- * the issuer's books never pay those periods again (N2SF-18, as {@link Judged} `gifts`).
- */
-function judgeLnOne(z: PayoutZap, guest: string, l: LnLedger, paid: Settled): Omit<LnPayoutVerdict, "paid"> & { gifts: LnPeriod[] } {
+/** One `ln:` payout zap judged against `paid`, the periods its good tags settle then added to `paid`. */
+function judgeLnOne(z: PayoutZap, guest: string, l: LnLedger, paid: Settled): Omit<LnPayoutVerdict, "paid"> {
   let ps: LnPeriod[];
   try {
     if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
     if (parsePayee(z.tags) !== `ln:${guest}`) throw new PayeeError();
     ps = parseLnPeriods(z.tags, z.amountMsat);
   } catch (e) {
-    if (e instanceof SettlesError) return { error: e, periods: [], refused: [], paidMsat: 0n, gifts: [] };
+    if (e instanceof SettlesError) return { error: e, periods: [], refused: [], paidMsat: 0n };
     throw e;
   }
   const periods: LnPeriod[] = [];
-  const gifts: LnPeriod[] = [];
   const refused: TagRefusal[] = [];
   ps.forEach((p, i) => {
     const owed = l.owed(p.offer, p.start, p.end);
     let reason: TagReason | undefined;
     if (typeof owed !== "bigint") reason = "unknown";
-    else if (paid.has(lnSpan(p))) {
-      reason = "already-paid";
-      if (owed === p.msat) gifts.push(p);
-    } else if (owed !== p.msat) reason = "amount";
+    else if (paid.has(lnSpan(p))) reason = "already-paid";
+    else if (owed !== p.msat) reason = "amount";
     if (reason) refused.push({ index: i, reason });
     else periods.push(p);
   });
@@ -901,7 +901,7 @@ function judgeLnOne(z: PayoutZap, guest: string, l: LnLedger, paid: Settled): Om
     paid.add(lnSpan(p));
     paidMsat += p.msat;
   }
-  return { periods, refused, paidMsat, gifts };
+  return { periods, refused, paidMsat };
 }
 
 // ---------------------------------------------------------------------------------------------- the issuer's books
@@ -1031,12 +1031,12 @@ function paidOf(spans: readonly Span[]): Settled {
 /**
  * The settles tags of the issuer's next payout zap to the ledger's payee, the periods left for a later zap (`rest`),
  * the periods held at the destination (`held`) and the periods carried below the least (`carried`) (SNP-05 §Settling,
- * P3F8-1). `due` is the pot receipt, or every period of one offer whose final part is published and that is unpaid to
- * the payee (each a final part the ledger holds), ascending — those owing the payee nothing included, so a run spans
- * them and folds (N2SF-19: listed without them, a payee owed in alternate periods has no run and may never reach
- * `minSendable`; those before the oldest and after the newest period owing something may be left out); each pays what the ledger
- * says the payee is owed for it ({@link Ledger} `owed`, P3F9-4: the amount the judges compare the tag with), a pot a
- * positive msat (a pot in a unit not settled by zap is refused). `sent` is every payout
+ * P3F8-1). `due` is the pot receipt, or the periods of one offer whose final part is published, that are unpaid to the
+ * payee and owe it something (each a final part the ledger holds), ascending; each pays what the ledger says the payee
+ * is owed for it ({@link Ledger} `owed`, P3F9-4: the amount the judges compare the tag with), a pot a positive msat (a
+ * pot in a unit not settled by zap is refused). A run spans the periods between two due ones that the ledger answers
+ * as all final, owing the payee nothing and unpaid (N2SF-27: one ledger call per pair of neighbours), so a payee owed
+ * in alternate periods folds like one owed in every period; a period owing nothing may also be listed. `sent` is every payout
  * payment to the payee its own wallet made — the issuer's books are its own wallet, never zap receipts. The periods the
  * issuer must treat as paid are left out of `due` before planning:
  *   - those the settled payments' good tags settle, judged as {@link judgePayouts} judges them but in the wallet's
@@ -1094,10 +1094,17 @@ export function planSettles(
     const msat = l.owed(sp);
     if (typeof msat !== "bigint" || msat < 0n) throw new SettlesError(`due ${d.receipt}: the ledger owes no msat for it`);
     if (r.pot && msat === 0n) throw new SettlesError(`due pot ${d.receipt}: not settled by zap (no msat)`);
-    if (!paid.has(sp)) open.push({ receipt: d.receipt, period: d.period, msat });
+    if (!paid.has(sp)) open.push({ receipt: d.receipt, period: d.period, pot: r.pot, msat });
   });
   const { lo, hi } = zapBounds(minSendable, maxSendable);
-  const pb = planBounded(open, (d) => d.msat, (a, b) => b.period === a.period + 1, lo, hi);
+  const next = (a: OwedDue, b: OwedDue): boolean => {
+    // b directly follows a, or every period between them folds (N2SF-27): one ledger call per pair of neighbours
+    if (b.period === a.period + 1) return true;
+    const gap: Span = { offer, pot: false, from: a.period + 1, to: b.period - 1 };
+    if (a.pot || b.pot || paid.has(gap) || !l.allFinal(gap)) return false;
+    return l.owed(gap) === 0n;
+  };
+  const pb = planBounded(open, (d) => d.msat, next, lo, hi);
   const tags: Settles[] = [];
   if (pb.a >= 0) {
     let sum = 0n;
@@ -1110,35 +1117,36 @@ export function planSettles(
 }
 
 /**
- * One ended period of an offer an issuer plans an `ln:` guest's payout over: the offer and the period's bounds (SNP-04
- * §Per note). The guest's pay for it is the ledger's ({@link LnLedger} `owed`), never the caller's (P3R10-MON-02, as
- * {@link Due} for {@link planSettles}); bounds that are not one of the ledger's ended periods are the caller's error.
+ * One ended period of an offer an issuer plans an `ln:` guest's payout over: the offer and the period's start (SNP-04
+ * §Per note). Its end is the ledger's ({@link LnLedger} `periodEnd`: the offer's grid), so a due entry is one period by
+ * construction (N2SF-25), and the guest's pay for it is the ledger's ({@link LnLedger} `owed`), never the caller's
+ * (P3R10-MON-02, as {@link Due} for {@link planSettles}).
  */
 export interface LnDue {
   readonly offer: string;
   readonly start: number;
-  readonly end: number;
 }
 
 /**
  * The period tags of the issuer's next payout zap to an `ln:` guest (for {@link lnGuestPayout}), the periods left for a
  * later zap (`rest`), the periods held at the destination (`held`) and the periods carried below the least
- * (`carried`) (SNP-05 §Settling, P3F8-1). `due` is every ended period of one offer, by its bounds, ascending, not
- * overlapping — those owing the guest nothing included, so a run spans them and folds (N2SF-19; those before the oldest
- * and after the newest period owing something may be left out); each pays the ledger's msat (P3R10-MON-02). `sent` is
- * every payout payment to the guest its own wallet made. Left out of `due`: the periods the settled payments' good tags
- * pay, judged as {@link judgeLnPayouts} judges them but in the wallet's settlement order; the periods of a tag refused
- * `already-paid` whose msat is the guest's pay over them — that msat reached the guest, and a range keeps all of its
- * periods (N2SF-18, as {@link planSettles}); and every period a pending payment's zap request names. A period tag
- * refused for its amount or bounds, or `already-paid` short or over, names nothing paid and its periods are owed
- * again; a failed payment names nothing. The open periods are planned as {@link planSettles} plans them
+ * (`carried`) (SNP-05 §Settling, P3F8-1). `due` is the ended periods of one offer unpaid to the guest and owing it
+ * something, by their starts, ascending; each pays the ledger's msat (P3R10-MON-02). A run spans the periods between
+ * two due ones that the ledger answers as owing the guest nothing and that no payment names (N2SF-27: one
+ * {@link LnLedger} `owed` call per pair of neighbours), so a guest owed in alternate periods folds like one owed in
+ * every period; a period owing nothing may also be listed. `sent` is every payout payment to the guest its own wallet
+ * made. The issuer never re-judges its own payments against its ledger (N2SF-24): every period named by a zap request
+ * it signed for the guest, in form ({@link parseLnPeriods}), whose payment the wallet does not show failed — settled or
+ * pending — is left out of `due`, whatever a judge would answer for that tag now. An ended period's pay is fixed
+ * (SNP-04 §Lightning-address guests), so the issuer's own good tag stays good; a ledger that later changes an ended
+ * period's pay or un-ends a period (a late share, a replica or a restore behind the clock) can never make the issuer
+ * pay one period twice. A failed payment names nothing. The open periods are planned as {@link planSettles} plans them
  * ({@link planBounded}, N2SF-10, N2SF-14, N2SF-21): one tag each, and past {@link MAX_SETTLES} owing something one
- * tag folds the contiguous run (each next period starting at the previous one's end) with the most periods owing
- * something into a range (N2SF-11: `["period", <offer>, <first start>, <last end>, <sum>]`, first in the list); a
- * period owing nothing joins a run and is never in `rest`, `held` or `carried`. Nothing open is no error (P3F9-5): no
- * periods, nothing left, held or carried. Throws {@link SentError} for books that are not a wallet's, and
- * {@link SettlesError} for a due period that is not one of the issuer's ended periods, or due periods not of one offer,
- * ascending and not overlapping.
+ * tag folds the contiguous run with the most periods owing something into a range (N2SF-11: `["period", <offer>,
+ * <first start>, <last end>, <sum>]`, first in the list); a period owing nothing joins a run and is never in `rest`,
+ * `held` or `carried`. Nothing open is no error (P3F9-5): no periods, nothing left, held or carried. Throws
+ * {@link SentError} for books that are not a wallet's, and {@link SettlesError} for a due list that is not the
+ * ledger's: a start that is not one of the offer's ended periods, two offers, not strictly ascending.
  */
 export function planLnPeriods(
   due: readonly LnDue[],
@@ -1148,33 +1156,35 @@ export function planLnPeriods(
   minSendable: bigint | undefined,
   maxSendable: bigint | undefined,
 ): { periods: LnPeriod[]; rest: LnPeriod[]; held: LnPeriod[]; carried: LnPeriod[] } {
-  const order = walletOrder(sent);
-  const done = new Settled();
-  const blocked: Span[] = [];
-  for (const s of order) {
-    const v = judgeLnOne(s.zap, guest, l, done);
-    for (const p of [...v.periods, ...v.gifts]) blocked.push(lnSpan(p));
-  }
+  walletOrder(sent);
+  const named: Span[] = [];
   for (const s of sent) {
-    if (s.state !== "pending" || !s.zap.signer || s.zap.signer !== l.issuer()) continue;
+    if (s.state === "failed" || !s.zap.signer || s.zap.signer !== l.issuer()) continue;
     try {
       if (parsePayee(s.zap.tags) !== `ln:${guest}`) continue;
-      for (const p of parseLnPeriods(s.zap.tags, s.zap.amountMsat)) blocked.push(lnSpan(p));
+      for (const p of parseLnPeriods(s.zap.tags, s.zap.amountMsat)) named.push(lnSpan(p));
     } catch (e) {
       if (!(e instanceof SettlesError)) throw e;
     }
   }
-  const paid = paidOf(blocked);
+  const paid = paidOf(named);
   const open: LnPeriod[] = [];
   due.forEach((d, i) => {
-    const msat = d.start < d.end ? l.owed(d.offer, d.start, d.end) : undefined;
-    if (typeof msat !== "bigint" || msat < 0n) throw new SettlesError(`due period ${d.offer}:${d.start}..${d.end} is not one of the issuer's ended periods`);
-    if (i > 0 && (d.offer !== due[0]!.offer || d.start < due[i - 1]!.end)) throw new SettlesError("due periods not of one offer, ascending");
-    const p: LnPeriod = { offer: d.offer, start: d.start, end: d.end, msat };
+    const end = l.periodEnd(d.offer, d.start);
+    const msat = typeof end === "number" && end > d.start ? l.owed(d.offer, d.start, end) : undefined;
+    if (end === undefined || typeof msat !== "bigint" || msat < 0n) throw new SettlesError(`due period ${d.offer}:${d.start} is not one of the issuer's ended periods`);
+    if (i > 0 && (d.offer !== due[0]!.offer || !(d.start > due[i - 1]!.start))) throw new SettlesError("due periods not of one offer, ascending");
+    const p: LnPeriod = { offer: d.offer, start: d.start, end, msat };
     if (!paid.has(lnSpan(p))) open.push(p);
   });
   const { lo, hi } = zapBounds(minSendable, maxSendable);
-  const pb = planBounded(open, (p) => p.msat, (a, b) => b.start === a.end, lo, hi);
+  const next = (a: LnPeriod, b: LnPeriod): boolean => {
+    // b directly follows a, or every period between them folds (N2SF-27): one ledger call per pair of neighbours
+    if (b.start === a.end) return true;
+    if (b.start < a.end || paid.has({ offer: a.offer, pot: false, from: a.end, to: b.start - 1 })) return false;
+    return l.owed(a.offer, a.end, b.start) === 0n;
+  };
+  const pb = planBounded(open, (p) => p.msat, next, lo, hi);
   const periods: LnPeriod[] = [];
   if (pb.a >= 0) {
     let sum = 0n;

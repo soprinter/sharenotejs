@@ -10,7 +10,7 @@ import { KIND_PAY, parsePay, payTemplate } from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
 import { KIND_QUOTE, parseQuote, quoteTemplate } from "../src/snp06/index.js";
 import { KIND_REPORT, type Report, ReportItemSizeError, checkReport, parseReport, reportRumors } from "../src/snp08/index.js";
-import { type DueAt, NOW, SK, dueLedger, pk, sk, lnOwedBy } from "./helpers.js";
+import { type DueAt, NOW, SK, dueLedger, pk, sk, lnTable } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xb0000 + n).toString(16).padStart(64, "0");
@@ -168,8 +168,8 @@ describe("SNP-05 ln: guests: the plan takes end and msat from the ledger, drops 
   const periods = new Map<number, { end: number; msat: bigint }>();
   for (let k = 0; k < 24; k++) periods.set(k * 3600, { end: (k + 1) * 3600, msat: 5_000_000n });
   periods.set(3 * 3600, { end: 4 * 3600, msat: 0n }); // owes nothing: dropped, no error
-  const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: lnOwedBy((o, s) => (o === OF ? periods.get(s) : undefined)) };
-  const due: S.LnDue[] = Array.from({ length: 24 }, (_, k) => ({ offer: OF, start: k * 3600, end: (k + 1) * 3600 }));
+  const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, ...lnTable((o, s) => (o === OF ? periods.get(s) : undefined)) };
+  const due: S.LnDue[] = Array.from({ length: 24 }, (_, k) => ({ offer: OF, start: k * 3600 }));
 
   it("20 planned at 100 000 000, a period owing 0 neither planned nor left, the ledger's end and msat", () => {
     const p = S.planLnPeriods(due, [], "alice@ln.example", ln, undefined, 100_000_000n);
@@ -180,22 +180,22 @@ describe("SNP-05 ln: guests: the plan takes end and msat from the ledger, drops 
     expect(S.lnGuestPayout("alice@ln.example", p.periods).amountMsat).toBe(100_000_000n);
   });
 
-  it("attack: the caller's own msat is never read; bounds off the ledger's periods are refused (N2SF-17)", () => {
+  it("attack: the caller's own msat is never read; a start off the ledger's periods is refused (N2SF-17, N2SF-25)", () => {
     const forged = due.map((d) => ({ ...d, msat: 1n }));
     expect(S.planLnPeriods(forged, [], "alice@ln.example", ln, undefined, 100_000_000n).periods[0]).toEqual({ offer: OF, start: 0, end: 3600, msat: 5_000_000n });
-    expect(() => S.planLnPeriods(due.map((d) => ({ ...d, end: d.start + 1 })), [], "alice@ln.example", ln, undefined, 100_000_000n)).toThrow(S.SettlesError);
+    expect(() => S.planLnPeriods(due.map((d) => ({ ...d, start: d.start + 1 })), [], "alice@ln.example", ln, undefined, 100_000_000n)).toThrow(S.SettlesError);
   });
 
   it("a period past the cap on its own is held (N2SF-4); the others go", () => {
     const big = new Map(periods);
     big.set(0, { end: 3600, msat: 200_000_000n });
-    const l2 = { ...ln, owed: lnOwedBy((o, s) => (o === OF ? big.get(s) : undefined)) };
+    const l2 = { ...ln, ...lnTable((o, s) => (o === OF ? big.get(s) : undefined)) };
     const p = S.planLnPeriods(due, [], "alice@ln.example", l2, undefined, 100_000_000n);
     expect([p.periods.length, p.periods[0]!.start, p.rest.length, p.held.map((x) => x.start)]).toEqual([20, 3600, 2, [0]]);
   });
 
   it("two periods of 5·10^17 at MAX_ZAP_MSAT: one planned, one left", () => {
-    const l3: S.LnLedger = { ...ln, owed: lnOwedBy((o, s) => (o === OF && (s === 0 || s === 3600) ? { end: s + 3600, msat: 5n * 10n ** 17n } : undefined)) };
+    const l3: S.LnLedger = { ...ln, ...lnTable((o, s) => (o === OF && (s === 0 || s === 3600) ? { end: s + 3600, msat: 5n * 10n ** 17n } : undefined)) };
     const p = S.planLnPeriods(due.slice(0, 2), [], "alice@ln.example", l3, undefined, MAX);
     expect([p.periods.length, p.rest.length]).toEqual([1, 1]);
   });
@@ -205,9 +205,9 @@ describe("SNP-05 ln: guests: the plan takes end and msat from the ledger, drops 
       const p = S.planLnPeriods(due, [], "alice@ln.example", ln, undefined, m);
       expect([p.periods.length, p.rest.length, p.held.length]).toEqual([0, 0, 23]);
     }
-    expect(() => S.planLnPeriods([{ offer: OF, start: 5, end: 3600 }], [], "alice@ln.example", ln, undefined, MAX)).toThrow(S.SettlesError);
+    expect(() => S.planLnPeriods([{ offer: OF, start: 5 }], [], "alice@ln.example", ln, undefined, MAX)).toThrow(S.SettlesError);
     const neg: S.LnLedger = { ...ln, owed: () => -1n };
-    expect(() => S.planLnPeriods([{ offer: OF, start: 0, end: 3600 }], [], "alice@ln.example", neg, undefined, MAX)).toThrow(S.SettlesError);
+    expect(() => S.planLnPeriods([{ offer: OF, start: 0 }], [], "alice@ln.example", neg, undefined, MAX)).toThrow(S.SettlesError);
   });
 });
 

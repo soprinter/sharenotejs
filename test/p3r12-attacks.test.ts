@@ -182,7 +182,7 @@ describe("SNP-05 checkPayoutInvoice: the zap level of the judges, run before pay
 
   it("property: payoutRead fails exactly when judgePayouts / judgeLnPayouts refuse the zap at zap level on a ledger holding nothing", () => {
     const ledger: S.Ledger = { issuer: () => ISSUER, serverKey: () => true, payee: () => PAYEE, allFinal: () => true, receipt: () => undefined, owed: () => 0n };
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: () => undefined };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: () => undefined, periodEnd: () => undefined };
     const k = (...t: string[]): fc.Arbitrary<string[]> => fc.constant(t);
     const tag: fc.Arbitrary<string[]> = fc.oneof(
       k("payee", PAYEE),

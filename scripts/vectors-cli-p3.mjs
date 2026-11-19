@@ -156,6 +156,11 @@ function lnLedger(c) {
       }
       return undefined;
     },
+    // N2SF-25: the end of the ln_owed period starting at start
+    periodEnd: (offer, start) => {
+      const o = (c.ln_owed ?? []).find((o) => o.length === 4 && o[0] === offer && String(o[1]) === String(start));
+      return o ? harnessNumber("ln_owed end", o[2]) : undefined;
+    },
   };
 }
 
@@ -436,9 +441,9 @@ async function outcome(c, raw) {
     }
     case "plan_ln_periods": {
       const due = (c.ln_due ?? []).map((d) => {
-        // [offer, start, end] (P3R10-MON-02: the msat is the ledger's)
-        if (!Array.isArray(d) || d.length !== 3) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
-        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]), end: harnessNumber("ln_due end", d[2]) };
+        // [offer, start] (P3R10-MON-02, N2SF-25: the end and the msat are the ledger's)
+        if (!Array.isArray(d) || d.length !== 2) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
+        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]) };
       });
       const list = (xs) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
       const minSendable = sendable("min_sendable", c.min_sendable);
