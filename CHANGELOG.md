@@ -515,9 +515,24 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     sent, the order is not held.
   - Parity CLI: plans read `min_sendable` (absent: 1 msat) and an absent `max_sendable` (everything held) and print
     `held`; `payment_script` prints `{"refused": "ask", "kept"}` for a refused price; the Pay output has no `min`.
+- N2 SDK follow-up R2 fixes (parity with go-sharenote n2/sdk-followup b5a79f1 and snps 35118ae):
+  - SNP-05 (SNPS-0043/0044/0046; N2SF-10, N2SF-14), **breaking**: `planSettles` / `planLnPeriods` return a fourth
+    list, `carried`, and plan in one linear pass, at most two plans: all owed within the bound below `minSendable`
+    is carried (SNP-08 `below-min`); a plan below it is planned again, without a range, from the oldest period owing
+    `minSendable` alone, the periods before it held; with none, everything is held (SNP-08 `no-pay-address`).
+  - SNP-05 (SNPS-0045; N2SF-11, N2SF-15): an `ln:` period tag may name a range of consecutive periods (start of the
+    first, end of the last, their sum). `planLnPeriods` folds a run past 24 into one range (a period owing 0 joins a
+    run); `parseLnPeriods` refuses two tags sharing a second; `judgeLnPayouts` walks a range period by period through
+    `LnLedger.owed` and keeps paid time as spans (`already-paid` on any overlap).
+  - SNP-07 (SNPS-0042; N2SF-13, N2SF-16): `CallStamps.stamp(method, request, at)` — the `created_at` for
+    `authEvent`, one second past the last identical call (same method and bytes) when the clock has not moved on;
+    `SIGNED_MEMORY` (5 s).
+  - Parity CLI: `plan_settles` / `plan_ln_periods` print `carried`.
 
 ### Removed
 
+- N2 R2 (N2SF-10): the planner's restart loop (a plan per restart); `parseLnPeriods`' "start named twice" rule
+  (replaced by the overlap rule).
 - N2 R1 (SNPS-0038, N2SF-1): the Pay `min` tag (ignored when present), `Pay.min`, `minDue`, the `Due` of a Pay and
   the `min` failure reason; the parity CLI's `min_payments` and `min_due`.
 - N2: the cross-unit branch of `minDue` (a payment in another unit than msat); `planLnPeriods`' refusal of a due
