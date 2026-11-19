@@ -553,9 +553,23 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     longer has to list the periods owing nothing.
   - SNP-08 `below-min` docs (SNPS-0055; N2SF-26).
   - Parity CLI: `ln_due` entries `[offer, start]`; the `ln_owed` ledger answers `periodEnd`.
+- N2 SDK fix 2 (parity with go-sharenote n2/sdk-fix2 37e6164 and snps c36710e; N2SF-29, N2FX2-1…3):
+  - SNP-05 (SNPS-0057), **breaking** behaviour: `planSettles` never judges the issuer's own payments: every pot and
+    period a `settled` or `pending` issuer zap for the payee names stays out. A tag naming a receipt the ledger does
+    not hold keeps the zap's whole offer out (pot and every period) until the ledger holds it.
+  - SNP-05 (SNPS-0058), behaviour: the books read each `settles` / `period` tag on its own (`named`, `lnNamed`),
+    whatever the zap level (sum, count, `e`, a future tag); only the signer and the one `payee` tag are checked.
+  - SNP-05 (SNPS-0061), **breaking**: `planSettles` refuses a due list holding the pot beside periods
+    (`SettlesError`).
+  - SNP-05 (SNPS-0059, SNPS-0060): `LnLedger.owed` docs — a period has ended once no share accepted inside it can
+    still be recorded.
+  - Parity CLI: `sent[]` entries carry no `settled_at`. Attack tests `test/n2-fix2-attacks.test.ts`.
 
 ### Removed
 
+- N2 fix 2: `Sent.settledAt` and the wallet settlement order (N2FX2-2: no `sent` refusal for a settle time); the
+  settles books' judging of settled payments, the reopen rule and the already-paid gift (`gifts`, N2SF-29); the pot
+  test of the fold (`OwedDue.pot`).
 - N2 R4: the `ln:` gift list of the judge (`gifts`, N2SF-24); `LnDue.end` (N2SF-25); the "list every 0-owing period"
   due rule (N2SF-27).
 - N2 R3: `lnOwed` (the per-period walk of an `ln:` range, N2SF-17); `planBounded`'s total-below-the-least branch and

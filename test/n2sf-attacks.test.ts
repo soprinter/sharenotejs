@@ -129,7 +129,7 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
           paid.add(k);
         }
         const z = { ...S.payoutZap(PAYEE, OF, p.tags, ["wss://r.example"], 1), id: id(0xd000 + round), createdAt: 1, signer: ISSUER };
-        sent.push({ zap: z, paymentHash: hash(round), state: "settled", settledAt: round + 1 });
+        sent.push({ zap: z, paymentHash: hash(round), state: "settled" });
       }
       expect(done, `${lo}: no end`).toBe(true);
     }

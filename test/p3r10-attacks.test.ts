@@ -296,27 +296,25 @@ describe("SNP-05: a payout's one e tag names its offer (P3F10-5, P3F10R-3)", () 
     expect(() => S.parseLnPeriods([["e", OP], S.lnPeriodTag(p0)], 5n)).toThrow(S.PayoutOfferError);
   });
 
-  it("the issuer's books: a pending or settled zap without a valid e names nothing (P3F10R-3)", () => {
+  it("the issuer's books: its own pending or settled zap without a valid e still names its tags' periods (N2SF-29)", () => {
     const l = ledger();
     const due = [1, 2].map((p) => ({ receipt: id(p), period: p }));
     const plan = (sent: S.Sent[]) => S.planSettles(due, sent, l, undefined, S.MAX_ZAP_MSAT).tags.map(S.settlesTag);
     for (const e of [[], [["e", OF.toUpperCase()]], [["e", OF], ["e", OF]], [["e", OP]]]) {
       const z = payout(1, [single(1)], e);
-      expect(plan([{ zap: z, paymentHash: hash(1), state: "pending" }]), JSON.stringify(e)).toEqual([single(1), single(2)]);
-      expect(plan([{ zap: z, paymentHash: hash(1), state: "settled", settledAt: 3 }]), JSON.stringify(e)).toEqual([single(1), single(2)]);
+      expect(plan([{ zap: z, paymentHash: hash(1), state: "pending" }]), JSON.stringify(e)).toEqual([single(2)]);
+      expect(plan([{ zap: z, paymentHash: hash(1), state: "settled" }]), JSON.stringify(e)).toEqual([single(2)]);
+      expect(plan([{ zap: z, paymentHash: hash(1), state: "failed" }]), JSON.stringify(e)).toEqual([single(1), single(2)]);
     }
-    const z = payout(1, [single(1)]);
-    expect(plan([{ zap: z, paymentHash: hash(1), state: "pending" }])).toEqual([single(2)]);
-    expect(plan([{ zap: z, paymentHash: hash(1), state: "settled", settledAt: 3 }])).toEqual([single(2)]);
   });
 
-  it("planLnPeriods: a pending zap without its e names nothing", () => {
+  it("planLnPeriods: a pending zap without its e still names its period (N2SF-29)", () => {
     const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, ...lnTable((o, s) => (o === OF && s === 0 ? { end: 10, msat: 5n } : undefined)) };
     const p0 = { offer: OF, start: 0, end: 10, msat: 5n };
     const zap = (tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER, amountMsat: 5n, tags });
     const sent = (tags: string[][]): S.Sent[] => [{ zap: zap(tags), paymentHash: hash(1), state: "pending" }];
     expect(S.planLnPeriods([p0], sent(S.lnGuestPayout("g@ex.com", [p0]).tags), "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT).periods).toEqual([]);
-    expect(S.planLnPeriods([p0], sent([["payee", "ln:g@ex.com"], S.lnPeriodTag(p0)]), "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT).periods).toEqual([p0]);
+    expect(S.planLnPeriods([p0], sent([["payee", "ln:g@ex.com"], S.lnPeriodTag(p0)]), "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT).periods).toEqual([]);
   });
 });
 

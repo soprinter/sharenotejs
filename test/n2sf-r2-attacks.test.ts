@@ -52,7 +52,7 @@ const dueOf = (m: ReadonlyMap<number, readonly [number, bigint]>): S.LnDue[] => 
 let zapN = 0;
 const lnZap = (ps: readonly S.LnPeriod[]) => ({ ...S.lnGuestPayout(GUEST, ps), id: id(0xe000 + ++zapN), createdAt: 1, signer: ISSUER });
 const judgeLn = (l: S.LnLedger, ...zaps: ReturnType<typeof lnZap>[]) => S.judgeLnPayouts(zaps.map((z, i) => paidZap(z, i + 1)), GUEST, l);
-const sentOf = (z: ReturnType<typeof lnZap>, n: number, state: S.SentState, settledAt?: number): S.Sent => ({ zap: z, paymentHash: hash(n), state, settledAt });
+const sentOf = (z: ReturnType<typeof lnZap>, n: number, state: S.SentState): S.Sent => ({ zap: z, paymentHash: hash(n), state });
 
 describe("SNP-05 §Settling: one linear planner frame (SNPS-0043, SNPS-0044; N2SF-10, N2SF-14)", () => {
   it("N2SDKR2-ATT-02: past 24 the range pushes out an older period that fits alone; planned again without a range from it: 950 + five × 10", () => {
@@ -133,7 +133,7 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     expect(v!.refused).toEqual([{ index: 0, reason: "already-paid" }]);
     // the issuer's books: the single settled, the range failed — every other period still open
     const l = six();
-    const r = S.planLnPeriods(dueOf(hourly(6, () => 0n)), [sentOf(one, 1, "settled", 1)], GUEST, l, undefined, S.MAX_ZAP_MSAT);
+    const r = S.planLnPeriods(dueOf(hourly(6, () => 0n)), [sentOf(one, 1, "settled")], GUEST, l, undefined, S.MAX_ZAP_MSAT);
     expect(r.periods.map((p) => [p.start, p.end])).toEqual([[0, H], [H, 2 * H], [4 * H, 5 * H], [5 * H, 6 * H]]);
   });
 
@@ -160,7 +160,7 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     expect([v!.error, v!.refused]).toEqual([undefined, []]);
     expect(S.planLnPeriods(dueOf(m).slice(0, 24), [], GUEST, l, 1000n, S.MAX_ZAP_MSAT).carried.length).toBe(24);
     // the issuer's books: the range paid, nothing owed; a pending range keeps all of its periods out
-    const paid = sentOf(lnZap([{ offer: OF, start: 0, end: 40 * H, msat: 1200n }]), 1, "settled", 1);
+    const paid = sentOf(lnZap([{ offer: OF, start: 0, end: 40 * H, msat: 1200n }]), 1, "settled");
     const after = S.planLnPeriods(dueOf(m), [paid], GUEST, l, 1000n, S.MAX_ZAP_MSAT);
     expect([after.periods.length, after.rest.length, after.carried.length]).toEqual([0, 0, 0]);
     const pending = sentOf(lnZap([{ offer: OF, start: 0, end: 30 * H, msat: 900n }]), 2, "pending");
@@ -173,11 +173,11 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     const l = lnLedger(m);
     const P = (k: number, msat = 100n): S.LnPeriod => ({ offer: OF, start: k * H, end: (k + 1) * H, msat });
     const sent = [
-      sentOf(lnZap([P(0), P(1)]), 1, "settled", 1),
-      sentOf(lnZap([P(2, 99n)]), 2, "settled", 2), // settled: 2 out, whatever its amount (N2SF-24)
+      sentOf(lnZap([P(0), P(1)]), 1, "settled"),
+      sentOf(lnZap([P(2, 99n)]), 2, "settled"), // settled: 2 out, whatever its amount (N2SF-24)
       sentOf(lnZap([P(3)]), 3, "failed"), // failed: 3 open
       sentOf(lnZap([P(4)]), 4, "pending"), // pending: 4 out
-      sentOf(lnZap([P(0)]), 5, "settled", 3), // already paid by the first
+      sentOf(lnZap([P(0)]), 5, "settled"), // already paid by the first
     ];
     const p = S.planLnPeriods(dueOf(m), sent, GUEST, l, undefined, S.MAX_ZAP_MSAT);
     expect(p.periods).toEqual([{ offer: OF, start: 5 * H, end: 30 * H, msat: 2500n }, P(3)]);

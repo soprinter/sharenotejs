@@ -285,7 +285,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   const due = (...ps: number[]): S.Due[] => ps.map((p) => ({ receipt: id(p), period: p }));
   const single = (p: number, m = "10") => ["settles", id(p), m];
   const req = (n: number, tags: string[][]): S.PayoutZap => ({ id: id(1000 + n), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER, amountMsat: tags.reduce((s, t) => s + BigInt(t[2]!), 0n), tags: [["payee", PAYEE], ["e", OF], ...tags] });
-  const sent = (z: S.PayoutZap, n: number, state: S.SentState, settledAt?: number | bigint): S.Sent => ({ zap: z, paymentHash: hash(n), state, ...(settledAt === undefined ? {} : { settledAt }) });
+  const sent = (z: S.PayoutZap, n: number, state: S.SentState): S.Sent => ({ zap: z, paymentHash: hash(n), state });
   const plan = (d: readonly S.Due[], s: S.Sent[] = [], l = ledger) => {
     try {
       const p = S.planSettles(d, s, l, undefined, S.MAX_ZAP_MSAT);
@@ -306,7 +306,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   it("nothing owed: no tags, nothing left, never an error — a period owing 0, everything paid, everything pending", () => {
     expect(plan(due(3))).toEqual({ tags: [], rest: [] });
     expect(plan([])).toEqual({ tags: [], rest: [] });
-    expect(plan(due(1), [sent(req(1, [single(1)]), 1, "settled", 5)])).toEqual({ tags: [], rest: [] });
+    expect(plan(due(1), [sent(req(1, [single(1)]), 1, "settled")])).toEqual({ tags: [], rest: [] });
     expect(plan(due(1, 2), [sent(req(1, [single(1), single(2)]), 1, "pending")])).toEqual({ tags: [], rest: [] });
   });
 
@@ -317,13 +317,12 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     expect(plan(due(1), [], { ...ledger, owed: () => undefined as never })).toBe("settles");
     expect(plan(due(1), [], { ...ledger, owed: () => 10 as never })).toBe("settles"); // a number, not a bigint
     expect(plan([{ receipt: id(500), period: 0 }], [], { ...ledger, owed: () => 0n })).toBe("settles");
-    expect(plan(due(1), [sent(req(1, [single(1)]), 1, "settled")])).toBe("sent"); // settled without a time
   });
 
   it("SentError is not a SettlesError (P3R9-UX-L03): a caller catching refused plans never swallows corrupt books", () => {
     const e = (() => {
       try {
-        S.planSettles(due(1), [sent(req(1, [single(1)]), 1, "settled", 1), sent(req(2, [single(1)]), 1, "failed")], ledger, undefined, S.MAX_ZAP_MSAT);
+        S.planSettles(due(1), [sent(req(1, [single(1)]), 1, "settled"), sent(req(2, [single(1)]), 1, "failed")], ledger, undefined, S.MAX_ZAP_MSAT);
       } catch (x) {
         return x;
       }
@@ -334,27 +333,24 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     expect((e as Error).message.startsWith("snp05: sent payments:")).toBe(true);
   });
 
-  it("settledAt: required for a settled payment, 0 a real time ordered first (MON-02, AUD-03)", () => {
+  it("no settle time (N2FX2-2): settled and pending block alike, whatever the list order", () => {
     const a = req(1, [single(1)]);
-    const b = req(2, [single(1), single(2)]); // its first tag already-paid after a
-    for (const at of [undefined, null]) expect(plan(due(1, 2, 4), [{ zap: a, paymentHash: hash(1), state: "settled", settledAt: at as never }]), String(at)).toBe("sent");
-    // a at 0, b at 1: a settles 1, b's good tag 2 — only 4 left; whatever the list order
-    for (const s of [[sent(a, 1, "settled", 0), sent(b, 2, "settled", 1)], [sent(b, 2, "settled", 1), sent(a, 1, "settled", 0)]]) expect(plan(due(1, 2, 4), s)).toEqual({ tags: [single(4)], rest: [] });
+    const b = req(2, [single(1), single(2)]);
+    for (const s of [[sent(a, 1, "settled"), sent(b, 2, "settled")], [sent(b, 2, "settled"), sent(a, 1, "settled")]]) expect(plan(due(1, 2, 4), s)).toEqual({ tags: [single(4)], rest: [] });
     // pending and failed need no time
     expect(plan(due(1, 2, 4), [sent(a, 1, "pending"), sent(b, 2, "failed")])).toEqual({ tags: [single(2), single(4)], rest: [] });
   });
 
-  it("gifts only at the owed msat (P3R9-COR-03): an already-paid tag at another msat reopens its periods; at the right msat keeps them out", () => {
+  it("own payments never judged (N2SF-29): a tag a judge refuses (short, already-paid) still keeps its periods out — never paid twice", () => {
     const first = req(1, [single(1)]);
-    // a retry over period 1 at 7 msat: already-paid, but no gift — nothing reopens for 1 (paid by first); period 2 named short
+    // a retry over period 1 at 7 msat beside period 2 named short: both stay out
     const short = req(2, [single(1, "7"), single(2, "3")]);
-    expect(plan(due(1, 2, 4), [sent(first, 1, "settled", 1), sent(short, 2, "settled", 2)])).toEqual({ tags: [single(2), single(4)], rest: [] });
-    // a range over 1..2 at the owed 20 msat after 1 is paid: a gift, 2 stays out
+    expect(plan(due(1, 2, 4), [sent(first, 1, "settled"), sent(short, 2, "settled")])).toEqual({ tags: [single(4)], rest: [] });
+    // a range over 1..2 after 1 is paid, at the owed 20 msat or short at 15: 2 stays out either way
     const giftRange = req(3, [["settles", id(1), "20", id(2)]]);
-    expect(plan(due(1, 2, 4), [sent(first, 1, "settled", 1), sent(giftRange, 3, "settled", 2)])).toEqual({ tags: [single(4)], rest: [] });
-    // the same range at 15 msat: already-paid, no gift — 2 is owed again
+    expect(plan(due(1, 2, 4), [sent(first, 1, "settled"), sent(giftRange, 3, "settled")])).toEqual({ tags: [single(4)], rest: [] });
     const shortRange = req(4, [["settles", id(1), "15", id(2)]]);
-    expect(plan(due(1, 2, 4), [sent(first, 1, "settled", 1), sent(shortRange, 4, "settled", 2)])).toEqual({ tags: [single(2), single(4)], rest: [] });
+    expect(plan(due(1, 2, 4), [sent(first, 1, "settled"), sent(shortRange, 4, "settled")])).toEqual({ tags: [single(4)], rest: [] });
     // the readers agree: the short range is refused already-paid and settles nothing
     const vs = S.judgePayouts(
       [first, shortRange].map((z, i) => ({ zap: z, paymentHash: hash(i), receiptId: id(900 + i), receiptPubkey: LNURL_SERVER, receiptCreatedAt: i + 1 })),
@@ -366,7 +362,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   it("a pay call that errored or timed out stays pending, its periods out until the wallet shows it (P3F9-3); one settled after the timeout is never paid twice", () => {
     const z = req(1, [single(1), single(2)]);
     expect(plan(due(1, 2, 4), [sent(z, 1, "pending")])).toEqual({ tags: [single(4)], rest: [] });
-    expect(plan(due(1, 2, 4), [sent(z, 1, "settled", 99)])).toEqual({ tags: [single(4)], rest: [] }); // settled after the timeout
+    expect(plan(due(1, 2, 4), [sent(z, 1, "settled")])).toEqual({ tags: [single(4)], rest: [] }); // settled after the timeout
     expect(plan(due(1, 2, 4), [sent(z, 1, "failed")])).toEqual({ tags: [single(1), single(2), single(4)], rest: [] }); // final: the wallet saw it fail
   });
 
@@ -376,16 +372,16 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     const p0 = { offer: OFFER, start: 0, end: 10, msat: 5n };
     expect(S.planLnPeriods([], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     const z = { ...S.lnGuestPayout("g@ex.com", [p0]), id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
-    expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
+    expect(S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     expect(() => S.planLnPeriods([{ offer: OFFER, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
-    expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
+    expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled"), sent(z, 1, "failed")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError); // a hash twice
   });
 
   it("scale (P3F9-7, P3R9-LAT-01): 20 000 settled payments plan in well under 2 s, linear in the history", () => {
     const H = 20_000;
     const big: S.Ledger = { ...ledger, receipt: (r) => ({ offer: OF, pot: false, period: parseInt(r, 16), final: true }), owed: (s) => BigInt(s.to - s.from + 1) * 10n };
     const sentAll: S.Sent[] = [];
-    for (let i = 1; i <= H; i++) sentAll.push(sent(req(i, [single(i)]), i, "settled", i));
+    for (let i = 1; i <= H; i++) sentAll.push(sent(req(i, [single(i)]), i, "settled"));
     const t0 = performance.now();
     const r = S.planSettles(due(H + 1), sentAll, big, undefined, S.MAX_ZAP_MSAT);
     expect(performance.now() - t0).toBeLessThan(2000); // cold, as a caller meets it

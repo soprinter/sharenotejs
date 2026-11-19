@@ -108,7 +108,7 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
         paid.add(k);
       }
       const z = { ...S.payoutZap(PAYEE, OF, p.tags, ["wss://r.example"], 1), id: id(0xc000 + round), createdAt: 1, signer: ISSUER };
-      sent.push({ zap: z, paymentHash: hash(round), state: "settled", settledAt: round + 1 });
+      sent.push({ zap: z, paymentHash: hash(round), state: "settled" });
     }
     throw new Error("no end");
   });

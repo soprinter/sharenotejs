@@ -29,7 +29,7 @@ const P = (k: number, n: number, msat: bigint): S.LnPeriod => ({ offer: OF, star
 let zapN = 0;
 const lnZap = (ps: readonly S.LnPeriod[], guest = GUEST, signer = ISSUER) => ({ ...S.lnGuestPayout(guest, ps), id: id(0xd000 + ++zapN), createdAt: 1, signer });
 const judgeLn = (l: S.LnLedger, z: ReturnType<typeof lnZap>) => S.judgeLnPayouts([paidZap(z, 1)], GUEST, l)[0]!;
-const sentOf = (z: S.PayoutZap, n: number, state: S.SentState): S.Sent => ({ zap: z, paymentHash: hash(n), state, settledAt: state === "settled" ? n : undefined });
+const sentOf = (z: S.PayoutZap, n: number, state: S.SentState): S.Sent => ({ zap: z, paymentHash: hash(n), state });
 const plan = (due: readonly S.LnDue[], sent: readonly S.Sent[], l: S.LnLedger, lo?: bigint, hi: bigint = S.MAX_ZAP_MSAT, guest = GUEST) =>
   S.planLnPeriods(due, sent, guest, l, lo, hi);
 const NOTHING = { periods: [], rest: [], held: [], carried: [] };

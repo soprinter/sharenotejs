@@ -288,7 +288,7 @@ describe("snp05 settles (snp05.json)", () => {
   const zapOf = (z: Zap): S.PayoutZap => ({ id: z.id, createdAt: z.created_at, signer: z.signer, payee: z.p, amountMsat: BigInt(z.amount), tags: z.tags });
   // the issuer's own wallet payments (P3F8-1)
   const sentOf = (c: Case): S.Sent[] =>
-    (c.sent ?? []).map((s: Zap & { payment_hash: string; state: S.SentState; settled_at: number }) => ({ zap: zapOf(s), paymentHash: s.payment_hash, state: s.state, settledAt: s.settled_at }));
+    (c.sent ?? []).map((s: Zap & { payment_hash: string; state: S.SentState }) => ({ zap: zapOf(s), paymentHash: s.payment_hash, state: s.state }));
   // each payment with its zap receipt, which places it in the judging order (P3F7-4) and counts it (P3F8-2)
   const zapsOf = (c: Case): S.PaidZap[] =>
     c.zaps.map((z: Zap & { payment_hash: string; receipt_id: string; receipt_pubkey: string; receipt_created_at: number }) => ({

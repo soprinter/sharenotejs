@@ -30,7 +30,7 @@ const tableLedger = (periods: ReadonlyMap<number, readonly [number, bigint]>): S
 let zapN = 0;
 const lnZap = (...ps: S.LnPeriod[]) => ({ ...S.lnGuestPayout(GUEST, ps), id: id(0xf000 + ++zapN), createdAt: 1, signer: ISSUER });
 const judgeLn = (l: S.LnLedger, ...zaps: ReturnType<typeof lnZap>[]) => S.judgeLnPayouts(zaps.map((z, i) => paidZap(z, i + 1)), GUEST, l).at(-1)!;
-const settled = (z: ReturnType<typeof lnZap>, n: number): S.Sent => ({ zap: z, paymentHash: hash(n), state: "settled", settledAt: n });
+const settled = (z: ReturnType<typeof lnZap>, n: number): S.Sent => ({ zap: z, paymentHash: hash(n), state: "settled" });
 
 /** Periods 0… owing `msats[k]`, final parts id(k + 1), as an issuer's ledger. */
 function owing(msats: readonly bigint[]): { due: DueAt[]; l: S.Ledger } {

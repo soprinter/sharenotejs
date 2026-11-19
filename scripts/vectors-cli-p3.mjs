@@ -116,7 +116,7 @@ function payoutZaps(c) {
 const payoutZap = (z) => ({ id: z.id ?? "", createdAt: z.created_at ?? 0, signer: z.signer ?? "", payee: z.p ?? "", amountMsat: big(z.amount), tags: z.tags ?? [] });
 
 /** A plan case's sent payments (P3F8-1): the issuer's own wallet's. */
-const sentOf = (c) => (c.sent ?? []).map((s) => ({ zap: payoutZap(s), paymentHash: s.payment_hash ?? "", state: s.state ?? "", settledAt: s.settled_at ?? 0 }));
+const sentOf = (c) => (c.sent ?? []).map((s) => ({ zap: payoutZap(s), paymentHash: s.payment_hash ?? "", state: s.state ?? "" }));
 
 /** The case's server_keys (P3F9-1): the nostrPubkeys of the LNURL-pay servers the payee's payouts are paid at. */
 const serverKeyOf = (c) => (k) => (c.server_keys ?? []).includes(k);
