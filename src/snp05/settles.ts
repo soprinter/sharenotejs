@@ -48,8 +48,8 @@ export function parseSettles(tags: readonly Tag[], amount: bigint): Settles[] {
   const named = new Set<string>();
   for (const t of tags) {
     if (t[0] !== "settles") continue;
-    if (t.length < 3 || !isLowerHexOf(t[1]!, 32) || !isDecimal(t[2]!) || (t.length > 3 && !isLowerHexOf(t[3]!, 32))) throw new SettlesError(`${JSON.stringify(t)} not in form`);
-    const s: Settles = { first: t[1]!, msat: BigInt(t[2]!), ...(t.length > 3 ? { last: t[3]! } : {}) };
+    const s = readSettles(t);
+    if (!s) throw new SettlesError(`${JSON.stringify(t)} not in form`);
     if (s.last) ranges++;
     for (const id of [s.first, s.last]) {
       if (id === undefined) continue;
@@ -63,6 +63,16 @@ export function parseSettles(tags: readonly Tag[], amount: bigint): Settles[] {
   if (ranges > 1) throw new SettlesError(`${ranges} range tags, at most 1`);
   if (sum !== amount) throw new SettlesError(`settles add up to ${sum} msat, the zap's amount is ${amount}`);
   return out;
+}
+
+/**
+ * One `settles` tag in form: `["settles", <receipt id>, <msat>]` or `["settles", <first id>, <msat>, <last id>]`,
+ * 64-hex ids and a decimal msat (a 4th element always makes a range; elements after it are ignored); undefined when
+ * not. {@link parseSettles} and the issuer's books (`named`) read a tag alike (N2SF-32).
+ */
+function readSettles(t: Tag): Settles | undefined {
+  if (t.length < 3 || t[0] !== "settles" || !isLowerHexOf(t[1]!, 32) || !isDecimal(t[2]!) || (t.length > 3 && !isLowerHexOf(t[3]!, 32))) return undefined;
+  return { first: t[1]!, msat: BigInt(t[2]!), ...(t.length > 3 ? { last: t[3]! } : {}) };
 }
 
 /**
@@ -737,6 +747,19 @@ export function lnPeriodTag(p: LnPeriod): Tag {
 }
 
 /**
+ * One `period` tag in form: `["period", <offer id>, <start>, <end>, <msat>]`, a 64-hex offer, start < end numbers of
+ * at most 2^53 − 1, msat a positive decimal; undefined when not. {@link parseLnPeriods} and the issuer's books
+ * (`lnNamed`) read a tag alike (N2SF-32).
+ */
+function readLnPeriod(t: Tag): LnPeriod | undefined {
+  if (t.length < 5 || t[0] !== "period" || !isLowerHexOf(t[1]!, 32) || !isDecimal(t[4]!) || t[4] === "0") return undefined;
+  const start = parseNumber(t[2]);
+  const end = parseNumber(t[3]);
+  if (start === undefined || end === undefined || start >= end) return undefined;
+  return { offer: t[1]!, start, end, msat: BigInt(t[4]!) };
+}
+
+/**
  * An `ln:` guest payout's `period` tags: each `["period", <offer id>, <start>, <end>, <msat>]`, a 64-hex offer, start <
  * end numbers of at most 2^53 − 1, msat a positive decimal; 1 to {@link MAX_SETTLES} of them, all of one offer (P3F5-5,
  * as `settles` tags name receipts of one offer), no two overlapping in time (N2SF-11: a tag may name a range of
@@ -751,14 +774,11 @@ export function parseLnPeriods(tags: readonly Tag[], amount: bigint): LnPeriod[]
     if (t.length === 0) continue;
     if (t[0] === "settles") throw new SettlesError("an ln: payout carries no settles tag");
     if (t[0] !== "period") continue;
-    if (t.length < 5 || !isLowerHexOf(t[1]!, 32) || !isDecimal(t[4]!) || t[4] === "0") throw new SettlesError(`${JSON.stringify(t)} not in form`);
-    const start = parseNumber(t[2]);
-    const end = parseNumber(t[3]);
-    if (start === undefined || end === undefined || start >= end) throw new SettlesError(`${JSON.stringify(t)} not in form`);
-    if (out.length > 0 && t[1] !== out[0]!.offer) throw new SettlesError("period tags of two offers (an ln: payout names one offer, P3F5-5)");
-    const msat = BigInt(t[4]!);
-    sum += msat;
-    out.push({ offer: t[1]!, start, end, msat });
+    const p = readLnPeriod(t);
+    if (!p) throw new SettlesError(`${JSON.stringify(t)} not in form`);
+    if (out.length > 0 && p.offer !== out[0]!.offer) throw new SettlesError("period tags of two offers (an ln: payout names one offer, P3F5-5)");
+    sum += p.msat;
+    out.push(p);
   }
   if (out.length === 0 || out.length > MAX_SETTLES) throw new SettlesError(`${out.length} period tags, want 1 to ${MAX_SETTLES}`);
   if (amount <= 0n || sum !== amount) throw new SettlesError(`periods add up to ${sum} msat, the zap's amount is ${amount}`);
@@ -934,6 +954,41 @@ function checkSent(sent: readonly Sent[]): void {
   });
 }
 
+/**
+ * A plan refused because the issuer's books cannot read one of its own payments (SNP-05 §Settling, N2SF-32; Go
+ * `*BooksBehindError`): a settled or pending payout zap it signed for the payee names a receipt its ledger does not hold
+ * (a replica or a restore behind its own receipts), or the msat of the tags its books read does not add up to the
+ * zap's amount (a tag of a later version, such as `settles2`, or one not in form). Planning then could pay a period that
+ * payment paid, so nothing is planned for the payee until the ledger holds the receipt or the SDK reads that zap; the
+ * caller alerts its operator. `receipts` are the receipt ids the ledger lacks, `payments` the payment hashes read
+ * short; each ascending, each once. A sibling of {@link SentError} and {@link SettlesError}, never a kind of either.
+ */
+export class BooksBehindError extends Error {
+  readonly receipts: string[];
+  readonly payments: string[];
+  constructor(receipts: readonly string[], payments: readonly string[]) {
+    super(`snp05: books behind: receipts the ledger lacks [${receipts.join(" ")}], payments read short [${payments.join(" ")}]`);
+    this.name = "BooksBehindError";
+    this.receipts = [...receipts];
+    this.payments = [...payments];
+  }
+}
+
+/** What the issuer's books cannot read, collected over all its payments before refusing. */
+class Behind {
+  readonly receipts = new Set<string>();
+  readonly payments = new Set<string>();
+  /** Throws the {@link BooksBehindError} of what was collected, if anything. */
+  check(): void {
+    if (this.receipts.size + this.payments.size === 0) return;
+    const sorted = (xs: Set<string>): string[] => [...xs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    throw new BooksBehindError(sorted(this.receipts), sorted(this.payments));
+  }
+}
+
+/** Whether the zap's amount is present and equals `sum`. */
+const addsUp = (z: PayoutZap, sum: bigint): boolean => typeof z.amountMsat === "bigint" && z.amountMsat === sum;
+
 /** Whether `z` is a zap request the issuer signed for `payee` (its one `payee` tag). */
 function issuersOwn(z: PayoutZap, issuer: string, payee: string): boolean {
   if (!z.signer || z.signer !== issuer) return false;
@@ -949,54 +1004,54 @@ function issuersOwn(z: PayoutZap, issuer: string, payee: string): boolean {
 const refSpan = (r: ReceiptRef): Span => (r.pot ? { offer: r.offer, pot: true, from: 0, to: 0 } : { offer: r.offer, pot: false, from: r.period, to: r.period });
 
 /**
- * Every span an issuer's payout zap to the ledger's payee names, for its books (SNP-05 §Settling, N2SF-29): each
- * `settles` tag on its own, whatever the rest of the zap (its sum, its count, its `e` tag) — a single tag its
- * receipt's pot or period, a range its periods from one end's to the other's (ends of another shape: each end
- * alone). A tag naming a receipt the ledger does not hold (a ledger behind the issuer's own receipts) names the whole
- * of every offer the zap names — each `e` tag's, each held receipt's —, pot and periods, until the ledger holds it.
+ * Every span the issuer's own payment `s` to the ledger's payee names, for its books (SNP-05 §Settling, N2SF-29): each
+ * `settles` tag in form (`readSettles`) on its own, whatever the rest of the zap (its count, its `e` tag) — a single
+ * tag its receipt's pot or period, a range its periods from one end's to the other's (ends of another shape: each end
+ * alone). What the books cannot read goes to `b` (N2SF-32): a receipt id the ledger does not hold (both ends of a
+ * range are looked up), and the payment when its tags in form do not add up to its zap's amount.
  */
-function named(z: PayoutZap, l: Ledger): Span[] {
+function named(s: Sent, l: Ledger, b: Behind): Span[] {
+  const z = s.zap;
   if (!issuersOwn(z, l.issuer(), l.payee())) return [];
   const out: Span[] = [];
-  const offers = new Set<string>();
-  let behind = false;
+  let sum = 0n;
+  const held = (id: string): ReceiptRef | undefined => {
+    const r = l.receipt(id);
+    if (!r) b.receipts.add(id);
+    return r;
+  };
   for (const t of z.tags) {
-    if (t.length < 2 || t[0] !== "settles" || !isLowerHexOf(t[1]!, 32)) {
-      if (t.length > 1 && t[0] === "e" && isLowerHexOf(t[1]!, 32)) offers.add(t[1]!);
-      continue;
-    }
-    const f = l.receipt(t[1]!);
-    const isRange = t.length > 3 && isLowerHexOf(t[3]!, 32);
-    const la = isRange ? l.receipt(t[3]!) : undefined;
-    behind ||= !f || (isRange && !la);
+    const st = readSettles(t);
+    if (!st) continue;
+    sum += st.msat;
+    const f = held(st.first);
+    const la = st.last !== undefined ? held(st.last) : undefined;
     if (f && la && !f.pot && !la.pot && f.offer === la.offer) {
-      offers.add(f.offer);
       out.push({ offer: f.offer, pot: false, from: Math.min(f.period, la.period), to: Math.max(f.period, la.period) });
       continue;
     }
-    for (const r of [f, la]) {
-      if (!r) continue;
-      offers.add(r.offer);
-      out.push(refSpan(r));
-    }
+    for (const r of [f, la]) if (r) out.push(refSpan(r));
   }
-  if (behind) for (const o of offers) out.push({ offer: o, pot: true, from: 0, to: 0 }, { offer: o, pot: false, from: 0, to: Infinity });
+  if (!addsUp(z, sum)) b.payments.add(s.paymentHash);
   return out;
 }
 
 /**
- * Every span the `period` tags of an issuer's `ln:` payout zap name, for its books (SNP-05 §Settling, N2SF-29): each
- * tag on its own — `<offer id>` 64 lowercase hex, `<start>` below `<end>`, both numbers —, whatever the rest of its zap
- * (its msat, its sum, its count, its `e` tag, a tag of another name beside it).
+ * Every span the `period` tags of the issuer's own `ln:` payment `s` name, for its books (SNP-05 §Settling,
+ * N2SF-29): each tag in form (`readLnPeriod`, msat included) on its own, whatever the rest of its zap (its count, its
+ * `e` tag). When the tags in form do not add up to the zap's amount (a tag of a later version, or one not in form) the
+ * payment goes to `b` (N2SF-32).
  */
-function lnNamed(tags: readonly Tag[]): Span[] {
+function lnNamed(s: Sent, b: Behind): Span[] {
   const out: Span[] = [];
-  for (const t of tags) {
-    if (t.length < 4 || t[0] !== "period" || !isLowerHexOf(t[1]!, 32)) continue;
-    const start = parseNumber(t[2]);
-    const end = parseNumber(t[3]);
-    if (start !== undefined && end !== undefined && start < end) out.push({ offer: t[1]!, pot: false, from: start, to: end - 1 });
+  let sum = 0n;
+  for (const t of s.zap.tags) {
+    const p = readLnPeriod(t);
+    if (!p) continue;
+    sum += p.msat;
+    out.push(lnSpan(p));
   }
+  if (!addsUp(s.zap, sum)) b.payments.add(s.paymentHash);
   return out;
 }
 
@@ -1037,9 +1092,10 @@ function paidOf(spans: readonly Span[]): Settled {
  * payment to the payee its own wallet made — the issuer's books are its own wallet, never zap receipts. The issuer never
  * judges its own payments (N2SF-29, as N2SF-24 for `ln:`): every period and pot named by a zap request it signed for
  * the payee whose payment the wallet does not show failed — settled or pending — is left out of `due`, each `settles`
- * tag on its own whatever the rest of its zap (a ledger behind its own receipts keeps the zap's whole offers out), so a
- * ledger that answers otherwise later never makes it pay one period twice, and a retry never folds a period that may
- * be paid into a range. A failed payment names nothing.
+ * tag in form on its own whatever the rest of its zap, so a ledger that answers otherwise later never makes it pay one
+ * period twice, and a retry never folds a period that may be paid into a range. A failed payment names nothing. Books
+ * it cannot read refuse the plan ({@link BooksBehindError}, N2SF-32): such a payment names a receipt the ledger does
+ * not hold, or its tags in form do not add up to its zap's amount.
  *
  * Then, of the open periods: with at most
  * {@link MAX_SETTLES} owed something, one tag each; past that one range folds the contiguous run with the most periods
@@ -1054,8 +1110,8 @@ function paidOf(spans: readonly Span[]): Settled {
  * without a range from the oldest period owing at least `minSendable` on its own; every other period owing something —
  * each below `minSendable` — is carried (SNP-08 `below-min`). Only a period over the most, or every period at a server
  * taking no zap, is held. A period owing nothing (0 msat) is only ever named inside the range and never in `rest`, `held` or `carried`. Nothing
- * open owed something is no error (P3F9-5): no tags, nothing left, held or carried — a paid-up payee. A throw is always the caller's input: {@link SentError} for books that are not a wallet's,
- * and {@link SettlesError} for a due list that is not the ledger's — a due receipt that is not a held pot receipt or
+ * open owed something is no error (P3F9-5): no tags, nothing left, held or carried — a paid-up payee. A throw is always the caller's input, in this order: {@link SentError} for books that are not a
+ * wallet's, {@link BooksBehindError} for books its ledger cannot read, and {@link SettlesError} for a due list that is not the ledger's — a due receipt that is not a held pot receipt or
  * final part of its period, a pot beside other receipts, due receipts of two offers, periods not ascending, a ledger amount below 0, or a pot owing
  * no msat (P3F9P-9).
  */
@@ -1068,7 +1124,9 @@ export function planSettles(
 ): { tags: Settles[]; rest: Due[]; held: Due[]; carried: Due[] } {
   checkSent(sent);
   const blocked: Span[] = [];
-  for (const s of sent) if (s.state !== "failed") blocked.push(...named(s.zap, l));
+  const b = new Behind();
+  for (const s of sent) if (s.state !== "failed") blocked.push(...named(s, l, b));
+  b.check();
   const paid = paidOf(blocked);
   const open: OwedDue[] = [];
   let offer = "";
@@ -1126,15 +1184,17 @@ export interface LnDue {
  * every period; a period owing nothing may also be listed. `sent` is every payout payment to the guest its own wallet
  * made. The issuer never re-judges its own payments against its ledger (N2SF-24): every period named by a zap request
  * it signed for the guest whose payment the wallet does not show failed — settled or pending —, each `period` tag on
- * its own whatever the rest of its zap (N2SF-29), is left out of `due`, whatever a judge would answer for that tag now. An ended period's pay is fixed
+ * its own whatever the rest of its zap (N2SF-29), is left out of `due`, whatever a judge would answer for that tag now;
+ * a payment whose tags in form do not add up to its zap's amount refuses the plan ({@link BooksBehindError}, N2SF-32). An ended period's pay is fixed
  * (SNP-04 §Lightning-address guests), so the issuer's own good tag stays good; a ledger that later changes an ended
  * period's pay or un-ends a period (a replica or a restore behind the clock) can never make the issuer
  * pay one period twice. A failed payment names nothing. The open periods are planned as {@link planSettles} plans them
  * ({@link planBounded}, N2SF-10, N2SF-14, N2SF-21): one tag each, and past {@link MAX_SETTLES} owing something one
  * tag folds the contiguous run with the most periods owing something into a range (N2SF-11: `["period", <offer>,
  * <first start>, <last end>, <sum>]`, first in the list); a period owing nothing joins a run and is never in `rest`,
- * `held` or `carried`. Nothing open is no error (P3F9-5): no periods, nothing left, held or carried. Throws
- * {@link SentError} for books that are not a wallet's, and {@link SettlesError} for a due list that is not the
+ * `held` or `carried`. Nothing open is no error (P3F9-5): no periods, nothing left, held or carried. Throws, in this
+ * order, {@link SentError} for books that are not a wallet's, {@link BooksBehindError} for books it cannot read, and
+ * {@link SettlesError} for a due list that is not the
  * ledger's: a start that is not one of the offer's ended periods, two offers, not strictly ascending.
  */
 export function planLnPeriods(
@@ -1147,7 +1207,9 @@ export function planLnPeriods(
 ): { periods: LnPeriod[]; rest: LnPeriod[]; held: LnPeriod[]; carried: LnPeriod[] } {
   checkSent(sent);
   const named: Span[] = [];
-  for (const s of sent) if (s.state !== "failed" && issuersOwn(s.zap, l.issuer(), `ln:${guest}`)) named.push(...lnNamed(s.zap.tags));
+  const b = new Behind();
+  for (const s of sent) if (s.state !== "failed" && issuersOwn(s.zap, l.issuer(), `ln:${guest}`)) named.push(...lnNamed(s, b));
+  b.check();
   const paid = paidOf(named);
   const open: LnPeriod[] = [];
   due.forEach((d, i) => {

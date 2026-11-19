@@ -172,11 +172,14 @@ function harnessNumber(name, v) {
 }
 
 /**
- * A planner's refusal of its input (P3F9-5): {"error": "sent"} for books that are not a wallet's, {"error": "settles"}
- * for a due list that is not the ledger's. Nothing owed is no error.
+ * A planner's refusal of its input (P3F9-5): {"error": "sent"} for books that are not a wallet's, {"error":
+ * "books-behind", "receipts": [...], "payments": [...]} for books the ledger cannot read (N2SF-32: the receipt ids it
+ * lacks and the payment hashes read short, each ascending), {"error": "settles"} for a due list that is not the
+ * ledger's. Nothing owed is no error.
  */
 function planError(e) {
   if (e instanceof snp05.SentError) return { error: "sent" };
+  if (e instanceof snp05.BooksBehindError) return { error: "books-behind", receipts: e.receipts, payments: e.payments };
   if (e instanceof snp05.SettlesError) return { error: "settles" };
   throw e;
 }

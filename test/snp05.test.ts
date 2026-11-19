@@ -300,9 +300,10 @@ describe("snp05 settles (snp05.json)", () => {
     }));
   const receiptOf = (v: { error?: Error }) => (v.error instanceof S.ReceiptError ? v.error.reason : null);
 
-  // a planner's refusal of its input (P3F9-5): books not a wallet's, or a due list not the ledger's; nothing owed is no error
+  // a planner's refusal of its input (P3F9-5): books not a wallet's, books the ledger cannot read (N2SF-32), or a due list not the ledger's; nothing owed is no error
   const planError = (e: unknown) => {
     if (e instanceof S.SentError) return { error: "sent" };
+    if (e instanceof S.BooksBehindError) return { error: "books-behind", receipts: e.receipts, payments: e.payments };
     if (e instanceof S.SettlesError) return { error: "settles" };
     throw e;
   };

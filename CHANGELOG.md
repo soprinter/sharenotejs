@@ -556,7 +556,7 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
 - N2 SDK fix 2 (parity with go-sharenote n2/sdk-fix2 37e6164 and snps c36710e; N2SF-29, N2FX2-1…3):
   - SNP-05 (SNPS-0057), **breaking** behaviour: `planSettles` never judges the issuer's own payments: every pot and
     period a `settled` or `pending` issuer zap for the payee names stays out. A tag naming a receipt the ledger does
-    not hold keeps the zap's whole offer out (pot and every period) until the ledger holds it.
+    not hold kept the zap's whole offer out (replaced by fix 3's `BooksBehindError`).
   - SNP-05 (SNPS-0058), behaviour: the books read each `settles` / `period` tag on its own (`named`, `lnNamed`),
     whatever the zap level (sum, count, `e`, a future tag); only the signer and the one `payee` tag are checked.
   - SNP-05 (SNPS-0061), **breaking**: `planSettles` refuses a due list holding the pot beside periods
@@ -564,9 +564,22 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   - SNP-05 (SNPS-0059, SNPS-0060): `LnLedger.owed` docs — a period has ended once no share accepted inside it can
     still be recorded.
   - Parity CLI: `sent[]` entries carry no `settled_at`. Attack tests `test/n2-fix2-attacks.test.ts`.
+- N2 SDK fix 3 (parity with go-sharenote n2/sdk-fix3 4fe34ab and snps a83713c; N2SF-32):
+  - SNP-05 (SNPS-0062, SNPS-0063), **breaking**: `planSettles` and `planLnPeriods` throw `BooksBehindError`
+    (`receipts`: the receipt ids the ledger lacks; `payments`: the payment hashes whose tags in form do not add up to
+    their zap's amount, such as `settles2`, `period2` or a tag not in form; each ascending, each once) for books they
+    cannot read — a sibling of `SentError` and `SettlesError`. Order: `SentError`, then `BooksBehindError`, then
+    `SettlesError`. A failed payment still names and reads nothing.
+  - SNP-05: one per-tag form (`readSettles`, `readLnPeriod`) shared by `parseSettles` / `parseLnPeriods` and the books;
+    the books' `period` tag now needs its positive `<msat>`.
+  - Parity CLI: `{"error": "books-behind", "receipts": [...], "payments": [...]}`. Attack tests in
+    `test/n2-fix2-attacks.test.ts` rewritten (`TestSettlesLedgerBehindItsReceipts`, `TestBooksBehindWithoutETag`,
+    `TestOwnZapOfANewerFormBlocks`, refusal order, `FuzzNamed`, `TestDisjointAtTheBounds`).
 
 ### Removed
 
+- N2 fix 3: the whole-offer block of the settles books (the `e`-tag offers, the `Infinity` span, N2SF-32): it missed
+  a zap with no `e` tag (double pay) and stopped a payee silently for ever.
 - N2 fix 2: `Sent.settledAt` and the wallet settlement order (N2FX2-2: no `sent` refusal for a settle time); the
   settles books' judging of settled payments, the reopen rule and the already-paid gift (`gifts`, N2SF-29); the pot
   test of the fold (`OwedDue.pot`).

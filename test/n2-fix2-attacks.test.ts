@@ -1,6 +1,8 @@
-// N2 SDK fix 2, JS side (go-sharenote n2/sdk-fix2 37e6164: snp05/n2sf_fix2_test.go): the issuer's settles books
-// never judge its own payments (SNPS-0057; N2SF-29, N2FX2-1), each tag is read on its own whatever the zap level
-// (SNPS-0058; N2FX2-3), the pot is planned alone (SNPS-0061) and the books carry no settle time (N2FX2-2). The vectors
+// N2 SDK fix 2 and fix 3, JS side (go-sharenote n2/sdk-fix3 4fe34ab: snp05/n2sf_fix2_test.go, snp05/books_test.go):
+// the issuer's settles books never judge its own payments (SNPS-0057; N2SF-29, N2FX2-1), each tag in form is read on
+// its own whatever the zap level (SNPS-0058; N2FX2-3), books the ledger cannot read refuse the plan with
+// BooksBehindError (SNPS-0062, SNPS-0063; N2SF-32), the pot is planned alone (SNPS-0061) and the books carry no settle
+// time (N2FX2-2). The vectors
 // (snp05.json plan_settles / plan_ln_periods) run in p3-vectors and snp05; these pin each rule and its attack.
 import { describe, expect, it } from "vitest";
 import * as S from "../src/snp05/index.js";
@@ -55,8 +57,22 @@ const plan = (due: readonly S.Due[], sent: readonly S.Sent[], l: S.Ledger) => S.
 const one = (k: number, msat = 100n): S.Settles => ({ first: rid(k), msat });
 const STATES: S.SentState[] = ["settled", "pending"];
 
+/** Runs `fn` and wants a BooksBehindError (never a SettlesError or SentError) naming exactly `receipts` and `payments`. */
+function mustBehind(fn: () => unknown, receipts: readonly string[], payments: readonly string[], why = ""): void {
+  let err: unknown;
+  try {
+    fn();
+  } catch (e) {
+    err = e;
+  }
+  expect(err, why).toBeInstanceOf(S.BooksBehindError);
+  expect(err instanceof S.SettlesError || err instanceof S.SentError, why).toBe(false);
+  const bb = err as S.BooksBehindError;
+  expect([bb.receipts, bb.payments], why).toEqual([receipts, payments]);
+}
+
 describe("SNP-05 §Settling: the settles books never judge the issuer's own payments (SNPS-0057; N2SF-29, N2FX2-1)", () => {
-  it("attack (Go TestSettlesLedgerBehindItsReceipts): a ledger behind the issuer's own receipts keeps the whole offer out", () => {
+  it("attack (Go TestSettlesLedgerBehindItsReceipts): a ledger behind the issuer's own receipts refuses the plan naming them (N2SF-32)", () => {
     const { l, ledger } = periods(40, 100n);
     const ss = plan(dueAll(40), [], ledger).tags;
     expect(ss.map((t) => [t.first, t.last, t.msat])).toEqual([[rid(0), rid(39), 4000n]]);
@@ -64,18 +80,56 @@ describe("SNP-05 §Settling: the settles books never judge the issuer's own paym
       const sent = [sentOf(zap(ss), 1, st)];
       const asPaid = plan(dueAll(40), sent, ledger);
       expect([asPaid.tags, asPaid.rest], st).toEqual([[], []]);
-      const behind = periods(30, 100n).ledger;
-      const p = plan(dueAll(30), sent, behind);
-      expect([p.tags, p.rest], `${st}: ledger behind — paid twice`).toEqual([[], []]);
+      // behind: never an empty plan like a paid-up payee, never 0..29 paid twice
+      mustBehind(() => plan(dueAll(30), sent, periods(30, 100n).ledger), [rid(39)], [], `${st}: ledger behind`);
       const ahead = periods(41, 100n).ledger; // caught up, period 40 final: only it is planned
       expect(plan(dueAll(41), sent, ahead).tags, st).toEqual([one(40)]);
     }
-    // the ledger never learns the receipt: the offer stays out, and another offer's periods are planned as ever
+    // a receipt that never returns (a restore re-minted the part): the refusal lasts, for every offer of the payee
     l.refs.set(rid(90), { offer: OTHER, pot: false, period: 0, final: true });
     const gone = zap([{ first: rid(1000), msat: 100n }]);
-    expect(plan([{ receipt: rid(90), period: 0 }], [sentOf(gone, 2, "settled")], ledger).tags).toEqual([{ first: rid(90), msat: 100n }]);
-    expect(plan(dueAll(3), [sentOf(gone, 2, "settled")], ledger).tags).toEqual([]);
+    for (let run = 0; run < 3; run++) {
+      mustBehind(() => plan([{ receipt: rid(90), period: 0 }], [sentOf(gone, 2, "settled")], ledger), [rid(1000)], [], "another offer");
+      mustBehind(() => plan(dueAll(3), [sentOf(gone, 2, "settled")], ledger), [rid(1000)], [], "its offer");
+    }
+    // a failed payment names nothing, held or not
+    expect(plan([{ receipt: rid(90), period: 0 }], [sentOf(gone, 2, "failed")], ledger).tags.length).toBe(1);
     expect(plan(dueAll(3), [sentOf(gone, 2, "failed")], ledger).tags.length).toBe(3);
+  });
+
+  it("attack (Go TestBooksBehindWithoutETag): no e tag and an unheld receipt — refused, never planned again; a range end not 64-hex reads short", () => {
+    const { ledger } = periods(30, 100n);
+    const noE: S.PayoutZap = { ...zap([one(1), { first: rid(1000), msat: 100n }]) };
+    const stripped: S.PayoutZap = { ...noE, tags: noE.tags.filter((t) => t[0] !== "e") };
+    for (const st of STATES) mustBehind(() => plan(dueAll(30), [sentOf(stripped, 1, st)], ledger), [rid(1000)], [], st);
+    const upper = zap([{ first: rid(0), msat: 3000n, last: rid(29) }]);
+    const bad: S.PayoutZap = { ...upper, tags: upper.tags.map((t) => (t[0] === "settles" ? [t[0]!, t[1]!, t[2]!, "R39-UPPERCASE"] : t)) };
+    mustBehind(() => plan(dueAll(30), [sentOf(bad, 2, "settled")], ledger), [], [hash(2)]);
+    // upper-case hex is not in form either
+    const upHex: S.PayoutZap = { ...upper, tags: upper.tags.map((t) => (t[0] === "settles" ? [t[0]!, t[1]!, t[2]!, t[3]!.toUpperCase()] : t)) };
+    mustBehind(() => plan(dueAll(30), [sentOf(upHex, 3, "pending")], ledger), [], [hash(3)]);
+  });
+
+  it("re-expected (Go TestOwnPaymentsNeverJudged tail): refusal order SentError, then BooksBehindError, then SettlesError", () => {
+    const { ledger } = periods(10, 100n);
+    const behind = [sentOf(zap([{ first: rid(300), msat: 5n }]), 3, "settled")];
+    mustBehind(() => plan(dueAll(10), behind, ledger), [rid(300)], []);
+    mustBehind(() => plan([{ receipt: rid(500), period: 500 }], behind, ledger), [rid(300)], [], "before a due list not the ledger's");
+    expect(() => plan(dueAll(10), [behind[0]!, behind[0]!], ledger)).toThrow(S.SentError);
+    let e: unknown;
+    try {
+      plan(dueAll(10), [behind[0]!, behind[0]!], ledger);
+    } catch (x) {
+      e = x;
+    }
+    expect(e).not.toBeInstanceOf(S.BooksBehindError);
+    // ln: the same order
+    const g = gridLnLedger(OF, ISSUER, 0, H, new Map([[0, 100n]]));
+    g.ended = H;
+    const lz: S.PayoutZap = { ...S.lnGuestPayout(GUEST, [{ offer: OF, start: 0, end: H, msat: 100n }]), id: id(0xe9), createdAt: 1, signer: ISSUER };
+    const short: S.Sent = sentOf({ ...lz, amountMsat: 150n }, 7, "settled");
+    mustBehind(() => S.planLnPeriods([{ offer: OF, start: 5 }], [short], GUEST, g, undefined, S.MAX_ZAP_MSAT), [], [hash(7)], "ln: before settles");
+    expect(() => S.planLnPeriods([], [short, short], GUEST, g, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
   });
 
   it("attack (Go TestSettlesOwnRangeNeverRejudged): a middle period not final, a range end owing nothing, a period owing more — never paid twice", () => {
@@ -112,42 +166,57 @@ describe("SNP-05 §Settling: the settles books never judge the issuer's own paym
 });
 
 describe("SNP-05 §Settling: each tag on its own, whatever the zap level (SNPS-0058; N2SF-29, N2FX2-3)", () => {
-  it("attack (Go TestOwnZapOfANewerFormBlocks): a future tag, a sum past the tags', 25 tags, no e tag — every tag in form still blocks", () => {
+  it("attack (Go TestOwnZapOfANewerFormBlocks): >24 tags and no e tag still block; a later version's tag or a sum past the tags' refuses the plan (N2SF-32)", () => {
     const { ledger } = periods(30, 100n);
-    const z: S.PayoutZap = { ...zap([one(0), { first: rid(1), msat: 300n, last: rid(3) }]), amountMsat: 450n };
-    (z.tags as string[][]).push(["bonus", "50"]);
-    expect(S.judgePayouts([paidZap(z, 1)], ledger)[0]!.error).toBeInstanceOf(S.SettlesError);
-    const many: S.PayoutZap = { ...zap([one(4)]), tags: [["payee", PAYEE], ["e", OF], ...Array.from({ length: 25 }, (_, k) => S.settlesTag(one(4 + k)))] };
+    const many: S.PayoutZap = { ...zap([one(4)]), amountMsat: 2500n, tags: [["payee", PAYEE], ["e", OF], ...Array.from({ length: 25 }, (_, k) => S.settlesTag(one(4 + k)))] };
     const noE: S.PayoutZap = { ...zap([one(29)]), tags: [["payee", PAYEE], S.settlesTag(one(29))] };
     for (const st of STATES) {
-      const p = plan(dueAll(30), [sentOf(z, 1, st), sentOf(many, 2, st), sentOf(noE, 3, st)], ledger);
+      const sent = [sentOf(zap([one(0), { first: rid(1), msat: 300n, last: rid(3) }]), 1, st), sentOf(many, 2, st), sentOf(noE, 3, st)];
+      const p = plan(dueAll(30), sent, ledger);
       expect([p.tags, p.rest], st).toEqual([[], []]);
     }
-    for (const signer of [STRANGER, ""]) expect(plan(dueAll(2), [sentOf({ ...zap([one(0)]), signer }, 4, "settled")], ledger).tags.length, "another signer").toBe(2);
-    const otherPayee: S.PayoutZap = { ...zap([one(0)]), tags: [["payee", STRANGER], ["e", OF], S.settlesTag(one(0))] };
+    const base = zap([one(0), { first: rid(1), msat: 300n, last: rid(3) }]);
+    const bonus: S.PayoutZap = { ...base, amountMsat: 450n, tags: [...base.tags, ["bonus", "50"]] };
+    const b2 = zap([one(0)]);
+    const settles2: S.PayoutZap = { ...b2, amountMsat: 300n, tags: [...b2.tags, ["settles2", rid(1), "200", rid(2)]] };
+    const only2: S.PayoutZap = { ...b2, amountMsat: 300n, tags: [["payee", PAYEE], ["settles2", rid(0), "300", rid(2)]] };
+    for (const [name, z] of [["bonus", bonus], ["settles2 beside settles", settles2], ["settles2 alone", only2]] as const) {
+      const [v] = S.judgePayouts([paidZap(z, 1)], ledger);
+      expect(v!.error !== undefined || v!.spans.length === 0, `${name}: a reader settles a zap whose sum is not its amount`).toBe(true);
+      for (const st of STATES) mustBehind(() => plan(dueAll(30), [sentOf(z, 4, st), sentOf(noE, 3, st)], ledger), [], [hash(4)], `${name} ${st}`);
+      expect(plan(dueAll(30), [sentOf(z, 4, "failed")], ledger).tags.length, `${name}: failed`).toBeGreaterThan(0);
+    }
+    for (const signer of [STRANGER, ""]) expect(plan(dueAll(2), [sentOf({ ...bonus, signer }, 4, "settled")], ledger).tags.length, "another signer").toBe(2);
+    const otherPayee: S.PayoutZap = { ...bonus, tags: [["payee", STRANGER], ["e", OF], S.settlesTag(one(0))] };
     expect(plan(dueAll(2), [sentOf(otherPayee, 5, "settled")], ledger).tags.length, "another payee").toBe(2);
-    const twoPayees: S.PayoutZap = { ...zap([one(0)]), tags: [["payee", PAYEE], ["payee", PAYEE], ["e", OF], S.settlesTag(one(0))] };
+    const twoPayees: S.PayoutZap = { ...bonus, tags: [["payee", PAYEE], ["payee", PAYEE], ["e", OF], S.settlesTag(one(0))] };
     expect(plan(dueAll(2), [sentOf(twoPayees, 6, "settled")], ledger).tags.length, "two payee tags").toBe(2);
   });
 
-  it("attack (ln:): a period tag beside a future tag at a sum past the tags' blocks its period; a failed one or a tag not in form names nothing", () => {
+  it("attack (ln:): a bonus tag or period2 refuses the plan naming the payment; a failed one reads nothing; its own good tag blocks its period", () => {
     const g = gridLnLedger(OF, ISSUER, 0, H, new Map([[0, 100n], [H, 100n]]));
     g.ended = 2 * H;
     const p0: S.LnPeriod = { offer: OF, start: 0, end: H, msat: 100n };
     const lz: S.PayoutZap = { ...S.lnGuestPayout(GUEST, [p0]), id: id(0xe1), createdAt: 1, signer: ISSUER };
     const newer: S.PayoutZap = { ...lz, amountMsat: 150n, tags: [...lz.tags, ["bonus", "50"]] };
     expect(S.judgeLnPayouts([paidZap(newer, 1)], GUEST, g)[0]!.error).toBeInstanceOf(S.SettlesError);
+    const period2: S.PayoutZap = { ...lz, tags: lz.tags.map((t) => (t[0] === "period" ? ["period2", ...t.slice(1)] : t)) };
     const due: S.LnDue[] = [{ offer: OF, start: 0 }, { offer: OF, start: H }];
-    for (const st of STATES) expect(S.planLnPeriods(due, [sentOf(newer, 1, st)], GUEST, g, undefined, S.MAX_ZAP_MSAT).periods.map((p) => p.start), st).toEqual([H]);
-    expect(S.planLnPeriods(due, [sentOf(newer, 1, "failed")], GUEST, g, undefined, S.MAX_ZAP_MSAT).periods.length).toBe(2);
-    const bad: S.PayoutZap = { ...lz, tags: [["payee", `ln:${GUEST}`], ["period", OF, "3600", "3600", "100"], ["period", "OFFER", "0", "3600", "100"], ["period", OF, "0"], ["period", OF, "0", String(2 ** 53)]] };
-    expect(S.planLnPeriods(due, [sentOf(bad, 2, "settled")], GUEST, g, undefined, S.MAX_ZAP_MSAT).periods.length, "tags not in form").toBe(2);
-    // a settles tag beside a period tag: the period tag still names its period (each on its own)
+    const planLn = (sent: S.Sent[]) => S.planLnPeriods(due, sent, GUEST, g, undefined, S.MAX_ZAP_MSAT);
+    for (const z of [newer, period2]) for (const st of STATES) mustBehind(() => planLn([sentOf(z, 1, st)]), [], [hash(1)], st);
+    expect(planLn([sentOf(newer, 1, "failed")]).periods.length).toBe(2);
+    // a period tag without its msat is no longer in form for the books: the sum catches it
+    const noMsat: S.PayoutZap = { ...lz, tags: lz.tags.map((t) => (t[0] === "period" ? t.slice(0, 4) : t)) };
+    mustBehind(() => planLn([sentOf(noMsat, 2, "settled")]), [], [hash(2)], "no msat");
+    const bad: S.PayoutZap = { ...lz, tags: [["payee", `ln:${GUEST}`], ["period", OF, "3600", "3600", "100"], ["period", "OFFER", "0", "3600", "100"], ["period", OF, "0"], ["period", OF, "0", String(2 ** 53), "100"]] };
+    mustBehind(() => planLn([sentOf(bad, 3, "settled")]), [], [hash(3)], "tags not in form");
+    expect(planLn([sentOf(lz, 4, "settled")]).periods.map((p) => p.start), "own good tag").toEqual([H]);
+    // a settles tag beside a period tag adds no msat: the sum still adds up
     const mixed: S.PayoutZap = { ...lz, tags: [...lz.tags, ["settles", id(1), "1"]] };
-    expect(S.planLnPeriods(due, [sentOf(mixed, 3, "pending")], GUEST, g, undefined, S.MAX_ZAP_MSAT).periods.map((p) => p.start)).toEqual([H]);
+    expect(planLn([sentOf(mixed, 5, "pending")]).periods.map((p) => p.start)).toEqual([H]);
   });
 
-  it("fuzz (Go FuzzNamed, FuzzPlanSettlesBooks): any tags of the issuer's own zap — no period it names is planned, a stranger's blocks nothing", () => {
+  it("fuzz (Go FuzzNamed, FuzzPlanSettlesBooks): any tags of the issuer's own zap — receipts lacking and a short sum refuse; else no period it names is planned; a stranger's blocks nothing", () => {
     let seed = 0x5eed;
     const rnd = (n: number) => {
       seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -157,39 +226,59 @@ describe("SNP-05 §Settling: each tag on its own, whatever the zap level (SNPS-0
       const { l, ledger } = periods(12, 10n);
       l.refs.set(rid(POT), { offer: OF, pot: true, period: 0, final: true });
       const tags: string[][] = [["payee", PAYEE]];
+      const lacks = new Set<string>();
+      let sum = 0n;
+      const ref = (k: number) => {
+        if (!l.refs.has(rid(k))) lacks.add(rid(k));
+        return rid(k);
+      };
       for (let i = 0, n = rnd(12); i < n; i++) {
         const b = rnd(256);
-        switch (rnd(4)) {
+        switch (rnd(5)) {
           case 0:
-            tags.push(["settles", rid(b % 64), "1"]);
+            tags.push(["settles", ref(b % 64), "1"]);
+            sum += 1n;
             break;
           case 1:
-            tags.push(["settles", rid(b % 16), "1", rid(b >> 4)]);
+            tags.push(["settles", ref(b % 16), "1", ref(b >> 4)]);
+            sum += 1n;
             break;
           case 2:
             tags.push(["e", b % 2 ? OF : OTHER]);
             break;
+          case 3:
+            tags.push(["settles2", rid(b % 64), "1"]);
+            break;
           default:
             tags.push(["settles", rid(POT), String(b)]);
+            sum += BigInt(b);
         }
       }
-      const z: S.PayoutZap = { id: id(run), createdAt: 1, signer: ISSUER, amountMsat: BigInt(rnd(1000)), tags };
-      const behind = tags.some((t) => t[0] === "settles" && (!l.refs.has(t[1]!) || (t.length > 3 && !l.refs.has(t[3]!))));
-      const namedPeriods = new Set<number>();
-      for (const t of tags) {
-        if (t[0] !== "settles") continue;
-        const f = l.refs.get(t[1]!);
-        const la = t.length > 3 ? l.refs.get(t[3]!) : undefined;
-        if (f && la && !f.pot && !la.pot) for (let p = Math.min(f.period, la.period); p <= Math.max(f.period, la.period); p++) namedPeriods.add(p);
-        else for (const r of [f, la]) if (r && !r.pot) namedPeriods.add(r.period);
-      }
-      const p = plan(dueAll(12), [sentOf(z, run, run % 2 ? "settled" : "pending")], ledger);
-      const planned = [...p.tags.flatMap((t) => (t.last ? [t.first, t.last] : [t.first])), ...p.rest.map((d) => d.receipt)];
-      const offerNamed = behind && tags.some((t) => (t[0] === "e" && t[1] === OF) || (t[0] === "settles" && l.refs.has(t[1]!)) || (t.length > 3 && l.refs.has(t[3]!)));
-      for (let k = 0; k < 12; k++) {
-        const isPlanned = planned.includes(rid(k)) || p.tags.some((t) => t.last && t.first <= rid(k) && t.last >= rid(k));
-        if (namedPeriods.has(k) || offerNamed) expect(isPlanned, `${JSON.stringify(tags)} ${k}`).toBe(false);
-        else expect(isPlanned, `${JSON.stringify(tags)} ${k}`).toBe(true);
+      // the amount: often the sum, else anything
+      const amountMsat = rnd(2) ? sum : BigInt(rnd(1000));
+      const z: S.PayoutZap = { id: id(run), createdAt: 1, signer: ISSUER, amountMsat, tags };
+      const sent = [sentOf(z, run, run % 2 ? "settled" : "pending")];
+      const short = sum !== amountMsat;
+      if (lacks.size > 0 || short) {
+        mustBehind(() => plan(dueAll(12), sent, ledger), [...lacks].sort(), short ? [hash(run)] : [], JSON.stringify(tags));
+      } else {
+        const namedPeriods = new Set<number>();
+        for (const t of tags) {
+          if (t[0] !== "settles") continue;
+          const f = l.refs.get(t[1]!)!;
+          const la = t.length > 3 ? l.refs.get(t[3]!)! : undefined;
+          if (la && !f.pot && !la.pot) for (let p = Math.min(f.period, la.period); p <= Math.max(f.period, la.period); p++) namedPeriods.add(p);
+          else for (const r of [f, la]) if (r && !r.pot) namedPeriods.add(r.period);
+        }
+        const p = plan(dueAll(12), sent, ledger);
+        const planned = new Set<number>();
+        for (const t of p.tags) {
+          const a = l.refs.get(t.first)!.period;
+          const b = t.last ? l.refs.get(t.last)!.period : a;
+          for (let k = a; k <= b; k++) planned.add(k);
+        }
+        for (const d of p.rest) planned.add(d.period);
+        for (let k = 0; k < 12; k++) expect(planned.has(k), `${JSON.stringify(tags)} ${k}`).toBe(!namedPeriods.has(k));
       }
       const stranger = plan(dueAll(12), [sentOf({ ...z, signer: STRANGER }, run, "settled")], ledger);
       expect(stranger.tags.length + stranger.rest.length, "a stranger's zap named something").toBe(12);
@@ -214,8 +303,8 @@ describe("SNP-05 §Settling: the pot is planned alone (SNPS-0061; N2SF-29)", () 
   });
 });
 
-describe("SNP-05 §Settling: a whole offer blocks every period (Go TestDisjointWholeOffer) and the books carry no settle time (N2FX2-2)", () => {
-  it("a ledger behind keeps periods at 2^53 − 1 out beside spans that touch it; another offer stays open", () => {
+describe("SNP-05 §Settling: a plain span merge at the bounds (Go TestDisjointAtTheBounds) and the books carry no settle time (N2FX2-2)", () => {
+  it("spans touching 2^53 − 1 merge: the periods they name stay out, the others are planned; another offer stays open", () => {
     const top = Number.MAX_SAFE_INTEGER;
     const { l, ledger } = periods(0, 1n);
     const ps = [0, 1, 3, 7, top - 1, top];
@@ -223,10 +312,10 @@ describe("SNP-05 §Settling: a whole offer blocks every period (Go TestDisjointW
     for (const p of ps) l.refs.set(ref(p), { offer: OF, pot: false, period: p, final: true });
     for (const p of ps) l.owed.set(p, 1n);
     l.refs.set(id(0x8000), { offer: OTHER, pot: false, period: 0, final: true });
-    const z = zap([{ first: ref(3), msat: 1n, last: ref(7) }, { first: id(0x7777), msat: 1n }]);
-    const due = [0, 1, top - 1, top].map((p) => ({ receipt: ref(p), period: p }));
-    expect(plan(due, [sentOf(z, 1, "settled")], ledger).tags).toEqual([]);
-    expect(plan([{ receipt: id(0x8000), period: 0 }], [sentOf(z, 1, "settled")], ledger).tags.length).toBe(1);
+    const sent = [sentOf(zap([{ first: ref(3), msat: 2n, last: ref(7) }]), 1, "settled"), sentOf(zap([{ first: ref(top - 1), msat: 2n, last: ref(top) }]), 2, "settled"), sentOf(zap([{ first: ref(top), msat: 1n }]), 3, "pending")];
+    const due = [0, 1, 3, 7, top - 1, top].map((p) => ({ receipt: ref(p), period: p }));
+    expect(plan(due, sent, ledger).tags).toEqual([{ first: ref(0), msat: 1n }, { first: ref(1), msat: 1n }]);
+    expect(plan([{ receipt: id(0x8000), period: 0 }], sent, ledger).tags.length).toBe(1);
   });
 
   it("Sent has no settledAt: the CLI and the API ignore one; a settle-time refusal is gone", () => {
