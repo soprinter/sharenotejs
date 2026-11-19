@@ -529,9 +529,23 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     `SIGNED_MEMORY` (5 s). `CallStamps.forget()` drops those seconds; call it when the endpoint's clock offset
     changes (GO-SHARENOTE-0017, N2SF-PY-1: else a client ahead, refused `clock-skew`, signs its retry ahead again).
   - Parity CLI: `plan_settles` / `plan_ln_periods` print `carried`.
+- N2 SDK follow-up R3 fixes (parity with go-sharenote n2/sdk-followup 56cbc57 and snps 1f1c5de):
+  - SNP-05 (SNPS-0048; N2SF-17, N2SF-22), **breaking**: `LnLedger.owed(offer, start, end) → bigint | undefined`
+    answers a span — one ended period or a range of consecutive ended ones — in one step (grid arithmetic, summing
+    only periods with pay); `undefined` past the last ended period. `LnDue` gains `end`; due periods are ascending and
+    not overlapping. Attack test: a 2^40-period range resolved at once, `unknown` while not ended.
+  - SNP-05 (SNPS-0049; N2SF-18): `planLnPeriods` keeps the periods of a tag refused `already-paid` at the guest's pay
+    over them paid (a gift; a range keeps all of them), as `planSettles` does.
+  - SNP-05 (SNPS-0050; N2SF-19): `planSettles` / `planLnPeriods` docs: due is every final (ended) unpaid period, those
+    owing nothing included, so a payee owed in alternate periods folds.
+  - SNP-05 (SNPS-0052; N2SF-21): `planBounded` holds only a period over the most (or every period, at a server taking
+    no zap); every other unsent period owing something is carried. SNP-08 `below-min` / `no-pay-address` docs.
+  - Parity CLI: `ln_due` entries `[offer, start, end]`; the `ln_owed` ledger answers spans.
 
 ### Removed
 
+- N2 R3: `lnOwed` (the per-period walk of an `ln:` range, N2SF-17); `planBounded`'s total-below-the-least branch and
+  "periods before the second plan held" (N2SF-21).
 - N2 R2 (N2SF-10): the planner's restart loop (a plan per restart); `parseLnPeriods`' "start named twice" rule
   (replaced by the overlap rule).
 - N2 R1 (SNPS-0038, N2SF-1): the Pay `min` tag (ignored when present), `Pay.min`, `minDue`, the `Due` of a Pay and
