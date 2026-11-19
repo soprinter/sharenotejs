@@ -603,6 +603,16 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   - Vectors: `snp05.json` synced (600 cases). Attack tests `test/n2-fix5-attacks.test.ts` (Go `TestReadPayeeASCII`,
     `FuzzReadPayee` against `parseUsername`, `TestSentSignerForm`, `TestSplitSent`, `TestOnePayeeReader`); the test
     `dueLedger` now has 64-hex issuer and payee keys.
+- N2 SDK fix 6 (parity with go-sharenote n2/sdk-fix6 96833ae and snps ea94efe; N2SF-41…44):
+  - SNP-05 (SNPS-0074): `planSettles` / `planLnPeriods` check the ledger payee / guest form before the books: they
+    throw `SentError`, then `SettlesError` (payee form), then `BooksBehindError` (`splitSent`'s unreadable payments
+    and the payee's own books in one error), then `SettlesError` (due list). A ledger payee `ln:alice@…` with its own
+    good `ln:` payout is no longer reported books-behind. `splitSent` is unchanged.
+  - Docs (SNPS-0071, SNPS-0072, SNPS-0073): a payout payment is one the payout path recorded before its pay call,
+    never recognised from tags; `failed` is also a payment hash the wallet does not know once its invoice expired;
+    `splitSent` is called once per round and each planner gets its payee's bucket (their own split only guards).
+  - Vectors: `snp05.json` synced (604 cases). Attack tests `test/n2-fix6-attacks.test.ts` (Go
+    `TestPayeeFormBeforeBooks`, `TestOneSplitPerRound`); two fix 5 tests now assert the new order.
 
 ### Removed
 

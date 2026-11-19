@@ -149,12 +149,13 @@ describe("SNP-05 §Settling: one ASCII payee reader (SNPS-0067, SNPS-0070; N2SF-
     expect(S.judgePayouts([paidZap(z, 1)], l)[0]!.error).toBeInstanceOf(S.PayeeError);
   });
 
-  it("order: sent, then books-behind, then the payee / guest (settles)", () => {
+  it("order (fix 6, N2SF-44): sent, then the payee / guest form (settles), then books-behind", () => {
     const bad = sentOf({ ...keyZap(1), signer: "" }, 1, "settled");
     expect(() => plan([bad], ledgerOf({ payee: "x" }))).toThrow(S.SentError);
     const unreadable = sentOf(withPayee(keyZap(2), "ln:Bob@b.example"), 2, "settled");
-    mustBehind(() => plan([unreadable], ledgerOf({ payee: "x" })), [hash(2)], "behind before payee");
-    mustBehind(() => planLn(2, [unreadable], "Alice@ln.example"), [hash(2)], "behind before guest");
+    expect(() => plan([unreadable], ledgerOf({ payee: "x" })), "payee before behind").toThrow(S.SettlesError);
+    expect(() => planLn(2, [unreadable], "Alice@ln.example"), "guest before behind").toThrow(S.SettlesError);
+    mustBehind(() => plan([unreadable]), [hash(2)], "payee in form: behind");
   });
 });
 
@@ -213,10 +214,18 @@ describe("SNP-05 §Settling: splitSent reads the whole wallet once per round (SN
     expect(() => S.splitSent([...wallet, { ...bad, zap: { ...bad.zap, signer: STRANGER } }], ISSUER)).not.toThrow();
   });
 
-  it("books-behind from splitSent comes before the payee's own books and names only the unreadable payments", () => {
+  it("books-behind of splitSent and of the payee's own books is one error (fix 6, N2SF-44)", () => {
     const lacking = sentOf(keyZap(7, { first: id(0xdead), msat: 100n }), 7, "settled"); // a receipt the ledger lacks
     const bad = sentOf(withPayee(keyZap(8), "ln:Kim@ln.example"), 8, "pending");
-    mustBehind(() => plan([lacking, bad]), [hash(8)], "splitSent first");
+    let err: unknown;
+    try {
+      plan([lacking, bad]);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(S.BooksBehindError);
+    expect([(err as S.BooksBehindError).receipts, (err as S.BooksBehindError).payments]).toEqual([[id(0xdead)], [hash(8)]]);
+    mustBehind(() => S.splitSent([lacking, bad], ISSUER), [hash(8)], "splitSent alone reads no ledger");
   });
 
   it("property: every split of the wallet plans as the whole (random wallets of good payments)", () => {
