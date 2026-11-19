@@ -541,9 +541,23 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   - SNP-05 (SNPS-0052; N2SF-21): `planBounded` holds only a period over the most (or every period, at a server taking
     no zap); every other unsent period owing something is carried. SNP-08 `below-min` / `no-pay-address` docs.
   - Parity CLI: `ln_due` entries `[offer, start, end]`; the `ln_owed` ledger answers spans.
+- N2 SDK follow-up R4 fixes (parity with go-sharenote n2/sdk-followup f192991 and snps 0165dbe):
+  - SNP-05 (SNPS-0053; N2SF-24), behaviour: `planLnPeriods` never re-judges the issuer's own payments: every period
+    a `settled` or `pending` issuer zap for the guest names, in form, stays paid whatever its tags would be judged now
+    (a late share, a ledger behind the clock). `LnLedger.owed` docs: an ended period's pay is fixed.
+  - SNP-05 (SNPS-0054; N2SF-25), **breaking**: `LnDue` is `{offer, start}`; `LnLedger.periodEnd(offer, start)` gives
+    the end of an ended period by grid arithmetic. Due starts strictly ascending (a start twice or inside a period is
+    `SettlesError`).
+  - SNP-05 (SNPS-0056; N2SF-27), behaviour: `planSettles` / `planLnPeriods` fold a run across a gap between two due
+    periods that the ledger answers as owing nothing, final (ended) and unpaid — one ledger call per pair. Due no
+    longer has to list the periods owing nothing.
+  - SNP-08 `below-min` docs (SNPS-0055; N2SF-26).
+  - Parity CLI: `ln_due` entries `[offer, start]`; the `ln_owed` ledger answers `periodEnd`.
 
 ### Removed
 
+- N2 R4: the `ln:` gift list of the judge (`gifts`, N2SF-24); `LnDue.end` (N2SF-25); the "list every 0-owing period"
+  due rule (N2SF-27).
 - N2 R3: `lnOwed` (the per-period walk of an `ln:` range, N2SF-17); `planBounded`'s total-below-the-least branch and
   "periods before the second plan held" (N2SF-21).
 - N2 R2 (N2SF-10): the planner's restart loop (a plan per restart); `parseLnPeriods`' "start named twice" rule
