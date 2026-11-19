@@ -483,8 +483,33 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     carries no flag (`Flag`, `checkPayoutInvoice`, `payoutDestination`); `payoutDestination` says a reader learns
     the one server key of each version it holds.
   - Parity CLI: the Pay output has no `d`, the snp03 output no `pay_lightning`.
+- N2 SDK follow-up (parity with go-sharenote n2/sdk-followup 8278fac and snps cb3abbb: all 23 files of the parity
+  run byte-identical to the Go CLI, `extra.json` included):
+  - SNP-05 (SNPS-0001, SNPS-0022; P3R14-MON-01), **breaking**: `planSettles(due, sent, l, maxSendable)` and
+    `planLnPeriods(due, sent, guest, l, maxSendable)` take the payee server's `maxSendable` (capped at
+    `MAX_ZAP_MSAT`; 0, below 0 or not a bigint is the `SettlesError`): the range is cut at its last period within
+    the cap, the other periods join oldest first while the sum fits (a later, smaller one still joins), and a period
+    past the cap on its own is left. `planLnPeriods` takes `LnDue` (`{offer, start}`): end and msat are the
+    ledger's, a period owing 0 is dropped.
+  - SNP-05 (P3R14-AUD-01): `payoutZap` and `lnGuestPayout` refuse a sum past `MAX_ZAP_MSAT` with the new
+    `ZapAmountError` (its `reason` the zap amount refusal), before the tags are parsed.
+  - SNP-06 (SNPS-0002, P3R14-COR-01): `parseQuote` refuses an amount past `MAX_ZAP_MSAT` (`checkQuote`: `invalid`).
+  - SNP-03 (SNPS-0003, P3R14-EXT-01), **breaking**: a Pay `min` is in `msat` or `sat`, exactly; any other unit, an
+    empty unit or none is `min` (`payTemplate` refuses it). `minDue(p, msat)` takes the payment in msat.
+  - SNP-08 (GO-SHARENOTE-0002, -0015; P3R14-LAT-01/02): `reportRumors` packs linearly (`nostr.tagSize`, sizes add),
+    builds and reads back once when the report fits, reads a split report back whole first, then each part;
+    `checkReport` and `reportRumors` refuse a worker named twice or a block found twice across the whole report.
+  - Docs (SNPS-0033, -0036, -0037): only a request the payer itself refuses carries no flag; a held payout is paid
+    once its destination answers a usable invoice; `no-pay-address` covers a `maxSendable` below a period owed; a
+    Lightning-address Pay destination is lower case as written.
+  - Parity CLI: `plan_settles` / `plan_ln_periods` read `max_sendable`, `ln_due` is `[offer, start]`;
+    `min_payments` / `min_due` read `payment_msat`; `where_to_pay` reads a Pay that is not valid as none.
 
 ### Removed
+
+- N2: the cross-unit branch of `minDue` (a payment in another unit than msat); `planLnPeriods`' refusal of a due
+  period whose caller-given end or msat differs from the ledger's (the caller gives neither); the trial-build report
+  packer.
 
 - P3 R13: `snp03.isGenesisId`, `Pay.d`, the chain parameter of `payFilter` and `selectPayAnnouncement`; the
   `payment-hash` receipt reason (with its tests: the judges trust `readZapReceipt`'s fields); `snp08`'s `nat` digit
