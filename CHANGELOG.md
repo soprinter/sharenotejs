@@ -586,6 +586,23 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     payment failed or drop it unless the wallet shows it failed.
   - Vectors: `snp05.json` synced (577 cases). Attack tests `test/n2-fix4-attacks.test.ts`; `test/n2-fix2-attacks`
     now expects books-behind for two payee tags and `SentError` for an empty signer.
+- N2 SDK fix 5 (parity with go-sharenote n2/sdk-fix4 a14d61d and snps c2aeba2; N2SF-36…39):
+  - SNP-05 (SNPS-0067, SNPS-0070), **breaking**: `parsePayee` is deleted; `readPayee(tags)` is the one payee reader and
+    throws `PayeeError` (it returned `undefined`): 64 lowercase hex, or `ln:` and a Lightning address as SNP-04 row 3
+    writes it (`isLightningAddress`, at most `MAX_IDENTITY` bytes in all) — a byte check, no `toLowerCase`, so
+    `ln:\uA7CB@…` (which Node 24 lowered and Go/Py did not), the Kelvin sign, `ln:alice`, `ln:al ice@…`, an IP or
+    one-label domain are refused. `payoutRead`, both judges (`judgePayouts` key payees only), both planners and
+    `lnGuestPayout` use it: a guest it does not read is `PayeeError` in `lnGuestPayout`, `SettlesError` in
+    `planLnPeriods`; a ledger payee not 64 lowercase hex is `SettlesError` in `planSettles` (after books-behind).
+  - SNP-05 (SNPS-0068), new `splitSent(sent, issuer): Map<payee, Sent[]>`: the whole wallet read once per round into
+    per-payee buckets of own, non-failed payments; an own payment whose payee it cannot read refuses the whole round
+    (`BooksBehindError`, every payee). The planners read `sent` through it (the whole wallet or a bucket plan the
+    same); their docs say `sent` is every payout payment to any payee, never filtered. `issuersOwn` is deleted.
+  - SNP-05 (SNPS-0069): `SentError` for a `Sent` whose signer is not 64 lowercase hex (upper case, npub, padded, 63
+    chars) and for an issuer key (`Ledger.issuer`, `LnLedger.issuer`) not 64 lowercase hex.
+  - Vectors: `snp05.json` synced (600 cases). Attack tests `test/n2-fix5-attacks.test.ts` (Go `TestReadPayeeASCII`,
+    `FuzzReadPayee` against `parseUsername`, `TestSentSignerForm`, `TestSplitSent`, `TestOnePayeeReader`); the test
+    `dueLedger` now has 64-hex issuer and payee keys.
 
 ### Removed
 

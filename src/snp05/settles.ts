@@ -10,6 +10,8 @@
  */
 import { MAX_NUMBER, isDecimal, isLowerHexOf, parseNumber } from "../bytes.js";
 import type { Tag } from "../nostr.js";
+import { isLightningAddress } from "../snp03/index.js";
+import { MAX_IDENTITY } from "../snp04/username.js";
 import { SpanSet } from "./spanset.js";
 import { MAX_ZAP_MSAT, type ZapRefusal, type ZapRequest, payoutOfferOf } from "./zap.js";
 
@@ -344,37 +346,42 @@ export interface PayoutZap {
   readonly tags: readonly Tag[];
 }
 
-/** A payout zap's one `["payee", <identity>]` tag: a 64-hex key, or for an `ln:` guest `ln:<address>`. Throws {@link PayeeError}. */
-export function parsePayee(tags: readonly Tag[]): string {
+/**
+ * A payout zap's one `["payee", <identity>]` tag in form — the one payee reader of the planners, the builders, the
+ * judges and the payer's check (SNP-05 §Settling, N2SF-34, N2SF-36, N2SF-39; Go `ReadPayee`): exactly one `payee` tag
+ * whose value is a 64 lowercase hex key, or `ln:` and a Lightning address as SNP-04 row 3 writes it — ASCII, no byte
+ * A–Z, `<name>@<domain>` with a name of `a-z 0-9 - _ . +` and a lower-case DNS name ({@link isLightningAddress}), at
+ * most {@link MAX_IDENTITY} bytes in all (the value SNP-04 `parseUsername` returns for that username, never a runtime's
+ * Unicode case tables). Elements after the 2nd are ignored. Any other — none, two, empty, renamed (`payee2`),
+ * mis-cased, not an address — throws {@link PayeeError}: no reader or the issuer's books can read it.
+ */
+export function readPayee(tags: readonly Tag[]): string {
   const out: string[] = [];
   for (const t of tags) {
     if (t[0] !== "payee") continue;
-    if (t.length < 2 || t[1] === "") throw new PayeeError();
+    if (t.length < 2) throw new PayeeError();
     out.push(t[1]!);
   }
   if (out.length !== 1) throw new PayeeError();
-  return out[0]!;
+  const p = out[0]!;
+  if (typeof p !== "string") throw new PayeeError();
+  if (p.startsWith("ln:")) {
+    if (utf8Len(p) > MAX_IDENTITY || !isLightningAddress(p.slice(3))) throw new PayeeError();
+    return p;
+  }
+  if (!isLowerHexOf(p, 32)) throw new PayeeError();
+  return p;
 }
 
+/** The UTF-8 length of `s` in bytes. */
+const utf8Len = (s: string): number => new TextEncoder().encode(s).length;
+
 /**
- * A payout zap's one `payee` tag in form (SNP-05 §Settling, N2SF-34; Go `readPayee`): a 64 lowercase hex key, or `ln:`
- * and a Lightning address in lower case (SNP-04 row 3 lowercases it). Any other — none, two, empty, renamed
- * (`payee2`), mis-cased — is no payee any reader or the issuer's books can read: `undefined`.
+ * The `payee` tag value of an `ln:` guest at address `guest`; throws {@link PayeeError} when {@link readPayee} would
+ * not read it (N2SF-39: a guest the readers cannot read is refused at the call, never paid or planned under a payee no
+ * reader counts).
  */
-export function readPayee(tags: readonly Tag[]): string | undefined {
-  let p: string;
-  try {
-    p = parsePayee(tags);
-  } catch (e) {
-    if (e instanceof SettlesError) return undefined;
-    throw e;
-  }
-  if (p.startsWith("ln:")) {
-    const a = p.slice(3);
-    return a !== "" && a === a.toLowerCase() ? p : undefined;
-  }
-  return isLowerHexOf(p, 32) ? p : undefined;
-}
+const lnPayee = (guest: string): string => readPayee([["payee", `ln:${guest}`]]);
 
 /**
  * A payout zap without exactly one `["e", <offer id>]` tag (64 lowercase hex) naming the offer of what it settles
@@ -394,7 +401,7 @@ const ZERO_SINGLE = "a single tag of 0 msat names nothing owed to the payee";
 /**
  * The zap level of a payout judgement that needs no ledger (SNP-05 §Settling, P3F12-3), the same functions
  * {@link judgePayouts} and {@link judgeLnPayouts} run: exactly one `payee` tag in form ({@link readPayee}: 64 lowercase
- * hex, or an `ln:` guest's `ln:<address>` in lower case; else {@link PayeeError}); for a key payee its `settles` tags ({@link parseSettles}),
+ * hex, or an `ln:` guest's `ln:<address>` as SNP-04 row 3 writes it; else {@link PayeeError}); for a key payee its `settles` tags ({@link parseSettles}),
  * each single tag of a positive msat, and exactly one `e` tag ({@link PayoutOfferError}); for an `ln:` guest its
  * `period` tags and their one `e` ({@link parseLnPeriods}). The error, or `undefined` when it reads: a zap that fails
  * it settles nothing for any reader, so a payer never pays it ({@link checkPayoutInvoice}, `payout-unreadable`).
@@ -402,7 +409,6 @@ const ZERO_SINGLE = "a single tag of 0 msat names nothing owed to the payee";
 export function payoutRead(z: { readonly amountMsat: bigint; readonly tags: readonly Tag[] }): SettlesError | undefined {
   try {
     const p = readPayee(z.tags);
-    if (p === undefined) throw new PayeeError();
     if (p.startsWith("ln:")) {
       parseLnPeriods(z.tags, z.amountMsat);
       return undefined;
@@ -611,8 +617,8 @@ class Settled {
  * books with it ({@link planSettles}, P3F8-1).
  *
  * Zap level — any failure is the verdict's `error` and the whole zap settles nothing: its zap request signed by the
- * receipts' issuer ({@link PayoutSignerError}); exactly one `payee` tag, the ledger's payee ({@link PayeeError}); the
- * settles tags in form for the zap's amount ({@link parseSettles}); exactly one `e` tag ({@link PayoutOfferError},
+ * receipts' issuer ({@link PayoutSignerError}); exactly one `payee` tag in form, the ledger's 64-hex payee ({@link readPayee},
+ * {@link PayeeError}); the settles tags in form for the zap's amount ({@link parseSettles}); exactly one `e` tag ({@link PayoutOfferError},
  * P3F10-5), and every receipt the ledger holds that a tag names of that offer; every single tag a positive msat; no pot or period named by two single tags; a range whose two ends the ledger both
  * holds being from an earlier period to a strictly later one, neither a pot; and no range end's period named by a
  * single tag of the zap, both through the period's final part (a range end that is not final is refused `not-final`,
@@ -655,7 +661,9 @@ function judgeOne(z: PayoutZap, l: Ledger, done: Settled): Omit<PayoutVerdict, "
 /** One zap against what the good tags of the zaps before it settled; throws {@link SettlesError} at zap level. */
 function judgePayout(z: PayoutZap, l: Ledger, done: Settled): { spans: Span[]; refused: TagRefusal[] } {
   if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
-  if (parsePayee(z.tags) !== l.payee()) throw new PayeeError();
+  const p = readPayee(z.tags);
+  if (p !== l.payee() || !isLowerHexOf(p, 32)) throw new PayeeError(); // a key payee: ln: is judgeLnPayouts'
+
   const ss = parseSettles(z.tags, z.amountMsat);
   const offer = payoutOffer(z.tags);
   const refs = new Map<string, ReceiptRef | undefined>();
@@ -814,11 +822,12 @@ export function parseLnPeriods(tags: readonly Tag[], amount: bigint): LnPeriod[]
  * The tags and amount of a payout zap to an `ln:` guest at Lightning address `guest` (SNP-04 §Lightning-address
  * guests): one `["payee", "ln:<guest>"]`, one `["e", <offer id>]` (P3F10-5) and one `period` tag per period paid
  * (each a positive msat), the amount their sum; the zap request's `p` is the guest's LNURL server's `nostrPubkey`. The offers' issuer signs the zap request: one any other key signs pays nothing. Throws
- * {@link ZapAmountError} for a sum past {@link MAX_ZAP_MSAT} (P3R14-AUD-01), then {@link SettlesError} when they would
+ * {@link PayeeError} first for a guest whose `ln:<guest>` {@link readPayee} does not read (mis-cased, not SNP-04 row
+ * 3's address, N2SF-39: every reader would refuse the zap), then {@link ZapAmountError} for a sum past {@link MAX_ZAP_MSAT} (P3R14-AUD-01), then {@link SettlesError} when they would
  * not parse.
  */
 export function lnGuestPayout(guest: string, periods: readonly LnPeriod[]): { amountMsat: bigint; tags: Tag[] } {
-  const tags: Tag[] = [["payee", `ln:${guest}`], ...(periods.length > 0 ? [["e", periods[0]!.offer]] : []), ...periods.map(lnPeriodTag)];
+  const tags: Tag[] = [["payee", lnPayee(guest)], ...(periods.length > 0 ? [["e", periods[0]!.offer]] : []), ...periods.map(lnPeriodTag)];
   const amountMsat = periods.reduce((s, p) => s + p.msat, 0n);
   if (amountMsat > MAX_ZAP_MSAT) throw new ZapAmountError(amountMsat);
   parseLnPeriods(tags, amountMsat);
@@ -899,7 +908,7 @@ function judgeLnOne(z: PayoutZap, guest: string, l: LnLedger, paid: Settled): Om
   let ps: LnPeriod[];
   try {
     if (!z.signer || z.signer !== l.issuer()) throw new PayoutSignerError();
-    if (parsePayee(z.tags) !== `ln:${guest}`) throw new PayeeError();
+    if (readPayee(z.tags) !== `ln:${guest}`) throw new PayeeError();
     ps = parseLnPeriods(z.tags, z.amountMsat);
   } catch (e) {
     if (e instanceof SettlesError) return { error: e, periods: [], refused: [], paidMsat: 0n };
@@ -950,9 +959,11 @@ export interface Sent {
 }
 
 /**
- * A list of the issuer's payments that is not a wallet's (Go `ErrSent`): a payment without a zap request or without its
- * signer (N2SF-34: the books tell the issuer's own payments by it, so a `Sent` built from wallet rows carries it), a payment
- * hash that is not 64 lowercase hex or listed twice, or an unknown state. A sibling of {@link SettlesError}, never a
+ * A list of the issuer's payments that is not a wallet's (Go `ErrSent`): a payment without a zap request or whose
+ * signer is not 64 lowercase hex (N2SF-34, N2SF-38: the books tell the issuer's own payments by it, so a `Sent` built
+ * from wallet rows carries it in that form — an npub, upper case or an empty column would make every own payment name
+ * nothing), a payment hash that is not 64 lowercase hex or listed twice, an unknown state — or an issuer key
+ * ({@link Ledger} `issuer`, {@link LnLedger} `issuer`) that is not 64 lowercase hex. A sibling of {@link SettlesError}, never a
  * kind of it (P3R9-UX-L03, as Go's `ErrSent` is not `ErrSettles`): corrupt wallet books are not a refused plan.
  */
 export class SentError extends Error {
@@ -967,7 +978,7 @@ function checkSent(sent: readonly Sent[]): void {
   const seen = new Set<string>();
   sent.forEach((s, i) => {
     if (!s || !s.zap) throw new SentError(`payment ${i} has no zap request`);
-    if (typeof s.zap.signer !== "string" || s.zap.signer === "") throw new SentError(`payment ${i}: zap request without its signer`);
+    if (typeof s.zap.signer !== "string" || !isLowerHexOf(s.zap.signer, 32)) throw new SentError(`payment ${i}: zap request signer not 64 lowercase hex`);
     if (typeof s.paymentHash !== "string" || !isLowerHexOf(s.paymentHash, 32)) throw new SentError(`payment ${i}: payment hash not 64 lowercase hex`);
     if (seen.has(s.paymentHash)) throw new SentError(`payment hash ${s.paymentHash} listed twice (one hash is one payment)`);
     if (s.state !== "pending" && s.state !== "settled" && s.state !== "failed") throw new SentError(`payment ${i}: unknown state ${JSON.stringify(s.state)}`);
@@ -981,7 +992,9 @@ function checkSent(sent: readonly Sent[]): void {
  * replica or a restore behind its own receipts), its `payee` tag cannot be read (none, two, renamed, mis-cased: it may
  * have paid this payee), or the msat of the tags its books read does not add up to the zap's amount (a tag of a later
  * version, such as `settles2`, or one not in form). Planning then could pay a period that payment paid, so nothing is
- * planned for the payee — any offer — until it clears; the caller alerts its operator. Receipts clear when the ledger
+ * planned until it clears — an own payment whose `payee` tag cannot be read refuses every payee's plan
+ * ({@link splitSent}: the books cannot tell whose it was), the others the payee's, on any offer; the caller alerts its
+ * operator. Receipts clear when the ledger
  * holds them (re-fetch the receipt from the relays it was published to); payments clear only when an SDK reads that
  * zap, so a payment whose tags no version reads (the issuer's own bug) stays books-behind for good (N2SF-35). The
  * operator MUST NOT mark a payment failed, or leave it out of `sent`, unless its wallet shows it failed: either names
@@ -1015,31 +1028,54 @@ class Behind {
 const addsUp = (z: PayoutZap, sum: bigint): boolean => typeof z.amountMsat === "bigint" && z.amountMsat === sum;
 
 /**
- * Whether `s` is a payment of a zap request the issuer signed for `payee` (its one `payee` tag). An issuer-signed
- * payment whose `payee` tag the books cannot read ({@link readPayee}: none, two, renamed, mis-cased) may have paid this
- * payee, so it goes to `b` (N2SF-34) and the plan is refused; one naming another payee names nothing.
+ * The issuer's wallet read once for a payout round (SNP-05 §Settling, N2SF-37; Go `SplitSent`). `sent` is every payout
+ * payment the issuer's wallet made — to any payee, never filtered by the caller: the `payee` tag is the only thing a
+ * payment carries that says whose it is, so a caller filtering by it would drop exactly the payments whose tag cannot
+ * be read. A non-payout payment (a tip, an order, an access payment) is never listed. It returns the issuer's own
+ * payments that are not failed by payee ({@link readPayee}: the 64-hex key, or `ln:<address>`), each in `sent`'s
+ * order: {@link planSettles} takes the bucket of its ledger's payee, {@link planLnPeriods} the bucket of `ln:<guest>`
+ * (a missing bucket is a payee never paid), so a round costs one pass over the wallet. A payment another key signed,
+ * and a failed one, names nothing and is in no bucket. Throws {@link SentError} for books that are not a wallet's or
+ * an issuer not 64 lowercase hex, and a {@link BooksBehindError} (no receipts) naming every own payment that is not
+ * failed and whose `payee` tag {@link readPayee} cannot read (none, two, renamed, mis-cased): it may have paid any
+ * payee, so the whole round — every payee, every offer — is refused until it clears.
  */
-function issuersOwn(s: Sent, issuer: string, payee: string, b: Behind): boolean {
-  if (s.zap.signer !== issuer) return false;
-  const p = readPayee(s.zap.tags);
-  if (p === undefined) b.payments.add(s.paymentHash);
-  return p !== undefined && p === payee;
+export function splitSent(sent: readonly Sent[], issuer: string): Map<string, Sent[]> {
+  checkSent(sent);
+  if (typeof issuer !== "string" || !isLowerHexOf(issuer, 32)) throw new SentError("issuer key not 64 lowercase hex");
+  const out = new Map<string, Sent[]>();
+  const b = new Behind();
+  for (const s of sent) {
+    if (s.state === "failed" || s.zap.signer !== issuer) continue;
+    let p: string;
+    try {
+      p = readPayee(s.zap.tags);
+    } catch (e) {
+      if (!(e instanceof PayeeError)) throw e;
+      b.payments.add(s.paymentHash);
+      continue;
+    }
+    const xs = out.get(p);
+    if (xs) xs.push(s);
+    else out.set(p, [s]);
+  }
+  b.check();
+  return out;
 }
 
 /** One held receipt as a span: its pot, or its period. */
 const refSpan = (r: ReceiptRef): Span => (r.pot ? { offer: r.offer, pot: true, from: 0, to: 0 } : { offer: r.offer, pot: false, from: r.period, to: r.period });
 
 /**
- * Every span the issuer's own payment `s` to the ledger's payee names, for its books (SNP-05 §Settling, N2SF-29): each
+ * Every span the issuer's own payment `s` to the ledger's payee (its {@link splitSent} bucket) names, for its books
+ * (SNP-05 §Settling, N2SF-29): each
  * `settles` tag in form (`readSettles`) on its own, whatever the rest of the zap (its count, its `e` tag) — a single
  * tag its receipt's pot or period, a range its periods from one end's to the other's (ends of another shape: each end
  * alone). What the books cannot read goes to `b` (N2SF-32): a receipt id the ledger does not hold (both ends of a
- * range are looked up), and the payment when its `payee` tag cannot be read ({@link issuersOwn}, N2SF-34) or its tags
- * in form do not add up to its zap's amount.
+ * range are looked up), and the payment when its tags in form do not add up to its zap's amount.
  */
 function named(s: Sent, l: Ledger, b: Behind): Span[] {
   const z = s.zap;
-  if (!issuersOwn(s, l.issuer(), l.payee(), b)) return [];
   const out: Span[] = [];
   let sum = 0n;
   const held = (id: string): ReceiptRef | undefined => {
@@ -1115,15 +1151,19 @@ function paidOf(spans: readonly Span[]): Settled {
  * (N2SF-29: a pot is no period, and no range ends at it); each pays what the ledger says the payee is owed for it ({@link Ledger} `owed`, P3F9-4: the amount the judges compare the tag with), a pot a positive msat (a
  * pot in a unit not settled by zap is refused). A run spans the periods between two due ones that the ledger answers
  * as all final, owing the payee nothing and unpaid (N2SF-27: one ledger call per pair of neighbours), so a payee owed
- * in alternate periods folds like one owed in every period; a period owing nothing may also be listed. `sent` is every payout
- * payment to the payee its own wallet made — the issuer's books are its own wallet, never zap receipts. The issuer never
+ * in alternate periods folds like one owed in every period; a period owing nothing may also be listed. `sent` is the issuer's
+ * wallet — every payout payment it made, to any payee, never filtered by the caller — or the ledger's payee's bucket of
+ * {@link splitSent} (call it once per round and hand each planner its bucket: one pass over the wallet per round,
+ * N2SF-37); the planner reads it with {@link splitSent} and keeps the payee's own: the issuer's books are its own
+ * wallet, never zap receipts. The ledger's payee is 64 lowercase hex (else {@link SettlesError}) and its issuer too
+ * (else {@link SentError}). The issuer never
  * judges its own payments (N2SF-29, as N2SF-24 for `ln:`): every period and pot named by a zap request it signed for
  * the payee whose payment the wallet does not show failed — settled or pending — is left out of `due`, each `settles`
  * tag in form on its own whatever the rest of its zap, so a ledger that answers otherwise later never makes it pay one
  * period twice, and a retry never folds a period that may be paid into a range. A failed payment names nothing. Books
  * it cannot read refuse the plan ({@link BooksBehindError}, N2SF-32, N2SF-34): such a payment names a receipt the
- * ledger does not hold, its `payee` tag cannot be read (every offer of the payee stops: `sent` is the payee's whole
- * wallet history), or its tags in form do not add up to its zap's amount.
+ * ledger does not hold, its `payee` tag cannot be read (every payee and every offer stops: {@link splitSent}),
+ * or its tags in form do not add up to its zap's amount.
  *
  * Then, of the open periods: with at most
  * {@link MAX_SETTLES} owed something, one tag each; past that one range folds the contiguous run with the most periods
@@ -1139,7 +1179,8 @@ function paidOf(spans: readonly Span[]): Settled {
  * each below `minSendable` — is carried (SNP-08 `below-min`). Only a period over the most, or every period at a server
  * taking no zap, is held. A period owing nothing (0 msat) is only ever named inside the range and never in `rest`, `held` or `carried`. Nothing
  * open owed something is no error (P3F9-5): no tags, nothing left, held or carried — a paid-up payee. A throw is always the caller's input, in this order: {@link SentError} for books that are not a
- * wallet's, {@link BooksBehindError} for books its ledger cannot read, and {@link SettlesError} for a due list that is not the ledger's — a due receipt that is not a held pot receipt or
+ * wallet's, {@link BooksBehindError} for books it cannot read ({@link splitSent}'s, then the payee's own), and
+ * {@link SettlesError} for a payee or due list that is not the ledger's — a payee not 64 lowercase hex, a due receipt that is not a held pot receipt or
  * final part of its period, a pot beside other receipts, due receipts of two offers, periods not ascending, a ledger amount below 0, or a pot owing
  * no msat (P3F9P-9).
  */
@@ -1150,11 +1191,13 @@ export function planSettles(
   minSendable: bigint | undefined,
   maxSendable: bigint | undefined,
 ): { tags: Settles[]; rest: Due[]; held: Due[]; carried: Due[] } {
-  checkSent(sent);
+  const own = splitSent(sent, l.issuer());
   const blocked: Span[] = [];
   const b = new Behind();
-  for (const s of sent) if (s.state !== "failed") blocked.push(...named(s, l, b));
+  for (const s of own.get(l.payee()) ?? []) blocked.push(...named(s, l, b));
   b.check();
+  // readPayee's key form: planSettles pays a receipt's 64-hex pay identity (N2SF-39)
+  if (!isLowerHexOf(l.payee(), 32)) throw new SettlesError("the ledger's payee is not 64 lowercase hex");
   const paid = paidOf(blocked);
   const open: OwedDue[] = [];
   let offer = "";
@@ -1209,8 +1252,9 @@ export interface LnDue {
  * something, by their starts, ascending; each pays the ledger's msat (P3R10-MON-02). A run spans the periods between
  * two due ones that the ledger answers as owing the guest nothing and that no payment names (N2SF-27: one
  * {@link LnLedger} `owed` call per pair of neighbours), so a guest owed in alternate periods folds like one owed in
- * every period; a period owing nothing may also be listed. `sent` is every payout payment to the guest its own wallet
- * made. The issuer never re-judges its own payments against its ledger (N2SF-24): every period named by a zap request
+ * every period; a period owing nothing may also be listed. `sent` is the issuer's wallet, every payout payment to any
+ * payee, or the bucket of `ln:<guest>` of {@link splitSent} (N2SF-37), as for {@link planSettles}; a guest whose
+ * `ln:<guest>` {@link readPayee} does not read is a {@link SettlesError} (N2SF-39). The issuer never re-judges its own payments against its ledger (N2SF-24): every period named by a zap request
  * it signed for the guest whose payment the wallet does not show failed — settled or pending —, each `period` tag on
  * its own whatever the rest of its zap (N2SF-29), is left out of `due`, whatever a judge would answer for that tag now;
  * a payment whose `payee` tag cannot be read or whose tags in form do not add up to its zap's amount refuses the plan
@@ -1223,8 +1267,7 @@ export interface LnDue {
  * <first start>, <last end>, <sum>]`, first in the list); a period owing nothing joins a run and is never in `rest`,
  * `held` or `carried`. Nothing open is no error (P3F9-5): no periods, nothing left, held or carried. Throws, in this
  * order, {@link SentError} for books that are not a wallet's, {@link BooksBehindError} for books it cannot read, and
- * {@link SettlesError} for a due list that is not the
- * ledger's: a start that is not one of the offer's ended periods, two offers, not strictly ascending.
+ * {@link SettlesError} for a guest or due list that is not the ledger's: a guest {@link readPayee} does not read, a start that is not one of the offer's ended periods, two offers, not strictly ascending.
  */
 export function planLnPeriods(
   due: readonly LnDue[],
@@ -1234,11 +1277,19 @@ export function planLnPeriods(
   minSendable: bigint | undefined,
   maxSendable: bigint | undefined,
 ): { periods: LnPeriod[]; rest: LnPeriod[]; held: LnPeriod[]; carried: LnPeriod[] } {
-  checkSent(sent);
+  const own = splitSent(sent, l.issuer());
+  let payee: string | undefined;
+  try {
+    payee = lnPayee(guest);
+  } catch (e) {
+    if (!(e instanceof PayeeError)) throw e;
+  }
   const named: Span[] = [];
   const b = new Behind();
-  for (const s of sent) if (s.state !== "failed" && issuersOwn(s, l.issuer(), `ln:${guest}`, b)) named.push(...lnNamed(s, b));
+  for (const s of (payee !== undefined && own.get(payee)) || []) named.push(...lnNamed(s, b));
   b.check();
+  // N2SF-39: a guest the readers cannot read (mis-cased): its own payments would name nothing
+  if (payee === undefined) throw new SettlesError(`guest ${JSON.stringify(guest)} is not an ln: address readPayee reads`);
   const paid = paidOf(named);
   const open: LnPeriod[] = [];
   due.forEach((d, i) => {

@@ -82,9 +82,9 @@ export type DueAt = Due & { readonly msat: bigint };
 export function dueLedger(due: readonly DueAt[], offer = "0f".repeat(32)): Ledger {
   const byId = new Map(due.map((d) => [d.receipt, d]));
   return {
-    issuer: () => "",
+    issuer: () => "a1".repeat(32), // 64 lowercase hex: splitSent refuses any other issuer (N2SF-38)
     serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
-    payee: () => "",
+    payee: () => "b2".repeat(32), // 64 lowercase hex: planSettles refuses any other payee (N2SF-39)
     receipt: (id) => {
       const d = byId.get(id);
       return d && { offer, pot: false, period: d.period, final: true };

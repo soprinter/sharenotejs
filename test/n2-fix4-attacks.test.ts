@@ -106,8 +106,8 @@ describe("SNP-05 §Settling: an own payment whose payee the books cannot read is
   it("readPayee: 64 lowercase hex or ln: and a non-empty lower-case address; nothing else", () => {
     expect(S.readPayee([["payee", PAYEE]])).toBe(PAYEE);
     expect(S.readPayee([["payee", `ln:${GUEST}`, "x"]])).toBe(`ln:${GUEST}`);
-    for (const [, pt] of UNREADABLE_KEY) expect(S.readPayee(pt), JSON.stringify(pt)).toBeUndefined();
-    for (const p of ["ln:", "LN:alice@ln.example", "ln:Alice@ln.example", "ln:ALICE@LN.EXAMPLE", "alice", "ln:İ@x"]) expect(S.readPayee([["payee", p]]), p).toBeUndefined();
+    for (const [, pt] of UNREADABLE_KEY) expect(() => S.readPayee(pt), JSON.stringify(pt)).toThrow(S.PayeeError);
+    for (const p of ["ln:", "LN:alice@ln.example", "ln:Alice@ln.example", "ln:ALICE@LN.EXAMPLE", "alice", "ln:İ@x"]) expect(() => S.readPayee([["payee", p]]), p).toThrow(S.PayeeError);
     expect(S.payoutRead({ amountMsat: 100n, tags: [["payee", "ln:Alice@ln.example"], ["e", OF], ["period", OF, "0", "3600", "100"]] })).toBeInstanceOf(S.PayeeError);
   });
 
@@ -129,7 +129,7 @@ describe("SNP-05 §Settling: a Sent without its signer is not a wallet's (N2SF-3
     const z = keyZap(20);
     const { signer: _s, ...noSigner } = z;
     for (const zz of [{ ...z, signer: "" }, noSigner as S.PayoutZap])
-      for (const st of ["settled", "pending", "failed"] as const) expect(() => plan(dueAll(3), [sentOf(zz, 20, st)]), st).toThrow(/zap request without its signer/);
+      for (const st of ["settled", "pending", "failed"] as const) expect(() => plan(dueAll(3), [sentOf(zz, 20, st)]), st).toThrow(/zap request signer not 64 lowercase hex/);
     const g = gridLnLedger(OF, ISSUER, 0, H, new Map([[0, 100n], [H, 100n]]));
     g.ended = 2 * H;
     const lz = { ...S.lnGuestPayout(GUEST, [{ offer: OF, start: 0, end: H, msat: 100n }]), id: id(0xe2), createdAt: 1, signer: "" };
