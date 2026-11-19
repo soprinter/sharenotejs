@@ -9,7 +9,7 @@ import * as snp06 from "../src/snp06/index.js";
 import { type DueAt, NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
 
 /** planSettles over a due list alone: an issuer whose wallet sent nothing (P3F8-1). */
-const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due), snp05.MAX_ZAP_MSAT);
+const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due), undefined, snp05.MAX_ZAP_MSAT);
 
 // ---------------------------------------------------------------------------------------------- SNP-03
 
@@ -103,14 +103,6 @@ describe("snp03 P3 R1: capabilities, price bound, unknown top-level keys, reason
         expect(text.length).toBeGreaterThan(0);
       }
     expect(Object.keys(snp03.UNUSABLE_TEXT)).toContain("group-id-taken");
-  });
-
-  it("min: an amount of 0 or less is nothing to pay, whatever the min", () => {
-    const pay = { d: "lightning", pay: [], relays: [], min: { amount: 1n, unit: "msat" } } as unknown as snp03.Pay;
-    expect(snp03.minDue(pay, 0n)).toBe("none");
-    expect(snp03.minDue(pay, -1n)).toBe("none");
-    expect(snp03.minDue(pay, 1n)).toBe("pay");
-    expect(snp03.minDue({ ...pay, min: undefined } as unknown as snp03.Pay, 0n)).toBe("none");
   });
 });
 
@@ -284,8 +276,8 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const r = planDue(many);
     expect(r.tags).toEqual([{ first: id(2), msat: 27n, last: id(29) }]); // trimmed to ends owed something; 10 inside
     expect(r.rest).toEqual([]);
-    expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [] });
-    expect(planDue([at(0, 0n), at(1, 0n)])).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
+    expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [], held: [] });
+    expect(planDue([at(0, 0n), at(1, 0n)])).toEqual({ tags: [], rest: [], held: [] }); // nothing owed: no error (P3F9-5)
     expect(() => planDue([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
   });
 

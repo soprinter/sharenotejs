@@ -288,7 +288,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   const sent = (z: S.PayoutZap, n: number, state: S.SentState, settledAt?: number | bigint): S.Sent => ({ zap: z, paymentHash: hash(n), state, ...(settledAt === undefined ? {} : { settledAt }) });
   const plan = (d: readonly S.Due[], s: S.Sent[] = [], l = ledger) => {
     try {
-      const p = S.planSettles(d, s, l, S.MAX_ZAP_MSAT);
+      const p = S.planSettles(d, s, l, undefined, S.MAX_ZAP_MSAT);
       return { tags: p.tags.map(S.settlesTag), rest: p.rest.map((x) => x.period) };
     } catch (e) {
       if (e instanceof S.SentError) return "sent";
@@ -323,7 +323,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
   it("SentError is not a SettlesError (P3R9-UX-L03): a caller catching refused plans never swallows corrupt books", () => {
     const e = (() => {
       try {
-        S.planSettles(due(1), [sent(req(1, [single(1)]), 1, "settled", 1), sent(req(2, [single(1)]), 1, "failed")], ledger, S.MAX_ZAP_MSAT);
+        S.planSettles(due(1), [sent(req(1, [single(1)]), 1, "settled", 1), sent(req(2, [single(1)]), 1, "failed")], ledger, undefined, S.MAX_ZAP_MSAT);
       } catch (x) {
         return x;
       }
@@ -374,11 +374,11 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     const OFFER = "0f".repeat(32);
     const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === OFFER && s % 10 === 0 ? { end: s + 10, msat: 5n } : undefined) };
     const p0 = { offer: OFFER, start: 0, end: 10, msat: 5n };
-    expect(S.planLnPeriods([], [], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [] });
+    expect(S.planLnPeriods([], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [] });
     const z = { ...S.lnGuestPayout("g@ex.com", [p0]), id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
-    expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [] });
-    expect(() => S.planLnPeriods([{ offer: OFFER, start: 5 }], [], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
-    expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
+    expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [] });
+    expect(() => S.planLnPeriods([{ offer: OFFER, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
+    expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
   });
 
   it("scale (P3F9-7, P3R9-LAT-01): 20 000 settled payments plan in well under 2 s, linear in the history", () => {
@@ -387,7 +387,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     const sentAll: S.Sent[] = [];
     for (let i = 1; i <= H; i++) sentAll.push(sent(req(i, [single(i)]), i, "settled", i));
     const t0 = performance.now();
-    const r = S.planSettles(due(H + 1), sentAll, big, S.MAX_ZAP_MSAT);
+    const r = S.planSettles(due(H + 1), sentAll, big, undefined, S.MAX_ZAP_MSAT);
     expect(performance.now() - t0).toBeLessThan(2000); // cold, as a caller meets it
     expect(r.tags.map(S.settlesTag)).toEqual([single(H + 1)]);
     // linear: four times the history costs about 4×, far under the 16× of the old per-span copy (quadratic); best of 3
@@ -396,7 +396,7 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
       let m = Infinity;
       for (let k = 0; k < 3; k++) {
         const t = performance.now();
-        S.planSettles(due(H + 1), xs, big, S.MAX_ZAP_MSAT);
+        S.planSettles(due(H + 1), xs, big, undefined, S.MAX_ZAP_MSAT);
         m = Math.min(m, performance.now() - t);
       }
       return Math.max(m, 1);

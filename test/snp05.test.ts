@@ -292,11 +292,14 @@ describe("snp05 settles (snp05.json)", () => {
     throw e;
   };
 
+  // a server bound (N2SF-1/4): a decimal, or absent
+  const bound = (s: string | undefined) => (s === undefined ? undefined : BigInt(s));
+
   it.each(cases("plan_settles"))("$case", (c) => {
     let out: unknown;
     try {
-      const p = S.planSettles(c.owed, sentOf(c), ledgerOf(c), BigInt(c.max_sendable));
-      out = { tags: p.tags.map(S.settlesTag), rest: p.rest.map((d) => d.period) };
+      const p = S.planSettles(c.owed, sentOf(c), ledgerOf(c), bound(c.min_sendable), bound(c.max_sendable));
+      out = { tags: p.tags.map(S.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period) };
     } catch (e) {
       out = planError(e);
     }
@@ -308,8 +311,8 @@ describe("snp05 settles (snp05.json)", () => {
     const list = (xs: S.LnPeriod[]) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
     let out: unknown;
     try {
-      const p = S.planLnPeriods(due, sentOf(c), c.guest, lnLedgerOf(c), BigInt(c.max_sendable));
-      out = { periods: list(p.periods), rest: list(p.rest) };
+      const p = S.planLnPeriods(due, sentOf(c), c.guest, lnLedgerOf(c), bound(c.min_sendable), bound(c.max_sendable));
+      out = { periods: list(p.periods), rest: list(p.rest), held: list(p.held) };
     } catch (e) {
       out = planError(e);
     }
@@ -362,10 +365,10 @@ describe("snp05 settles (snp05.json)", () => {
       fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 53n }), { minLength: 1, maxLength: 80 }), (msats) => {
         const owed = msats.map((m, i) => ({ receipt: id(i + 1), period: i, msat: m }));
         if (msats.every((m) => m === 0n)) {
-          expect(S.planSettles(owed, [], dueLedger(owed), S.MAX_ZAP_MSAT)).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
+          expect(S.planSettles(owed, [], dueLedger(owed), undefined, S.MAX_ZAP_MSAT)).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
           return;
         }
-        const { tags: ss, rest } = S.planSettles(owed, [], dueLedger(owed), S.MAX_ZAP_MSAT);
+        const { tags: ss, rest } = S.planSettles(owed, [], dueLedger(owed), undefined, S.MAX_ZAP_MSAT);
         for (const t of ss) if (t.last === undefined) expect(t.msat > 0n).toBe(true); // a 0-msat period is never a single tag
         const total = msats.reduce((a, b) => a + b, 0n);
         expect(ss.length).toBeLessThanOrEqual(S.MAX_SETTLES);

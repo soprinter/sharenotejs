@@ -45,7 +45,6 @@ export type AnnouncementFailure =
   | "groups"
   | "payment"
   | "pay"
-  | "min"
   | "relay"
   | "expiration"
   | "created-at-range";
@@ -308,8 +307,6 @@ export interface Destination {
 export interface Pay {
   /** Destinations, preferred first. */
   readonly pay: readonly Destination[];
-  /** The smallest payment wanted, `unit` exactly `msat` or `sat` (any other unit is not valid, P3R14-EXT-01). */
-  readonly min?: { readonly amount: bigint; readonly unit: string };
   readonly relays: readonly string[];
   /** A description for people; absent ⇒ empty. */
   readonly content?: string;
@@ -327,7 +324,6 @@ export interface PayAnnouncement extends Pay {
 /** The unsigned pay announcement. Throws when the content would not validate. */
 export function payTemplate(p: Pay, createdAt: number): EventTemplate {
   const tags: Tag[] = [["d", LIGHTNING], ...p.pay.map((x) => ["pay", x.method, x.destination])];
-  if (p.min) tags.push(["min", p.min.amount.toString(), p.min.unit]);
   for (const r of p.relays) tags.push(["relay", r]);
   const t = { kind: KIND_PAY, created_at: createdAt, tags: withExpiration(tags, p.expiration), content: p.content ?? "" };
   const r = readPay(t);
@@ -335,8 +331,9 @@ export function payTemplate(p: Pay, createdAt: number): EventTemplate {
   return t;
 }
 
-/** Validates a signed pay announcement (SNP-03 §Pay): its `d` exactly `lightning` (P3F13-3), then its pay, min,
- * relay and expiration rules. */
+/** Validates a signed pay announcement (SNP-03 §Pay): its `d` exactly `lightning` (P3F13-3), then its pay, relay
+ * and expiration rules. There is no `min` tag (N2SF-1: the smallest payment is the payee server's `minSendable`,
+ * SNP-05 §Settling); a tag of another name is ignored. */
 export function parsePay(e: unknown): Parsed<PayAnnouncement> {
   if (createdAtOutOfRange(e)) return { ok: false, reason: "created-at-range" };
   if (!verifyEvent(e)) return { ok: false, reason: "signature" };
@@ -467,17 +464,9 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
     pay.push({ method, destination });
   }
   if (pays.length === 0) return { ok: false, reason: "pay" };
-  const mins = tagsNamed(e.tags, "min");
-  if (mins.length > 1) return { ok: false, reason: "min" };
-  let min: Pay["min"];
-  if (mins.length === 1) {
-    const [amount, unit] = mins[0]!;
-    if (amount === undefined || !isDecimal(amount) || unit === undefined || !Object.hasOwn(MSAT_PER, unit)) return { ok: false, reason: "min" };
-    min = { amount: BigInt(amount), unit };
-  }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
   if (!validRelays(relays)) return { ok: false, reason: "relay" };
-  return { ok: true, value: { pay, ...(min ? { min } : {}), relays, content: e.content, ...expirationOf(exp.value) } };
+  return { ok: true, value: { pay, relays, content: e.content, ...expirationOf(exp.value) } };
 }
 
 /** The first lightning destination: where a payer pays by this announcement; `undefined` ⇒ it pays nothing. */
@@ -494,27 +483,6 @@ export function chooseDestination(p: Pay, supported: Iterable<string>): Destinat
 /** The query for where to pay `identity`: its `lightning` announcement (SNP-03 §Pay, P3F13-3). */
 export function payFilter(identity: string): Filter {
   return { kinds: [KIND_PAY], authors: [identity], "#d": [LIGHTNING] };
-}
-
-/** What a payer does with a payment to a pay announcement, by its `min` (SNP-03 §Pay): `pay` it, `carry` it over to
- * the next payment (below `min`), or `none` — a payment of 0: nothing to pay, no zap of 0 msat is sent. */
-export type Due = "pay" | "carry" | "none";
-
-/** The msat in one of each unit a `min` is written in (1 sat = 1000 msat): {@link parsePay} refuses any other unit,
- * compared byte for byte (`SAT` is not `sat`; P3R14-EXT-01). */
-const MSAT_PER: Readonly<Record<string, bigint>> = { sat: 1000n, msat: 1n };
-
-/**
- * Compares a payment of `msat` with `p`'s `min` (SNP-03 §Pay): every payment by a pay announcement is a zap, in msat,
- * and a `min` is in `msat` or `sat` (P3R14-EXT-01). A zero or negative payment is nothing to pay: `none` (a zap's
- * amount is positive).
- */
-export function minDue(p: Pay, msat: bigint): Due {
-  if (msat <= 0n) return "none";
-  if (!p.min) return "pay";
-  const per = Object.hasOwn(MSAT_PER, p.min.unit) ? MSAT_PER[p.min.unit] : undefined;
-  if (per === undefined) return "none"; // parsePay never yields one
-  return msat < p.min.amount * per ? "carry" : "pay";
 }
 
 // ---------------------------------------------------------------------------------------------- versions

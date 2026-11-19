@@ -139,7 +139,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
   const sent = (z: S.PayoutZap, n: number, state: S.SentState, settledAt?: number | bigint): S.Sent => ({ zap: z, paymentHash: hash(n), state, ...(settledAt === undefined ? {} : { settledAt }) });
   const plan = (d: DueAt[], s: S.Sent[]) => {
     try {
-      const p = S.planSettles(d, s, ledger, S.MAX_ZAP_MSAT);
+      const p = S.planSettles(d, s, ledger, undefined, S.MAX_ZAP_MSAT);
       return { tags: p.tags.map(S.settlesTag), rest: p.rest.map((x) => x.period) };
     } catch (e) {
       return e instanceof S.SentError ? "sent" : e instanceof S.SettlesError ? "settles" : (() => { throw e; })();
@@ -149,7 +149,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
 
   it("the old owed-only planner is gone (PREFER DELETION): one entry point, fed the wallet", () => {
     expect("planOwed" in S).toBe(false);
-    expect(S.planSettles.length).toBe(4); // due, sent, ledger, the payee server's maxSendable (P3R14-MON-01)
+    expect(S.planSettles.length).toBe(5); // due, sent, ledger, the payee server's minSendable and maxSendable (P3R14-MON-01, N2SF-1)
     expect(plan(due(1, 2), [])).toEqual({ tags: [single(1), single(2)], rest: [] });
   });
 
@@ -213,7 +213,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     expect(plan([{ receipt: id(3), period: 4, msat: 10n }], [])).toBe("settles"); // another period
     expect(plan([{ receipt: id(99_000), period: 3, msat: 10n }], [])).toBe("settles"); // not held
     const two: S.Ledger = { ...ledger, receipt: (r) => (r === id(9) ? { offer: OP, pot: false, period: 9, final: true } : ledger.receipt(r)) };
-    expect(() => S.planSettles(due(1, 9), [], two, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError);
+    expect(() => S.planSettles(due(1, 9), [], two, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError);
   });
 
   it("planLnPeriods: the 24 oldest open, pending and already-paid out, a short payment and a failed one owed again", () => {
@@ -223,23 +223,24 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
     const zap = (ps: S.LnPeriod[]) => ({ ...S.lnGuestPayout("g@ex.com", ps), id: id(1), createdAt: 1, signer: ISSUER });
     const starts = (r: { periods: S.LnPeriod[]; rest: S.LnPeriod[] }) => [r.periods.map((p) => p.start), r.rest.map((p) => p.start)];
     const s = (ps: S.LnPeriod[], n: number, state: S.SentState, at?: number) => sent(zap(ps), n, state, at);
-    expect(starts(S.planLnPeriods(periods, [], "g@ex.com", ln, S.MAX_ZAP_MSAT))).toEqual([periods.slice(0, 24).map((p) => p.start), [240, 250, 260, 270, 280, 290]]);
+    expect(starts(S.planLnPeriods(periods, [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT))).toEqual([periods.slice(0, 24).map((p) => p.start), [240, 250, 260, 270, 280, 290]]);
     const r = S.planLnPeriods(
       periods,
       [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 2, "pending"), s([periods[2]!], 3, "failed"), s([{ ...periods[3]!, msat: 4n }], 4, "settled", 2), s([periods[0]!, periods[4]!], 5, "settled", 3)],
       "g@ex.com",
       ln,
+      undefined,
       S.MAX_ZAP_MSAT,
     );
     // 0 settled; 1 pending; 2 failed (owed again); 3 paid 1 msat short (owed again); 4 settled by the tag beside an already-paid one
     expect(starts(r)[0]!.slice(0, 3)).toEqual([20, 30, 50]);
-    expect(() => S.planLnPeriods(periods, [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 1, "pending")], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
-    expect(() => S.planLnPeriods([{ offer: O, start: 5 }], [], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
-    expect(() => S.planLnPeriods([periods[1]!, periods[0]!], [], "g@ex.com", ln, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not ascending
-    expect(starts(S.planLnPeriods([periods[0]!], [s([periods[0]!], 1, "pending")], "g@ex.com", ln, S.MAX_ZAP_MSAT))).toEqual([[], []]); // nothing open: no error (P3F9-5)
+    expect(() => S.planLnPeriods(periods, [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 1, "pending")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
+    expect(() => S.planLnPeriods([{ offer: O, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
+    expect(() => S.planLnPeriods([periods[1]!, periods[0]!], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not ascending
+    expect(starts(S.planLnPeriods([periods[0]!], [s([periods[0]!], 1, "pending")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT))).toEqual([[], []]); // nothing open: no error (P3F9-5)
     // another guest's pending payment names nothing for this guest
     const other = { ...S.lnGuestPayout("h@ex.com", [periods[0]!]), id: id(1), createdAt: 1, signer: ISSUER };
-    expect(starts(S.planLnPeriods([periods[0]!], [sent(other, 1, "pending")], "g@ex.com", ln, S.MAX_ZAP_MSAT))).toEqual([[0], []]);
+    expect(starts(S.planLnPeriods([periods[0]!], [sent(other, 1, "pending")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT))).toEqual([[0], []]);
   });
 });
 

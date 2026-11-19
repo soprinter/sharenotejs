@@ -9,7 +9,7 @@ import { toHex } from "../bytes.js";
 import { type EventTemplate, type UnsignedEvent, eventId, createdAtOutOfRange } from "../nostr.js";
 import { KIND_ORDER, type Order, type Reason, type Terms, isOverLimit, orderCap, parseOrder, parseService, rumorExpiration, validateOrder } from "./order.js";
 import { type Quote, quoteTemplate } from "./quote.js";
-import { type Settled, received } from "../snp05/zap.js";
+import { MAX_ZAP_MSAT, type Settled, received } from "../snp05/zap.js";
 import { type OrderState, type Status, isFinal, statusTemplate } from "./status.js";
 
 /** How long a provider keeps a quoted or queued order after it is done or failed, at least: 30 days, in seconds. */
@@ -248,7 +248,9 @@ function sortRecords(rs: PaymentRecord[]): PaymentRecord[] {
 /** An order quoted and not paid or ended. */
 const quoted = (e: Held): boolean => Boolean(e.quote) && !e.paid && e.state === undefined;
 
-/** A pricer that threw, or a price that is not positive or above the announced cap (a provider MUST NOT ask more): nothing is sent and the order is not held. */
+/** A pricer that threw, or a price that is not positive, above the announced cap (a provider MUST NOT ask more) or past
+ * {@link MAX_ZAP_MSAT} (no zap can pay it, so the quote would not be valid, N2SF-2): nothing is sent and the order is
+ * not held. */
 export class PriceError extends Error {
   constructor(readonly cause: unknown) {
     super(`snp06: price the quote: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -382,7 +384,7 @@ export class OrderBook {
   /**
    * A received `kind:1724` rumor at `now`. When a quote is due, `price` sets its amount in msat; the decision is
    * taken again once it is priced, so concurrent calls never make a second order. A pricer that throws, or a price
-   * not positive or above the cap, rejects with a {@link PriceError}: nothing is sent and the order is not held.
+   * not positive, above the cap or past {@link MAX_ZAP_MSAT}, rejects with a {@link PriceError}: nothing is sent and the order is not held.
    */
   async receive(r: UnsignedEvent, now: number, price: QuotePricer): Promise<ProviderMessage[]> {
     const id = eventId(r);
@@ -396,8 +398,8 @@ export class OrderBook {
       }
       if (amount === undefined) return [];
       const ceiling = capMsat(d);
-      if (typeof amount !== "bigint" || amount <= 0n || (ceiling !== undefined && amount > ceiling))
-        throw new PriceError(new Error("the price is not positive, or above the announced cap"));
+      if (typeof amount !== "bigint" || amount <= 0n || amount > MAX_ZAP_MSAT || (ceiling !== undefined && amount > ceiling))
+        throw new PriceError(new Error("the price is not positive, above the announced cap, or past the most one zap carries"));
       d = decide(this.cfg, this.orders.has(id), r, now, this.open()); // the book may have changed meanwhile
     }
     const fresh = { id, customer: r.pubkey, expiration: rumorExpiration(r) ?? 0, taken: false, paid: false, notes: [] as string[] };

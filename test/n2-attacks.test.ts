@@ -1,12 +1,12 @@
 // N2 SDK follow-up, JS side (sharenote-e2e reviews/n2/n2-sdk-port-list.md; go-sharenote p3fix14 tests): one test per
 // new rule, beside the vectors the CLI and the vector tests already run (snp05.json plan_settles / plan_ln_periods at
-// max_sendable, snp06.json quote edges and where_to_pay of a bad Pay, snp03.json payment_msat and min unit edges).
+// max_sendable, snp06.json quote edges and where_to_pay of a bad Pay; the Pay min, deleted in R1, see n2sf-attacks).
 // Each names the rule it pins: SNPS-0001/0022 (P3R14-MON-01, P3R10-MON-02), P3R14-AUD-01, SNPS-0002 (P3R14-COR-01),
 // SNPS-0003 (P3R14-EXT-01), GO-SHARENOTE-0002/0015 (P3R14-LAT-01/02).
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { type Rumor, type Tag, makeRumor, rumorSize, signEvent, tagSize } from "../src/nostr.js";
-import { KIND_PAY, minDue, parsePay, payTemplate } from "../src/snp03/index.js";
+import { KIND_PAY, parsePay, payTemplate } from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
 import { KIND_QUOTE, parseQuote, quoteTemplate } from "../src/snp06/index.js";
 import { KIND_REPORT, type Report, ReportItemSizeError, checkReport, parseReport, reportRumors } from "../src/snp08/index.js";
@@ -25,7 +25,7 @@ function owing(msats: readonly bigint[]): { due: DueAt[]; l: S.Ledger } {
   const due = msats.map((m, k) => ({ receipt: id(k + 1), period: k, msat: m }));
   return { due, l: { ...dueLedger(due, OF), issuer: () => ISSUER, payee: () => PAYEE } };
 }
-const plan = (o: { due: DueAt[]; l: S.Ledger }, cap: bigint, sent: S.Sent[] = []) => S.planSettles(o.due, sent, o.l, cap);
+const plan = (o: { due: DueAt[]; l: S.Ledger }, cap: bigint, sent: S.Sent[] = []) => S.planSettles(o.due, sent, o.l, undefined, cap);
 const sum = (ts: readonly { msat: bigint }[]) => ts.reduce((s, t) => s + t.msat, 0n);
 /** The periods a plan's tags name (a range every period between its ends). */
 const named = (ts: readonly S.Settles[]): number[] =>
@@ -72,17 +72,19 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
     expect(q.rest.length).toBe(71);
   });
 
-  it("attack: a period past the cap on its own is left and never blocks the later, smaller ones", () => {
+  it("attack: a period past the cap on its own is held (N2SF-4) and never blocks the later, smaller ones", () => {
     const p = plan(owing([1000n, 10n, 10n, 10n]), 500n);
     expect(p.tags.map((t) => t.first)).toEqual([id(2), id(3), id(4)]);
-    expect(p.rest).toEqual([{ receipt: id(1), period: 0 }]);
-    // nothing fits at all: no tag, everything left (never an error)
-    expect(plan(owing([1000n, 2000n]), 500n)).toEqual({ tags: [], rest: [{ receipt: id(1), period: 0 }, { receipt: id(2), period: 1 }] });
+    expect(p.rest).toEqual([]);
+    expect(p.held).toEqual([{ receipt: id(1), period: 0 }]);
+    // nothing fits at all: no tag, everything held (never an error)
+    expect(plan(owing([1000n, 2000n]), 500n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(2), period: 1 }] });
   });
 
-  it("refused input: a maxSendable of 0, below 0, absent or not a bigint is the settles error", () => {
-    const o = owing([5n, 5n]);
-    for (const m of [0n, -1n, undefined, 100, "100"]) expect(() => S.planSettles(o.due, [], o.l, m as never), String(m)).toThrow(S.SettlesError);
+  it("a maxSendable of 0, below 0, absent or not a bigint is a server no zap can pay: every period held, no error (N2SF-4)", () => {
+    const o = owing([5n, 0n, 5n]);
+    for (const m of [0n, -1n, undefined, 100, "100"])
+      expect(S.planSettles(o.due, [], o.l, undefined, m as never), String(m)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }] });
   });
 
   it("attack (low-cap or malicious payee server): retrying after each payout pays every period that fits, never past the cap, never twice", () => {
@@ -94,8 +96,9 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
     const paid = new Set<number>();
     for (let round = 0; round < 200; round++) {
       const p = plan(o, cap, sent);
+      expect(p.held).toEqual([{ receipt: id(51), period: 50 }]);
       if (p.tags.length === 0) {
-        expect(p.rest).toEqual([{ receipt: id(51), period: 50 }]);
+        expect(p.rest).toEqual([]);
         expect(paid.size).toBe(99);
         return;
       }
@@ -110,7 +113,7 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
     throw new Error("no end");
   });
 
-  it("property: within the cap and 24 tags; every owed period in the tags or left, once; an empty plan only when nothing fits alone", () => {
+  it("property: within the cap and 24 tags; every owed period in the tags, left or held, once; held exactly those past the cap", () => {
     fc.assert(
       fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 40n }), { minLength: 1, maxLength: 80 }), fc.bigInt({ min: 1n, max: 1n << 44n }), (msats, cap) => {
         const o = owing(msats);
@@ -119,8 +122,10 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
         expect(p.tags.length).toBeLessThanOrEqual(S.MAX_SETTLES);
         const inTags = named(p.tags).filter((k) => msats[k]! > 0n);
         const left = p.rest.map((d) => d.period);
+        const held = p.held.map((d) => d.period);
         const owed = msats.flatMap((m, k) => (m > 0n ? [k] : []));
-        expect([...inTags, ...left].sort((a, b) => a - b)).toEqual(owed);
+        expect([...inTags, ...left, ...held].sort((a, b) => a - b)).toEqual(owed);
+        expect(held).toEqual(owed.filter((k) => msats[k]! > cap));
         for (const k of left) expect(msats[k]! > 0n).toBe(true);
         if (p.tags.length === 0) for (const k of owed) expect(msats[k]! > cap).toBe(true);
         if (p.tags.length > 0) expect(S.parseSettles(p.tags.map(S.settlesTag), sum(p.tags))).toEqual(p.tags);
@@ -167,7 +172,7 @@ describe("SNP-05 ln: guests: the plan takes end and msat from the ledger, drops 
   const due: S.LnDue[] = Array.from({ length: 24 }, (_, k) => ({ offer: OF, start: k * 3600 }));
 
   it("20 planned at 100 000 000, a period owing 0 neither planned nor left, the ledger's end and msat", () => {
-    const p = S.planLnPeriods(due, [], "alice@ln.example", ln, 100_000_000n);
+    const p = S.planLnPeriods(due, [], "alice@ln.example", ln, undefined, 100_000_000n);
     expect([p.periods.length, p.rest.length]).toEqual([20, 3]);
     expect(p.periods[0]).toEqual({ offer: OF, start: 0, end: 3600, msat: 5_000_000n });
     expect(p.periods[3]!.start).toBe(4 * 3600);
@@ -177,28 +182,31 @@ describe("SNP-05 ln: guests: the plan takes end and msat from the ledger, drops 
 
   it("attack: the caller's own end and msat are never read (a due entry carries none that counts)", () => {
     const forged = due.map((d) => ({ ...d, end: d.start + 1, msat: 1n }));
-    expect(S.planLnPeriods(forged, [], "alice@ln.example", ln, 100_000_000n).periods[0]).toEqual({ offer: OF, start: 0, end: 3600, msat: 5_000_000n });
+    expect(S.planLnPeriods(forged, [], "alice@ln.example", ln, undefined, 100_000_000n).periods[0]).toEqual({ offer: OF, start: 0, end: 3600, msat: 5_000_000n });
   });
 
-  it("a period past the cap on its own waits; the others go", () => {
+  it("a period past the cap on its own is held (N2SF-4); the others go", () => {
     const big = new Map(periods);
     big.set(0, { end: 3600, msat: 200_000_000n });
     const l2 = { ...ln, owed: (o: string, s: number) => (o === OF ? big.get(s) : undefined) };
-    const p = S.planLnPeriods(due, [], "alice@ln.example", l2, 100_000_000n);
-    expect([p.periods.length, p.periods[0]!.start, p.rest.length, p.rest[0]!.start]).toEqual([20, 3600, 3, 0]);
+    const p = S.planLnPeriods(due, [], "alice@ln.example", l2, undefined, 100_000_000n);
+    expect([p.periods.length, p.periods[0]!.start, p.rest.length, p.held.map((x) => x.start)]).toEqual([20, 3600, 2, [0]]);
   });
 
   it("two periods of 5·10^17 at MAX_ZAP_MSAT: one planned, one left", () => {
     const l3: S.LnLedger = { ...ln, owed: (o, s) => (o === OF && (s === 0 || s === 3600) ? { end: s + 3600, msat: 5n * 10n ** 17n } : undefined) };
-    const p = S.planLnPeriods(due.slice(0, 2), [], "alice@ln.example", l3, MAX);
+    const p = S.planLnPeriods(due.slice(0, 2), [], "alice@ln.example", l3, undefined, MAX);
     expect([p.periods.length, p.rest.length]).toEqual([1, 1]);
   });
 
-  it("refused input: maxSendable 0 / absent, a start not the ledger's, a ledger msat below 0", () => {
-    for (const m of [0n, undefined]) expect(() => S.planLnPeriods(due, [], "alice@ln.example", ln, m as never)).toThrow(S.SettlesError);
-    expect(() => S.planLnPeriods([{ offer: OF, start: 5 }], [], "alice@ln.example", ln, MAX)).toThrow(S.SettlesError);
+  it("maxSendable 0 / absent holds every period (N2SF-4); refused input: a start not the ledger's, a ledger msat below 0", () => {
+    for (const m of [0n, undefined]) {
+      const p = S.planLnPeriods(due, [], "alice@ln.example", ln, undefined, m);
+      expect([p.periods.length, p.rest.length, p.held.length]).toEqual([0, 0, 23]);
+    }
+    expect(() => S.planLnPeriods([{ offer: OF, start: 5 }], [], "alice@ln.example", ln, undefined, MAX)).toThrow(S.SettlesError);
     const neg: S.LnLedger = { ...ln, owed: () => ({ end: 3600, msat: -1n }) };
-    expect(() => S.planLnPeriods([{ offer: OF, start: 0 }], [], "alice@ln.example", neg, MAX)).toThrow(S.SettlesError);
+    expect(() => S.planLnPeriods([{ offer: OF, start: 0 }], [], "alice@ln.example", neg, undefined, MAX)).toThrow(S.SettlesError);
   });
 });
 
@@ -215,30 +223,17 @@ describe("SNP-06 step 1: a quote amount past MAX_ZAP_MSAT is not a valid quote (
 
 // ---------------------------------------------------------------------------------------------- SNP-03 Pay min
 
-describe("SNP-03 §Pay: min in msat or sat only; minDue takes a payment in msat (SNPS-0003, P3R14-EXT-01, deletion)", () => {
-  const pay = (min: string[]) =>
-    signEvent({ kind: KIND_PAY, created_at: NOW, tags: [["d", "lightning"], ["pay", "lightning", "alice@ln.example"], min], content: "" }, sk(SK.ALICE));
-  it("msat and sat read; usd, btc, SAT, lightning-msat, an empty unit and no unit are not valid", () => {
-    for (const u of ["msat", "sat"]) expect(parsePay(pay(["min", "2", u])).ok, u).toBe(true);
-    for (const m of [["min", "2", "usd"], ["min", "2", "btc"], ["min", "2", "SAT"], ["min", "2", "lightning-msat"], ["min", "2", ""], ["min", "2"], ["min", "2", "toString"], ["min", "2", "__proto__"]])
-      expect(parsePay(pay(m)), JSON.stringify(m)).toEqual({ ok: false, reason: "min" });
-  });
-
-  it("the builder refuses every other unit, so no signed announcement carries one", () => {
-    for (const [unit, ok] of [["msat", true], ["sat", true], ["usd", false], ["SAT", false], ["lightning-msat", false], ["", false]] as const) {
-      const build = () => payTemplate({ pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 2n, unit }, relays: [] }, NOW);
-      if (ok) expect(build, unit).not.toThrow();
-      else expect(build, unit).toThrow(TypeError);
+describe("SNP-03 §Pay: no min (SNPS-0038, N2SF-1, deletion)", () => {
+  const pay = (...extra: string[][]) =>
+    signEvent({ kind: KIND_PAY, created_at: NOW, tags: [["d", "lightning"], ["pay", "lightning", "alice@ln.example"], ...extra], content: "" }, sk(SK.ALICE));
+  it("a min tag of any shape, once or twice, is ignored and never rebuilt", () => {
+    for (const m of [["min", "2", "msat"], ["min", "2", "usd"], ["min", "2", "SAT"], ["min", "2"], ["min"], ["min", "-0", "sat"], ["min", "__proto__", "toString"]]) {
+      const p = parsePay(pay(m, m));
+      expect(p.ok, JSON.stringify(m)).toBe(true);
+      if (!p.ok) continue;
+      expect(Object.hasOwn(p.value, "min"), JSON.stringify(m)).toBe(false);
+      expect(payTemplate(p.value, NOW).tags.filter((t) => t[0] === "min"), JSON.stringify(m)).toEqual([]);
     }
-  });
-
-  it("minDue: carry below min × (1000 for sat, 1 for msat), pay at it, none for a payment ≤ 0", () => {
-    const sat = { pay: [], relays: [], min: { amount: 2n, unit: "sat" } };
-    expect([minDue(sat, 1999n), minDue(sat, 2000n), minDue(sat, 0n), minDue(sat, -5n)]).toEqual(["carry", "pay", "none", "none"]);
-    const msat = { pay: [], relays: [], min: { amount: 2n, unit: "msat" } };
-    expect([minDue(msat, 1n), minDue(msat, 2n)]).toEqual(["carry", "pay"]);
-    expect(minDue({ pay: [], relays: [], min: { amount: 1n, unit: "usd" } }, 5n)).toBe("none"); // a min no reader reads pays nothing
-    expect(minDue.length).toBe(2);
   });
 });
 

@@ -159,7 +159,6 @@ function payOut(ev) {
     valid: true,
     address: snp03.address(ev),
     pay: x.pay.map((d) => [d.method, d.destination]),
-    min: x.min ? [x.min.amount.toString(), x.min.unit] : null,
     relays: [...x.relays],
     content: x.content,
   };
@@ -190,21 +189,12 @@ function snp03File(v) {
     provider_url: (v.provider_url ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) })),
     tag_edges: list((v.tag_edges ?? []).map((c) => ({ case: c.case, valid: announcementValid(c.announcement) }))),
     versions: (v.versions ?? []).map((c) => ({ case: c.case, ...versionsOut(c.address, c.events) })),
-    min_payments: (v.min_payments ?? []).map((c) => ({ case: c.case, due: minDueOut(c.announcement, c.payment_msat) })),
   };
 }
 
 /** The newest version at the address (its id, null when none) and whether the address has a valid announcement. */
 function versionsOut(addr, events) {
   return { newest: snp03.newestVersion(events, addr)?.id ?? null, valid: snp03.currentAnnouncement(events, addr, REG)?.ok ?? false };
-}
-
-/** What a payer does with a payment of `msat` (a decimal string; P3R14-EXT-01: a payment by a Pay announcement is a zap, in msat). */
-function minDueOut(announcement, msat) {
-  const p = snp03.parsePay(announcement);
-  if (!p.ok) throw new Error(`pay announcement: ${p.reason}`);
-  if (typeof msat !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(msat)) throw new Error(`payment_msat: ${JSON.stringify(msat)}`);
-  return snp03.minDue(p.value, BigInt(msat));
 }
 
 // ------------------------------------------------------------------------------------------------ snp04
@@ -1399,8 +1389,6 @@ async function extraCase(c) {
     }
     case "versions":
       return versionsOut(c.address, c.events);
-    case "min_due":
-      return { due: minDueOut(c.announcement, c.payment_msat) };
     case "time_roll":
       return { in_range: snp07.inRollingRange(c.template_time, c.time) };
     case "epochs": {

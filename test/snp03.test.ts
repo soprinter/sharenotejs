@@ -28,7 +28,6 @@ import {
   payFilter,
   currentAnnouncement,
   isVersion,
-  minDue,
   newestVersion,
   parseAnnouncement,
   payTemplate,
@@ -49,7 +48,7 @@ describe("snp03 vectors", () => {
     expect(prov).toMatchObject({ ok: true, value: { d: "main", max: 100, algorithms: [{ algorithm: "sha256d", max: { z: 24, cc: 0 } }] } });
     expect(prov.ok && prov.value.prices).toEqual([{ amount: 1n, unit: "sat", algorithm: "sha256d", zbit: { z: 16, cc: 0 } }]);
     expect(parseNsp(V.nsp)).toMatchObject({ ok: true, value: { d: "main" } });
-    expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { pay: [{ method: "lightning", destination: "alice@ln.example" }], min: { amount: 100n, unit: "sat" }, relays: ["wss://alice.example"] } });
+    expect(parsePay(V.pay)).toMatchObject({ ok: true, value: { pay: [{ method: "lightning", destination: "alice@ln.example" }], relays: ["wss://alice.example"] } });
     expect(V.pay_lightning).toBeUndefined(); // P3F13F-1: one Pay sample, d = lightning
     expect(V.addresses.pay).toBe(`31726:${V.pay.pubkey}:lightning`);
     for (const k of ["provider", "nsp", "pay"]) expect(address(V[k]), k).toBe(V.addresses[k]);
@@ -179,9 +178,6 @@ describe("snp03 pay", () => {
     ["a wallet connection (a secret)", make([["d", "lightning"], ["pay", "lightning", "nostr+walletconnect://abc?secret=1"]]), "pay"],
     ["a secret on an onchain destination", make([...base, ["pay", "onchain", "addr?secret=abc"]]), "pay"],
     ["a wallet connection under another method", make([...base, ["pay", "nwc", "NOSTR+WALLETCONNECT://abc"]]), "pay"],
-    ["two min", make([...base, ["min", "1", "sat"], ["min", "2", "sat"]]), "min"],
-    ["min without unit", make([...base, ["min", "1"]]), "min"],
-    ["min not decimal", make([...base, ["min", "-1", "sat"]]), "min"],
     ["relay not wss", make([...base, ["relay", "https://r.example"]]), "relay"],
   ])("refuses %s (%s)", (_n, e, reason) => {
     expect(parsePay(e)).toEqual({ ok: false, reason });
@@ -214,13 +210,13 @@ describe("snp03 pay", () => {
     const pick = selectPayAnnouncement(alice, [ln, newer])!;
     expect(pick.event.id).toBe([ln.id, newer.id].sort()[0]);
     // an invalid newest version voids its address: no fallback to the older one (R2-A-06)
-    const broken = signEvent({ kind: KIND_PAY, created_at: NOW + 10, tags: [...ln.tags, ["min", "2", "sat"]], content: "" }, sk(SK.ALICE));
+    const broken = signEvent({ kind: KIND_PAY, created_at: NOW + 10, tags: [...ln.tags, ["relay", "ws://r.example"]], content: "" }, sk(SK.ALICE));
     expect(selectPayAnnouncement(alice, [ln, broken])).toBeUndefined();
     expect(payFilter(alice)).toEqual({ kinds: [31726], authors: [alice], "#d": ["lightning"] });
   });
 });
 
-describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
+describe("snp03 versions; no min (R2-A-06, N2SF-1)", () => {
   it("the newest signed version of an address is the announcement; an invalid newest leaves none", () => {
     expect(V.versions.length).toBeGreaterThan(0);
     for (const c of V.versions) {
@@ -230,14 +226,13 @@ describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
     }
   });
 
-  it("min (msat or sat) is compared with a payment in msat", () => {
-    expect(V.min_payments.length).toBeGreaterThan(0);
-    for (const c of V.min_payments) {
-      const p = parsePay(c.announcement);
-      if (!p.ok) throw new Error(c.case);
-      expect(minDue(p.value, BigInt(c.payment_msat)), c.case).toBe(c.expect);
+  it("a min tag is ignored: no rule, never rebuilt (N2SF-1, SNPS-0038)", () => {
+    expect(V.min_payments).toBeUndefined();
+    for (const m of [["min", "1", "usd"], ["min", "1e3"], ["min"], ["min", "100", "sat"]]) {
+      const p = parsePay(signEvent({ kind: KIND_PAY, created_at: NOW, tags: [["d", "lightning"], ["pay", "lightning", "alice@ln.example"], m, m], content: "" }, sk(SK.ALICE)));
+      expect(p.ok, JSON.stringify(m)).toBe(true);
+      if (p.ok) expect(payTemplate(p.value, NOW).tags.some((t) => t[0] === "min"), JSON.stringify(m)).toBe(false);
     }
-    expect(minDue({ pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n)).toBe("none");
   });
 
   it("parses an announcement by its kind", () => {

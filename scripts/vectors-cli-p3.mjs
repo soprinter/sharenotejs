@@ -90,6 +90,9 @@ function harnessDecimal(name, s) {
   return BigInt(s);
 }
 
+/** A plan's server bound (N2SF-1/4): a canonical decimal of any length, or absent (`undefined`). */
+const sendable = (name, s) => (s === undefined || s === "" ? undefined : harnessDecimal(name, s));
+
 const big = (s) => {
   if (s === undefined || s === null || s === "") return 0n;
   if (!/^-?[0-9]+$/.test(s)) throw new Error(`not a decimal: ${JSON.stringify(s)}`);
@@ -410,9 +413,10 @@ async function outcome(c, raw) {
           (c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period })),
           sentOf(c),
           payoutLedger(c),
-          harnessDecimal("max_sendable", c.max_sendable), // P3R14-MON-01: the payee server's maxSendable
+          sendable("min_sendable", c.min_sendable), // N2SF-1/4: the payee server's minSendable and maxSendable
+          sendable("max_sendable", c.max_sendable),
         );
-        return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period) };
+        return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period) };
       } catch (e) {
         return planError(e);
       }
@@ -424,10 +428,11 @@ async function outcome(c, raw) {
         return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]) };
       });
       const list = (xs) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
-      const maxSendable = harnessDecimal("max_sendable", c.max_sendable);
+      const minSendable = sendable("min_sendable", c.min_sendable);
+      const maxSendable = sendable("max_sendable", c.max_sendable);
       try {
-        const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c), maxSendable);
-        return { periods: list(p.periods), rest: list(p.rest) };
+        const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c), minSendable, maxSendable);
+        return { periods: list(p.periods), rest: list(p.rest), held: list(p.held) };
       } catch (e) {
         return planError(e);
       }
@@ -492,7 +497,14 @@ async function outcome(c, raw) {
       const p = mustProvider(c.announcement);
       const book = new snp06.OrderBook({ pubkey: p.event.pubkey, services: new Map([[p.d, snp06.termsOf(p)]]), quoteTtl: 600 });
       const price = big(c.price);
-      await book.receive(ev(c.order), c.now ?? 0, () => price);
+      try {
+        await book.receive(ev(c.order), c.now ?? 0, () => price);
+      } catch (e) {
+        // N2SF-2: a price the provider refuses (not positive, over the announced cap, past MAX_ZAP_MSAT) sends nothing
+        // and holds nothing: the outcome is the refusal and whether the order is kept
+        if (!(e instanceof snp06.PriceError)) throw e;
+        return { refused: "ask", kept: book.get(c.order.id) !== undefined };
+      }
       // a payment hash as the wallet reported it: 32 bytes of hex (either case), else none (the zero hash)
       const hashOf = (h) => (typeof h === "string" && /^(?:[0-9a-fA-F]{2}){32}$/.test(h) ? h.toLowerCase() : "0".repeat(64));
       const outcomes = [];

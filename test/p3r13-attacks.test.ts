@@ -75,12 +75,12 @@ describe("SNP-05 payoutDestination / SNP-06 whereToPay: the whole SNP-03 Pay rul
     return S.payoutDestination(PAYEE, p.ok ? p.value : undefined);
   };
 
-  it("8 relay tags pays; 9 relays, a chain d, a min with a leading zero, two expiration tags are held (no valid Pay)", () => {
+  it("8 relay tags pays (a min tag ignored, N2SF-1); 9 relays, a chain d, two expiration tags are held (no valid Pay)", () => {
     const relays = (n: number) => Array.from({ length: n }, (_, i) => ["relay", `wss://r${i}.example`]);
     expect(dest(payEvent(["d", "lightning"], relays(8)))).toBe("alice@ln.example");
     expect(dest(payEvent(["d", "lightning"], relays(9)))).toBeUndefined();
     expect(dest(payEvent(["d", GENESIS]))).toBeUndefined();
-    expect(dest(payEvent(["d", "lightning"], [["min", "0100", "sat"]]))).toBeUndefined();
+    expect(dest(payEvent(["d", "lightning"], [["min", "0100", "sat"]]))).toBe("alice@ln.example");
     expect(dest(payEvent(["d", "lightning"], [["expiration", String(NOW + 10)], ["expiration", String(NOW + 20)]]))).toBeUndefined();
   });
 
