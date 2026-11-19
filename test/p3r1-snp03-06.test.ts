@@ -9,7 +9,7 @@ import * as snp06 from "../src/snp06/index.js";
 import { type DueAt, NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
 
 /** planSettles over a due list alone: an issuer whose wallet sent nothing (P3F8-1). */
-const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due));
+const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due), snp05.MAX_ZAP_MSAT);
 
 // ---------------------------------------------------------------------------------------------- SNP-03
 
@@ -107,10 +107,10 @@ describe("snp03 P3 R1: capabilities, price bound, unknown top-level keys, reason
 
   it("min: an amount of 0 or less is nothing to pay, whatever the min", () => {
     const pay = { d: "lightning", pay: [], relays: [], min: { amount: 1n, unit: "msat" } } as unknown as snp03.Pay;
-    expect(snp03.minDue(pay, 0n, "msat")).toBe("none");
-    expect(snp03.minDue(pay, -1n, "msat")).toBe("none");
-    expect(snp03.minDue(pay, 1n, "msat")).toBe("pay");
-    expect(snp03.minDue({ ...pay, min: undefined } as unknown as snp03.Pay, 0n, "msat")).toBe("none");
+    expect(snp03.minDue(pay, 0n)).toBe("none");
+    expect(snp03.minDue(pay, -1n)).toBe("none");
+    expect(snp03.minDue(pay, 1n)).toBe("pay");
+    expect(snp03.minDue({ ...pay, min: undefined } as unknown as snp03.Pay, 0n)).toBe("none");
   });
 });
 

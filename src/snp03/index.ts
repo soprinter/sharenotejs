@@ -308,6 +308,7 @@ export interface Destination {
 export interface Pay {
   /** Destinations, preferred first. */
   readonly pay: readonly Destination[];
+  /** The smallest payment wanted, `unit` exactly `msat` or `sat` (any other unit is not valid, P3R14-EXT-01). */
   readonly min?: { readonly amount: bigint; readonly unit: string };
   readonly relays: readonly string[];
   /** A description for people; absent ⇒ empty. */
@@ -471,7 +472,7 @@ function readPay(e: EventTemplate): Parsed<Pay & { content: string }> {
   let min: Pay["min"];
   if (mins.length === 1) {
     const [amount, unit] = mins[0]!;
-    if (amount === undefined || !isDecimal(amount) || !unit) return { ok: false, reason: "min" };
+    if (amount === undefined || !isDecimal(amount) || unit === undefined || !Object.hasOwn(MSAT_PER, unit)) return { ok: false, reason: "min" };
     min = { amount: BigInt(amount), unit };
   }
   const relays = tagsNamed(e.tags, "relay").map((r) => r[0] ?? "");
@@ -496,27 +497,24 @@ export function payFilter(identity: string): Filter {
 }
 
 /** What a payer does with a payment to a pay announcement, by its `min` (SNP-03 §Pay): `pay` it, `carry` it over to
- * the next payment (below `min`), or `none` — `min` is in a unit it cannot compare, and it does not pay by it. */
+ * the next payment (below `min`), or `none` — a payment of 0: nothing to pay, no zap of 0 msat is sent. */
 export type Due = "pay" | "carry" | "none";
 
+/** The msat in one of each unit a `min` is written in (1 sat = 1000 msat): {@link parsePay} refuses any other unit,
+ * compared byte for byte (`SAT` is not `sat`; P3R14-EXT-01). */
 const MSAT_PER: Readonly<Record<string, bigint>> = { sat: 1000n, msat: 1n };
 
 /**
- * Compares a payment of `amount` in `unit` with `p`'s `min` (SNP-03 §Pay): only in the same unit, or between `sat`
- * and `msat` (1 sat = 1000 msat); any other unit is `none`. Units are compared exactly (`SAT` is not `sat`). A
- * zero or negative amount is nothing to pay: `none` (a zap's amount is positive).
+ * Compares a payment of `msat` with `p`'s `min` (SNP-03 §Pay): every payment by a pay announcement is a zap, in msat,
+ * and a `min` is in `msat` or `sat` (P3R14-EXT-01). A zero or negative payment is nothing to pay: `none` (a zap's
+ * amount is positive).
  */
-export function minDue(p: Pay, amount: bigint, unit: string): Due {
-  if (amount <= 0n) return "none";
+export function minDue(p: Pay, msat: bigint): Due {
+  if (msat <= 0n) return "none";
   if (!p.min) return "pay";
-  let [m, a] = [p.min.amount, amount];
-  if (p.min.unit !== unit) {
-    const mu = Object.hasOwn(MSAT_PER, p.min.unit) ? MSAT_PER[p.min.unit] : undefined;
-    const au = Object.hasOwn(MSAT_PER, unit) ? MSAT_PER[unit] : undefined;
-    if (mu === undefined || au === undefined) return "none";
-    [m, a] = [m * mu, a * au];
-  }
-  return a < m ? "carry" : "pay";
+  const per = Object.hasOwn(MSAT_PER, p.min.unit) ? MSAT_PER[p.min.unit] : undefined;
+  if (per === undefined) return "none"; // parsePay never yields one
+  return msat < p.min.amount * per ? "carry" : "pay";
 }
 
 // ---------------------------------------------------------------------------------------------- versions

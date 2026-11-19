@@ -100,7 +100,20 @@ export function isCreatedAt(c: unknown): c is number {
  * and U+2029 escaped as `\u00XX` / `\u20XX`), so every SDK measures the same bytes.
  */
 export function rumorSize(r: Rumor): number {
-  const s = JSON.stringify({ id: r.id, pubkey: r.pubkey, created_at: r.created_at, kind: r.kind, tags: r.tags ?? [], content: r.content });
+  return goJsonLength(JSON.stringify({ id: r.id, pubkey: r.pubkey, created_at: r.created_at, kind: r.kind, tags: r.tags ?? [], content: r.content }));
+}
+
+/**
+ * The length in bytes of one tag's JSON as {@link rumorSize} measures it inside a rumor's tags: a rumor's size is its
+ * size without those tags plus each tag's size and one comma between tags (P3R14-LAT-01: sizes add, as go-sharenote's
+ * evt.TagSize).
+ */
+export function tagSize(tag: Tag): number {
+  return goJsonLength(JSON.stringify(tag));
+}
+
+/** The UTF-8 length of `s` (JSON.stringify's output) as Go's encoding/json writes it: `<`, `>`, `&` 6 bytes, U+2028 and U+2029 6. */
+function goJsonLength(s: string): number {
   let n = utf8Length(s);
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);

@@ -6,13 +6,14 @@
  */
 import { isLowerHexOf, isPositiveDecimal } from "../bytes.js";
 import { type EventTemplate, type Tag, type UnsignedEvent, createdAtOutOfRange } from "../nostr.js";
+import { MAX_ZAP_MSAT } from "../snp05/zap.js";
 import { KIND_QUOTE, type Order, type Terms, TermsVersionError, oneValue, orderCap, orderProvider, rumorExpiration, termsForOrder } from "./order.js";
 
 /** A quote: the provider's one price for an order, in msat, payable by zap until `expiration`. */
 export interface Quote {
   /** The order's id (`e`). */
   readonly order: string;
-  /** Positive, at most 20 digits (SNP-01 §Decimals). */
+  /** Positive, at most {@link MAX_ZAP_MSAT} (SNP-06 step 1: the most one zap carries). */
   readonly amountMsat: bigint;
   /** Unix seconds. */
   readonly expiration: number;
@@ -26,14 +27,15 @@ export function quoteTemplate(q: Quote, createdAt: number): EventTemplate {
   return t;
 }
 
-/** Reads a `kind:1725` rumor: exactly one `e` (64 lowercase hex), one `amount` (a positive decimal of msat without leading zeros, at most 20 digits: SNP-01 §Decimals) and one valid `expiration`; else `undefined`. */
+/** Reads a `kind:1725` rumor: exactly one `e` (64 lowercase hex), one `amount` (a positive decimal of msat without leading zeros, at most {@link MAX_ZAP_MSAT}: a quote no zap can pay is not valid, P3R14-COR-01) and one valid `expiration`; else `undefined`. */
 export function parseQuote(r: { kind: number; tags: Tag[] }): Quote | undefined {
   if (r.kind !== KIND_QUOTE || createdAtOutOfRange(r)) return undefined;
   const e = oneValue(r.tags, "e");
   const amount = oneValue(r.tags, "amount");
   const expiration = rumorExpiration(r);
   if (e === undefined || !isLowerHexOf(e, 32) || amount === undefined || !isPositiveDecimal(amount) || expiration === undefined) return undefined;
-  return { order: e, amountMsat: BigInt(amount), expiration };
+  const amountMsat = BigInt(amount); // isPositiveDecimal: at most 20 digits
+  return amountMsat > MAX_ZAP_MSAT ? undefined : { order: e, amountMsat, expiration };
 }
 
 /** Why a customer does not pay a quote, in the order it checks (SNP-06 §Paying, step 2). */

@@ -410,6 +410,7 @@ async function outcome(c, raw) {
           (c.owed ?? []).map((d) => ({ receipt: d.receipt, period: d.period })),
           sentOf(c),
           payoutLedger(c),
+          harnessDecimal("max_sendable", c.max_sendable), // P3R14-MON-01: the payee server's maxSendable
         );
         return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period) };
       } catch (e) {
@@ -418,12 +419,14 @@ async function outcome(c, raw) {
     }
     case "plan_ln_periods": {
       const due = (c.ln_due ?? []).map((d) => {
-        if (!Array.isArray(d) || d.length !== 4) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
-        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]), end: harnessNumber("ln_due end", d[2]), msat: harnessDecimal("ln_due msat", String(d[3])) };
+        // [offer, start] (P3R10-MON-02: end and msat are the ledger's)
+        if (!Array.isArray(d) || d.length !== 2) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
+        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]) };
       });
       const list = (xs) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
+      const maxSendable = harnessDecimal("max_sendable", c.max_sendable);
       try {
-        const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c));
+        const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c), maxSendable);
         return { periods: list(p.periods), rest: list(p.rest) };
       } catch (e) {
         return planError(e);
@@ -475,9 +478,9 @@ async function outcome(c, raw) {
       const p = mustProvider(c.announcement);
       let pay;
       if (c.pay) {
+        // P3R14-PAR-L04: a Pay announcement that is not valid is none, as payout_destination reads it
         const r = snp03.parsePay(ev(c.pay));
-        if (!r.ok) throw new Error(`invalid pay: ${r.reason}`);
-        pay = r.value;
+        if (r.ok) pay = r.value;
       }
       const to = snp06.whereToPay(p, pay);
       return to ? { address: to.address, relays: [...to.relays] } : { address: null, relays: null };

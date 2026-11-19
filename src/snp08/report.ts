@@ -5,7 +5,7 @@
  * @module
  */
 import { isDecimal, isLowerHexOf, parseBig, parseNumber } from "../bytes.js";
-import { MALFORMED, type Rumor, type Tag, createdAtOutOfRange, isCreatedAt, makeRumor, rumorSize } from "../nostr.js";
+import { MALFORMED, type Rumor, type Tag, createdAtOutOfRange, isCreatedAt, makeRumor, rumorSize, tagSize } from "../nostr.js";
 import { type ZBit, formatZBit, isLowercaseAscii, parseZBit } from "../snp01/index.js";
 import { MAX_AMOUNT_DIGITS, isChainId } from "../types/index.js";
 import { KIND_REPORT } from "./rumors.js";
@@ -31,9 +31,10 @@ export type Work = "ask" | "usual";
 /**
  * Why some of a balance is not paid yet (SNP-08 §Amounts): `no-pay-address` — every payout SNP-05 §Zaps, Paying holds
  * at the guest's destination (P3F13-2): no lightning Pay announcement, or its first lightning destination fails a
- * check of Paying — the server, the callback or the invoice it answers (amount, range, description hash, network, a
- * payment hash answered again); its pay waits until it publishes a usable one, and only a request the payer refuses
- * as `payout-unreadable` carries no flag; `cap-reached` — the current period's cap is
+ * check of Paying — the server (or a `maxSendable` below a period owed), the callback or the invoice it answers
+ * (amount, range, description hash, network, a payment hash answered again); its pay waits until its destination
+ * answers a usable invoice — its announcement, its address or its server fixed — and only a request the payer itself
+ * refuses — not valid by SNP-05 §Zaps, or `payout-unreadable` — carries no flag (P3R14-COR-03); `cap-reached` — the current period's cap is
  * spent, notes until its end are not paid (SNP-04 §Per note); `below-min` — some unpaid amount is below the guest's
  * Pay min (SNP-03) and carried to a later zap (SNP-05); `period-open` — some unpaid amount is from a period not yet
  * ended, or whose final part is not yet published: it is paid after that part (SNP-05 §Settling) — routine settlement
@@ -185,34 +186,50 @@ function readsBack(r: { kind: number; tags: Tag[]; created_at?: number }, scope:
 
 /**
  * Why `rp` cannot be written as SNP-08 defines it for its scope, or `undefined` when it can (P3R13-UX-L03, COR-02:
- * one list of bounds, the reader's): what the written rumor cannot show — a workers count below the workers listed;
- * for a guest no work, d or queue; for an owner no balance; no worker `since` that is not a number of at least 0; no
- * found reason that is not a code — then the whole report, written as one rumor, must read back by
- * {@link parseReport} for its scope with nothing skipped (every value one a reader knows: a builder writes only what
- * every reader reads, so no report a rig writes is one a reader refuses or drops a tag of).
+ * one list of bounds, the reader's): its pre-checks ({@link precheck}), then the whole report, written as one rumor,
+ * must read back by {@link parseReport} for its scope with nothing skipped (every value one a reader knows: a builder
+ * writes only what every reader reads, so no report a rig writes is one a reader refuses or drops a tag of).
  */
 export function checkReport(rp: Report): string | undefined {
+  const pre = precheck(rp);
+  if (typeof pre === "string") return pre;
+  return readsBack({ kind: KIND_REPORT, tags: [...pre.global, ...pre.items.flat()] }, rp.scope);
+}
+
+/**
+ * What a written rumor cannot show, and what no single part of a split report shows (P3R14-LAT-02: so
+ * {@link reportRumors} reads back only the rumors it writes): a workers count below the workers listed; for a guest no
+ * work, d or queue; for an owner no balance; no worker `since` that is not a number of at least 0; no found reason
+ * that is not a code; no worker name and no found block (chain, hash) twice across the whole report. Else the global
+ * tags and each worker's and block's tags.
+ */
+function precheck(rp: Report): string | { global: Tag[]; items: Tag[][] } {
   if (typeof rp !== "object" || rp === null || !Array.isArray(rp.workers)) return "report";
   const count = rp.count ?? rp.workers.length;
   if (typeof count !== "number" || count < rp.workers.length) return "workers count";
   if (rp.scope === "guest" && (rp.work !== undefined || (rp.d !== undefined && rp.d !== "") || (rp.queue ?? 0) !== 0)) return "a guest's report: no work, d or queue";
   if (rp.scope === "owner" && (rp.balances ?? []).length > 0) return "an owner's report: no balance";
-  let tags: Tag[];
   try {
-    const items: Tag[] = [];
+    const items: Tag[][] = [];
+    const names = new Set<unknown>();
     for (const w of rp.workers) {
       if (w?.since !== undefined && !num(w.since)) return `worker ${JSON.stringify(w.name)}: since`; // 0 and NaN are not written
-      items.push(...workerTags(w));
+      if (names.has(w.name)) return "two workers of one name";
+      names.add(w.name);
+      items.push(workerTags(w));
     }
+    const blocks = new Set<string>();
     for (const f of rp.found ?? []) {
       if (f?.reason !== undefined && !isFoundReason(f.reason)) return "found: reason"; // a reader drops it silently, keeping the state alone
-      items.push(foundTag(f));
+      const k = JSON.stringify([f.chain, f.hash]);
+      if (blocks.has(k)) return "a block found twice";
+      blocks.add(k);
+      items.push([foundTag(f)]);
     }
-    tags = [...globalTags(rp, count), ...items];
+    return { global: globalTags(rp, count), items };
   } catch {
     return "report"; // a shape no tag can be written from (a list that is not one, an object that is no ZBit)
   }
-  return readsBack({ kind: KIND_REPORT, tags }, rp.scope);
 }
 
 function globalTags(rp: Report, count: number): Tag[] {
@@ -243,21 +260,23 @@ function workerTags(w: Worker): Tag[] {
  * workers. When one rumor's JSON would exceed `maxBytes` (absent or 0: no limit), the workers and found blocks are
  * spread over several reports with the same `e`, each carrying `["part", i, n]` and the other tags repeated, every tag
  * of a worker in the part of its worker tag; no part exceeds `maxBytes`. Throws a TypeError for a report
- * {@link checkReport} refuses or for a rumor that does not read back by {@link parseReport} (its `created_at`
- * included, P3R13-UX-L03), and a {@link ReportItemSizeError} (`report-item-size`) when one worker or block fits in no
- * part alone, in any position.
+ * {@link checkReport}'s pre-checks refuse or for a rumor that does not read back by {@link parseReport} (its
+ * `created_at` included, P3R13-UX-L03), and a {@link ReportItemSizeError} (`report-item-size`) when one worker or
+ * block fits in no part alone, in any position. A report that fits is built and read back once (P3R14-LAT-02); a
+ * split one is read back whole first, then each part. Packing is linear (P3R14-LAT-01): a rumor's size is its
+ * envelope's plus each tag's JSON and its comma ({@link tagSize}), so each item is sized once and parts are filled by
+ * a running sum, never by trial builds.
  */
 export function reportRumors(rp: Report, rig: string, createdAt: number, maxBytes = 0): Rumor[] {
-  const why = checkReport({ ...rp, count: undefined });
-  if (why) throw new TypeError(`snp08: malformed report: ${why}`);
-  const items: Tag[][] = [...rp.workers.map(workerTags), ...(rp.found ?? []).map((f) => [foundTag(f)])];
-  const global = globalTags(rp, rp.workers.length);
+  const pre = precheck({ ...rp, count: undefined });
+  if (typeof pre === "string") throw new TypeError(`snp08: malformed report: ${pre}`);
+  const { global, items } = pre;
   const readBack = (r: Rumor): Rumor => {
-    const why = readsBack(r, rp.scope); // each part as a reader reads it, created_at included
+    const why = readsBack(r, rp.scope); // each rumor as a reader reads it, created_at included
     if (why) throw new TypeError(`snp08: malformed report: ${why}`);
     return r;
   };
-  const build = (group: Tag[][], part: number, parts: number): Rumor => {
+  const build = (group: readonly Tag[][], part: number, parts: number): Rumor => {
     const tags: Tag[] = global.map((t) => [...t]);
     for (const it of group) for (const t of it) tags.push([...t]);
     if (parts > 1) tags.push(["part", String(part), String(parts)]);
@@ -265,22 +284,23 @@ export function reportRumors(rp: Report, rig: string, createdAt: number, maxByte
   };
   const whole = build(items, 1, 1);
   if (maxBytes <= 0 || rumorSize(whole) <= maxBytes) return [readBack(whole)];
-  // greedy packing; part numbers are written once the count is known (the trial's 99999 is never shorter)
-  const fits = (group: Tag[][]) => rumorSize(build(group, 99999, 99999)) <= maxBytes;
+  // split: the whole report reads back first, so a value no reader reads is refused before any size question
+  readBack(whole);
+  // the envelope: the global tags and the widest part tag (part numbers are written once the count is known, and the
+  // 99999 sized here is never shorter); every item adds its tags' JSON and one comma each
+  const baseSize = rumorSize(build([], 99999, 99999));
   const groups: Tag[][][] = [];
-  let cur: Tag[][] = [];
-  for (const it of items) {
-    const next = [...cur, it];
-    if (fits(next)) {
-      cur = next;
-      continue;
+  let [start, sum] = [0, baseSize];
+  items.forEach((it, i) => {
+    const size = it.reduce((n, t) => n + tagSize(t) + 1, 0);
+    if (baseSize + size > maxBytes) throw new ReportItemSizeError(maxBytes); // it fits in no part, wherever it stands
+    if (sum + size > maxBytes) {
+      groups.push(items.slice(start, i));
+      [start, sum] = [i, baseSize];
     }
-    // it does not fit after cur: it starts a part of its own, which it must fit alone — in every position
-    if (!fits([it])) throw new ReportItemSizeError(maxBytes);
-    if (cur.length > 0) groups.push(cur);
-    cur = [it];
-  }
-  groups.push(cur);
+    sum += size;
+  });
+  groups.push(items.slice(start));
   const out = groups.map((g, i) => build(g, i + 1, groups.length));
   for (const r of out) if (rumorSize(r) > maxBytes) throw new ReportItemSizeError(maxBytes);
   return out.map(readBack);

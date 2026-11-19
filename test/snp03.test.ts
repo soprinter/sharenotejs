@@ -230,14 +230,14 @@ describe("snp03 versions and min (R2-A-06, R2-A-08)", () => {
     }
   });
 
-  it("min is compared in the payment's unit or between sat and msat; any other is not paid by it", () => {
+  it("min (msat or sat) is compared with a payment in msat", () => {
     expect(V.min_payments.length).toBeGreaterThan(0);
     for (const c of V.min_payments) {
       const p = parsePay(c.announcement);
       if (!p.ok) throw new Error(c.case);
-      expect(minDue(p.value, BigInt(c.payment[0]), c.payment[1]), c.case).toBe(c.expect);
+      expect(minDue(p.value, BigInt(c.payment_msat)), c.case).toBe(c.expect);
     }
-    expect(minDue({ pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n, "sat")).toBe("none");
+    expect(minDue({ pay: [], relays: [], min: { amount: 1n, unit: "sat" } }, -1n)).toBe("none");
   });
 
   it("parses an announcement by its kind", () => {

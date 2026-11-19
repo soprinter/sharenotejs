@@ -330,8 +330,9 @@ function payoutRequest(zr: unknown): { zap: ZapRequest; reason?: undefined } | {
  * {@link checkInvoice} for a payout (SNP-05 §Zaps, Paying, and §Settling): a request every reader counts
  * ({@link checkPayoutRequest}: {@link parseZapRequest}'s refusal, then {@link PAYOUT_UNREADABLE}), then every check of
  * {@link checkInvoice}. Anything but `undefined`: the payer MUST NOT pay, and the payout is held. A refusal of
- * {@link checkInvoice}'s checks is a hold at the payee's destination, shown as SNP-08 `no-pay-address`; only
- * {@link PAYOUT_UNREADABLE} (and {@link parseZapRequest}'s refusals), the payer's own refusal, carries no flag (P3F13-2).
+ * {@link checkInvoice}'s checks is a hold at the payee's destination, shown as SNP-08 `no-pay-address`; only a request
+ * the payer itself refuses — not valid by SNP-05 §Zaps ({@link parseZapRequest}'s refusals) or
+ * {@link PAYOUT_UNREADABLE} — carries no flag (P3F13-2, P3R14-COR-03).
  */
 export function checkPayoutInvoice(zr: unknown, server: LnurlPay, inv: InvoiceFacts, network: string, tried?: (paymentHash: string) => boolean): ZapRefusal | undefined {
   const z = payoutRequest(zr);
@@ -400,7 +401,9 @@ export function isPaymentHash(h: unknown): h is string {
  * no payout paid by it (P3R13-MON-03). `undefined` when the payee has no such announcement or it has no lightning
  * destination. When that destination's server is not zappable, or its callback or the invoice it answers fails any
  * other check of Paying ({@link checkPayoutInvoice}), the payout is held as well (SNP-08 `no-pay-address`, P3F13-2):
- * still owed, paid once the payee publishes a usable one. `pay` is the payee's current valid version, parsed by snp03
+ * still owed, paid once its destination answers a usable invoice — its announcement, its address or its server fixed
+ * (P3R14-UX-L03). A Lightning-address destination is lower case as written (snp03 `parsePay` refuses upper case; a
+ * mining `ln:` value is lowercased, a Pay destination never is, SNPS-0036). `pay` is the payee's current valid version, parsed by snp03
  * `parsePay` (SNP-03: the newest version at the address, not expired, not withdrawn — snp03 resolves it), which this
  * function does not check (P3R12-COR-03); an older, expired or withdrawn one is never paid by, so pass `undefined` and
  * the payout is held.

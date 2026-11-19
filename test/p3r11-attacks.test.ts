@@ -107,9 +107,10 @@ describe("SNP-01 §Decimals: one bounded-decimal helper, the length checked befo
     for (const v of [(MAX_U64 + 1n).toString(), "1".repeat(21), LONG, "01", ""]) expect(after(v), v.slice(0, 22)).toBe(1n);
   });
 
-  it("writers never write a decimal no reader reads: a 21-digit quote amount, report rate or 41-digit balance is refused", () => {
-    const q = { order: OF, amountMsat: 10n ** 20n - 1n, expiration: 1700000600 };
+  it("writers never write a decimal no reader reads: a quote amount past S.MAX_ZAP_MSAT, report rate or 41-digit balance is refused", () => {
+    const q = { order: OF, amountMsat: S.MAX_ZAP_MSAT, expiration: 1700000600 };
     expect(parseQuote(quoteTemplate(q, 1700000000))?.amountMsat).toBe(q.amountMsat);
+    expect(() => quoteTemplate({ ...q, amountMsat: S.MAX_ZAP_MSAT + 1n }, 1700000000)).toThrow(TypeError); // P3R14-COR-01
     expect(() => quoteTemplate({ ...q, amountMsat: 10n ** 20n }, 1700000000)).toThrow(TypeError);
     expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", OF], ["amount", LONG], ["expiration", "1700000600"]] })).toBeUndefined();
     const base = { scope: "guest" as const, e: OF, state: "mining" as const, since: 1, workers: [], count: 0 };

@@ -287,13 +287,14 @@ describe("snp06 orders", () => {
 });
 
 describe("snp06 quotes", () => {
-  it("templates round-trip; the amount is a positive msat decimal of at most 20 digits, exact past 2^53 (P3F11-1)", () => {
+  it("templates round-trip; the amount is a positive msat decimal of at most MAX_ZAP_MSAT, exact past 2^53 (P3F11-1, P3R14-COR-01)", () => {
     const q = { order: V.order_id, amountMsat: 1000n, expiration: NOW + 600 };
     expect(parseQuote(quoteTemplate(q, NOW))).toEqual(q);
     expect(() => quoteTemplate({ ...q, amountMsat: 0n }, NOW)).toThrow(TypeError);
     expect(parseQuote({ kind: KIND_STATUS, tags: quoteTemplate(q, NOW).tags })).toBeUndefined();
-    const big = 10n ** 20n - 1n;
+    const big = 922337203685477580n; // MAX_ZAP_MSAT: the most one zap carries
     expect(parseQuote(quoteTemplate({ ...q, amountMsat: big }, NOW))?.amountMsat).toBe(big);
+    expect(() => quoteTemplate({ ...q, amountMsat: big + 1n }, NOW)).toThrow(TypeError); // no zap pays it
     expect(() => quoteTemplate({ ...q, amountMsat: 10n ** 20n }, NOW)).toThrow(TypeError); // 21 digits: no reader reads it
     for (const a of ["01", "-1", "1.0", "1e3", " 1", "", "１"]) expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", a], ["expiration", String(NOW)]] }), a).toBeUndefined();
     expect(parseQuote({ kind: KIND_QUOTE, tags: [["e", V.order_id], ["amount", "1"], ["amount", "1"], ["expiration", String(NOW)]] })).toBeUndefined();
