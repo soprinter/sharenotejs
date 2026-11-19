@@ -6,7 +6,7 @@ import * as snp03 from "../src/snp03/index.js";
 import * as snp04 from "../src/snp04/index.js";
 import * as snp05 from "../src/snp05/index.js";
 import * as snp06 from "../src/snp06/index.js";
-import { type DueAt, NOW, SK, dueLedger, paidZaps, sk, vector } from "./helpers.js";
+import { type DueAt, NOW, SK, dueLedger, paidZaps, sk, vector, lnOwedBy } from "./helpers.js";
 
 /** planSettles over a due list alone: an issuer whose wallet sent nothing (P3F8-1). */
 const planDue = (due: DueAt[]) => snp05.planSettles(due, [], dueLedger(due), undefined, snp05.MAX_ZAP_MSAT);
@@ -305,7 +305,7 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const ln = (list = owed): snp05.LnLedger => ({
       issuer: () => ISSUER,
       serverKey: () => true, // every receipt signer the payee's server (P3F9-1 is tested in p3r9-attacks)
-      owed: (o, s) => list.find((p) => p.offer === o && p.start === s),
+      owed: lnOwedBy((o, s) => list.find((p) => p.offer === o && p.start === s)),
     });
     const at = (amountMsat: bigint, t: string[][]): snp05.PayoutZap => ({ id: id(2), createdAt: 2, signer: ISSUER, amountMsat, tags: t });
     // the last zap's verdict, judged after `earlier` (P3F6-4); a zap-level refusal throws, as the old check did

@@ -8,7 +8,7 @@ import { type NostrEvent, signEvent } from "../src/nostr.js";
 import * as S from "../src/snp05/index.js";
 import { SPAN_BLOCK, SpanSet } from "../src/snp05/spanset.js";
 import { BECH32M, type Field, bytesField, encodeWords, invoice, toWords } from "./bolt11.js";
-import { LNURL_SERVER, SK, copiedE, pk, sk } from "./helpers.js";
+import { LNURL_SERVER, SK, copiedE, pk, sk, lnOwedBy } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xb0000 + n).toString(16).padStart(64, "0");
@@ -276,7 +276,7 @@ describe("SNP-05: a payout's one e tag names its offer (P3F10-5, P3F10R-3)", () 
   });
 
   it("ln: guests: one e naming the periods' offer, else the zap pays nothing", () => {
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: (o, s) => ((o === OF || o === OP) && s === 0 ? { end: 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: lnOwedBy((o, s) => ((o === OF || o === OP) && s === 0 ? { end: 10, msat: 5n } : undefined)) };
     const p0 = { offer: OF, start: 0, end: 10, msat: 5n };
     const good = S.lnGuestPayout("g@ex.com", [p0]);
     expect(good.tags).toEqual([["payee", "ln:g@ex.com"], ["e", OF], S.lnPeriodTag(p0)]);
@@ -311,7 +311,7 @@ describe("SNP-05: a payout's one e tag names its offer (P3F10-5, P3F10R-3)", () 
   });
 
   it("planLnPeriods: a pending zap without its e names nothing", () => {
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === OF && s === 0 ? { end: 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: lnOwedBy((o, s) => (o === OF && s === 0 ? { end: 10, msat: 5n } : undefined)) };
     const p0 = { offer: OF, start: 0, end: 10, msat: 5n };
     const zap = (tags: string[][]): S.PayoutZap => ({ id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER, amountMsat: 5n, tags });
     const sent = (tags: string[][]): S.Sent[] => [{ zap: zap(tags), paymentHash: hash(1), state: "pending" }];

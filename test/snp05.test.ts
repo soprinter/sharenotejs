@@ -264,9 +264,19 @@ describe("snp05 settles (snp05.json)", () => {
   const lnLedgerOf = (c: Case): S.LnLedger => ({
     issuer: () => c.issuer ?? "",
     serverKey: serverKey(c),
-    owed: (offer, start) => {
-      const o = (c.ln_owed ?? []).find((x: unknown[]) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
-      return o && { end: Number(o[2]), msat: BigInt(o[3]) };
+    // ln_owed: the ended periods [offer, start, end, msat], consecutive, the last ended last (N2SF-17)
+    owed: (offer, start, end) => {
+      let [sum, at, inside] = [0n, start, false];
+      for (const o of (c.ln_owed ?? []) as unknown[][]) {
+        if (o.length !== 4 || o[0] !== offer) continue;
+        const [s, e] = [Number(o[1]), Number(o[2])];
+        if (!inside && s !== start) continue;
+        if (s !== at || e > end) return undefined;
+        inside = true;
+        sum += BigInt(o[3] as string);
+        if ((at = e) === end) return sum;
+      }
+      return undefined;
     },
   });
   type Zap = { id: string; created_at: number; signer: string; p: string; amount: string; tags: string[][] };
@@ -307,7 +317,7 @@ describe("snp05 settles (snp05.json)", () => {
   });
 
   it.each(cases("plan_ln_periods"))("$case", (c) => {
-    const due = c.ln_due.map((d: string[]) => ({ offer: d[0]!, start: Number(d[1]) })); // [offer, start]: end and msat are the ledger's
+    const due = c.ln_due.map((d: string[]) => ({ offer: d[0]!, start: Number(d[1]), end: Number(d[2]) })); // [offer, start, end]: the msat is the ledger's
     const list = (xs: S.LnPeriod[]) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
     let out: unknown;
     try {
@@ -365,7 +375,7 @@ describe("snp05 settles (snp05.json)", () => {
       fc.property(fc.array(fc.bigInt({ min: 0n, max: 1n << 53n }), { minLength: 1, maxLength: 80 }), (msats) => {
         const owed = msats.map((m, i) => ({ receipt: id(i + 1), period: i, msat: m }));
         if (msats.every((m) => m === 0n)) {
-          expect(S.planSettles(owed, [], dueLedger(owed), undefined, S.MAX_ZAP_MSAT)).toEqual({ tags: [], rest: [] }); // nothing owed: no error (P3F9-5)
+          expect(S.planSettles(owed, [], dueLedger(owed), undefined, S.MAX_ZAP_MSAT)).toEqual({ tags: [], rest: [], held: [], carried: [] }); // nothing owed: no error (P3F9-5)
           return;
         }
         const { tags: ss, rest } = S.planSettles(owed, [], dueLedger(owed), undefined, S.MAX_ZAP_MSAT);

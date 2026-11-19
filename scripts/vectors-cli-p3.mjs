@@ -134,14 +134,27 @@ function payoutLedger(c) {
   };
 }
 
-/** An ln: case's ledger: ln_owed lists the issuer's periods [offer, start, end, msat] the guest is owed. */
+/**
+ * An ln: case's ledger: ln_owed lists the issuer's ended periods [offer, start, end, msat] (consecutive: each next one
+ * starts at the previous one's end), the last ended period last. owed takes those listed from start, so it costs what
+ * the list does, never what the span does (N2SF-17).
+ */
 function lnLedger(c) {
   return {
     issuer: () => c.issuer ?? "",
     serverKey: serverKeyOf(c),
-    owed: (offer, start) => {
-      const o = (c.ln_owed ?? []).find((x) => x.length === 4 && x[0] === offer && String(x[1]) === String(start));
-      return o && { end: Number(o[2]), msat: big(String(o[3])) };
+    owed: (offer, start, end) => {
+      let [sum, at, inside] = [0n, start, false];
+      for (const o of c.ln_owed ?? []) {
+        if (o.length !== 4 || o[0] !== offer) continue;
+        const [s, e] = [Number(o[1]), Number(o[2])];
+        if (!inside && s !== start) continue;
+        if (s !== at || e > end) return undefined;
+        inside = true;
+        sum += big(String(o[3]));
+        if ((at = e) === end) return sum;
+      }
+      return undefined;
     },
   };
 }
@@ -423,9 +436,9 @@ async function outcome(c, raw) {
     }
     case "plan_ln_periods": {
       const due = (c.ln_due ?? []).map((d) => {
-        // [offer, start] (P3R10-MON-02: end and msat are the ledger's)
-        if (!Array.isArray(d) || d.length !== 2) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
-        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]) };
+        // [offer, start, end] (P3R10-MON-02: the msat is the ledger's)
+        if (!Array.isArray(d) || d.length !== 3) throw new Error(`ln_due entry ${JSON.stringify(d)}`);
+        return { offer: String(d[0]), start: harnessNumber("ln_due start", d[1]), end: harnessNumber("ln_due end", d[2]) };
       });
       const list = (xs) => xs.map((p) => [p.offer, p.start, p.end, p.msat.toString()]);
       const minSendable = sendable("min_sendable", c.min_sendable);

@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { signEvent } from "../src/nostr.js";
 import * as S from "../src/snp05/index.js";
 import * as snp07 from "../src/snp07/index.js";
-import { type DueAt, SK, dueLedger, paidZap, pk, sk } from "./helpers.js";
+import { type DueAt, SK, dueLedger, paidZap, pk, sk, lnOwedBy } from "./helpers.js";
 
 const id = (n: number) => n.toString(16).padStart(64, "0");
 const hash = (n: number) => (0xe0000 + n).toString(16).padStart(64, "0");
@@ -35,15 +35,15 @@ function lnLedger(periods: ReadonlyMap<number, readonly [number, bigint]>): S.Ln
   return {
     issuer: () => ISSUER,
     serverKey: () => true,
-    owed: (o, s) => {
+    owed: lnOwedBy((o, s) => {
       const p = o === OF ? periods.get(s) : undefined;
       return p && { end: p[0], msat: p[1] };
-    },
+    }),
   };
 }
 /** n consecutive hourly periods, the k-th owing msat(k). */
 const hourly = (n: number, msat: (k: number) => bigint) => new Map(Array.from({ length: n }, (_, k) => [k * H, [(k + 1) * H, msat(k)] as const]));
-const dueOf = (m: ReadonlyMap<number, unknown>): S.LnDue[] => [...m.keys()].sort((a, b) => a - b).map((start) => ({ offer: OF, start }));
+const dueOf = (m: ReadonlyMap<number, readonly [number, bigint]>): S.LnDue[] => [...m.entries()].sort((a, b) => a[0] - b[0]).map(([start, [end]]) => ({ offer: OF, start, end }));
 let zapN = 0;
 const lnZap = (ps: readonly S.LnPeriod[]) => ({ ...S.lnGuestPayout(GUEST, ps), id: id(0xe000 + ++zapN), createdAt: 1, signer: ISSUER });
 const judgeLn = (l: S.LnLedger, ...zaps: ReturnType<typeof lnZap>[]) => S.judgeLnPayouts(zaps.map((z, i) => paidZap(z, i + 1)), GUEST, l);
@@ -62,19 +62,19 @@ describe("SNP-05 §Settling: one linear planner frame (SNPS-0043, SNPS-0044; N2S
     expect([v!.error, v!.refused]).toEqual([undefined, []]);
   });
 
-  it("N2SDKR2-ATT-01 attack: 10 000 periods of 999 at min = max = 1000 — both planners linear (< 2 s), everything held", () => {
+  it("N2SDKR2-ATT-01 attack: 10 000 periods of 999 at min = max = 1000 — both planners linear (< 2 s), everything carried (N2SF-21)", () => {
     const n = 10_000;
     const o = owing(new Map(Array.from({ length: n }, (_, k) => [k, 999n])));
     let t = performance.now();
     const p = S.planSettles(o.due, [], o.l, 1000n, 1000n);
     expect(performance.now() - t).toBeLessThan(2000);
-    expect([p.tags.length, p.rest.length, p.held.length, p.carried.length]).toEqual([0, 0, n, 0]);
+    expect([p.tags.length, p.rest.length, p.held.length, p.carried.length]).toEqual([0, 0, 0, n]);
     const lm = hourly(n, () => 999n);
     const l = lnLedger(lm);
     t = performance.now();
     const q = S.planLnPeriods(dueOf(lm), [], GUEST, l, 1000n, 1000n);
     expect(performance.now() - t).toBeLessThan(2000);
-    expect([q.periods.length, q.rest.length, q.held.length, q.carried.length]).toEqual([0, 0, n, 0]);
+    expect([q.periods.length, q.rest.length, q.held.length, q.carried.length]).toEqual([0, 0, 0, n]);
     // at [1998, 1998] two consecutive periods are one zap: the run folds, cut at two periods
     const r = S.planLnPeriods(dueOf(lm), [], GUEST, l, 1998n, 1998n);
     expect([r.periods.length, r.periods[0]!.msat, r.periods[0]!.end - r.periods[0]!.start, r.rest.length, r.held.length]).toEqual([1, 1998n, 2 * H, n - 2, 0]);
@@ -185,7 +185,7 @@ describe("SNP-05 ln: period tags may name a range of consecutive periods (SNPS-0
     fc.assert(
       fc.property(fc.array(fc.integer({ min: 0, max: 255 }), { maxLength: 80 }), fc.integer({ min: 0, max: 65535 }), fc.integer({ min: 0, max: 65535 }), (owed, cap, min) => {
         const m = new Map(owed.map((b, k) => [k * H, [(k + 1) * H, b >= 0xf0 ? 1n << 20n : BigInt(b)] as const]));
-        const due = owed.flatMap((b, k) => (b % 7 !== 3 ? [{ offer: OF, start: k * H }] : [])); // some not due: gaps
+        const due = owed.flatMap((b, k) => (b % 7 !== 3 ? [{ offer: OF, start: k * H, end: (k + 1) * H }] : [])); // some not due: gaps
         const some = due.filter((d) => m.get(d.start)![1] > 0n).length;
         const l = lnLedger(m);
         const max = cap > 0 ? BigInt(cap) : S.MAX_ZAP_MSAT;

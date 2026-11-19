@@ -11,7 +11,7 @@ import { type NostrEvent, signEvent } from "../src/nostr.js";
 import * as snp03 from "../src/snp03/index.js";
 import * as S from "../src/snp05/index.js";
 import { invoice } from "./bolt11.js";
-import { LNURL_SERVER, NOW, SK, copiedE, pk, sk, vector } from "./helpers.js";
+import { LNURL_SERVER, NOW, SK, copiedE, pk, sk, vector, lnOwedBy } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -223,7 +223,7 @@ describe("SNP-05 judgePayouts: the receipt signer is a key the ledger holds; str
 
   it("ln: guests: the guest's server key, the issuer before the hash slot", () => {
     const OFFER = "0f".repeat(32);
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: (o, s) => (o === OFFER && s === 0 ? { end: 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: (k) => k === LNURL_SERVER, owed: lnOwedBy((o, s) => (o === OFFER && s === 0 ? { end: 10, msat: 5n } : undefined)) };
     const lz = (n: number, signer = ISSUER, payee = LNURL_SERVER): S.PayoutZap => ({ ...S.lnGuestPayout("g@ex.com", [{ offer: OFFER, start: 0, end: 10, msat: 5n }]), id: id(1000 + n), createdAt: 1, signer, payee });
     const lv = (vs: readonly S.LnPayoutVerdict[]) => vs.map((v) => [v.paid.receiptId, v.error instanceof S.ReceiptError ? v.error.reason : v.error instanceof S.PayoutSignerError ? "issuer" : null, v.paidMsat]);
     expect(lv(S.judgeLnPayouts([pay(lz(1, pk(SK.MALLORY)), 1, 1, hash(1)), pay(lz(2), 2, 5, hash(1))], "g@ex.com", ln))).toEqual([[id(901), "issuer", 0n], [id(902), null, 5n]]);
@@ -372,12 +372,12 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
 
   it("planLnPeriods: nothing open is no error; refused input throws", () => {
     const OFFER = "0f".repeat(32);
-    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === OFFER && s % 10 === 0 ? { end: s + 10, msat: 5n } : undefined) };
+    const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: lnOwedBy((o, s) => (o === OFFER && s % 10 === 0 ? { end: s + 10, msat: 5n } : undefined)) };
     const p0 = { offer: OFFER, start: 0, end: 10, msat: 5n };
     expect(S.planLnPeriods([], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     const z = { ...S.lnGuestPayout("g@ex.com", [p0]), id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
     expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
-    expect(() => S.planLnPeriods([{ offer: OFFER, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
+    expect(() => S.planLnPeriods([{ offer: OFFER, start: 5, end: 10 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
     expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
   });
 

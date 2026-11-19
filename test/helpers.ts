@@ -100,3 +100,21 @@ export function dueLedger(due: readonly DueAt[], offer = "0f".repeat(32)): Ledge
  */
 export const copiedE = (request: { readonly tags: readonly (readonly string[])[] }): string[][] =>
   request.tags.filter((t) => t.length > 1 && t[0] === "e").map((t) => ["e", t[1]!]);
+
+/**
+ * A test ledger's span answer (LnLedger `owed`, N2SF-17) from a per-period table: `per(offer, start)` gives the ended
+ * period starting at `start`. It walks the table — fine for a small test ledger; a real ledger answers by grid
+ * arithmetic in one step (n2sf-r3-attacks gridLedger).
+ */
+export const lnOwedBy =
+  (per: (offer: string, start: number) => { readonly end: number; readonly msat: bigint } | undefined) =>
+  (offer: string, start: number, end: number): bigint | undefined => {
+    let sum = 0n;
+    for (let s = start; ; ) {
+      const o = per(offer, s);
+      if (!o || !(o.end > s) || o.end > end) return undefined;
+      sum += o.msat;
+      if (o.end === end) return sum;
+      s = o.end;
+    }
+  };
