@@ -349,7 +349,8 @@ export const SIGNED_MEMORY = 5;
  * event but for its `created_at` — signed in one second would be one event, the second answered `auth-replayed`.
  * {@link CallStamps.stamp} gives the `created_at` to pass {@link authEvent}: the clock's second, or one second past the
  * one the same call was last signed at when that is not earlier. Only identical calls are moved: every other call keeps
- * its clock's second. Keep one per client (per key and endpoint).
+ * its clock's second. Keep one per client (per key and endpoint), and call {@link CallStamps.forget} whenever that
+ * endpoint's clock offset changes.
  */
 export class CallStamps {
   readonly #signed = new Map<string, number>();
@@ -375,5 +376,16 @@ export class CallStamps {
     }
     this.#signed.set(k, sec);
     return sec;
+  }
+
+  /**
+   * Forget every `created_at` signed so far. Call it when the endpoint's clock offset changes ({@link clockOffset}):
+   * those seconds were on the old clock, and a client ahead of the NSP, refused `clock-skew`, would otherwise sign its
+   * retry of the same call one second past the refused one — ahead again, for as long as it retries
+   * (GO-SHARENOTE-0017, N2SF-PY-1; go-sharenote `Client.SetClockOffset`, sharenotelib `Client.set_clock_offset`).
+   */
+  forget(): void {
+    this.#signed.clear();
+    this.#swept = Number.NEGATIVE_INFINITY;
   }
 }

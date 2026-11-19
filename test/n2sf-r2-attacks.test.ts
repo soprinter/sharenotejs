@@ -239,6 +239,24 @@ describe("SNP-07 §Auth: identical calls one second apart (SNPS-0042; N2SF-13, N
     expect(st.stamp(snp07.METHODS.ChainInfo, req, now + 10)).toBe(now + 10);
   });
 
+  it("a client 2 min ahead or behind: refused clock-skew, then, with the offset set and forgotten, the identical retry authenticates (GO-SHARENOTE-0017)", () => {
+    const now = 1_731_000_000;
+    for (const lead of [120, -120]) {
+      const c = check(now);
+      const st = new snp07.CallStamps();
+      const local = now + lead;
+      const first = snp07.verifyAuth(c, call(st, snp07.METHODS.ChainInfo, req, local), snp07.METHODS.ChainInfo, req);
+      expect("refusal" in first && [first.refusal.code, first.refusal.metadata.why], `lead ${lead}`).toEqual(["auth-invalid", "clock-skew"]);
+      const serverMs = Number("refusal" in first ? first.refusal.metadata.server_time : NaN);
+      const offset = snp07.clockOffset(serverMs, local * 1000, 0) / 1000;
+      st.forget();
+      for (let i = 0; i < 2; i++) {
+        const r = snp07.verifyAuth(c, call(st, snp07.METHODS.ChainInfo, req, local + offset), snp07.METHODS.ChainInfo, req);
+        expect("key" in r, `lead ${lead}, identical retry ${i}`).toBe(true);
+      }
+    }
+  });
+
   it("attack (a flood of identical calls on a frozen clock): it ends at clock-skew or rate-limited, never one id accepted twice", () => {
     const now = 1_731_000_000;
     const c = check(now);

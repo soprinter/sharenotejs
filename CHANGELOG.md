@@ -526,7 +526,8 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
     `LnLedger.owed` and keeps paid time as spans (`already-paid` on any overlap).
   - SNP-07 (SNPS-0042; N2SF-13, N2SF-16): `CallStamps.stamp(method, request, at)` — the `created_at` for
     `authEvent`, one second past the last identical call (same method and bytes) when the clock has not moved on;
-    `SIGNED_MEMORY` (5 s).
+    `SIGNED_MEMORY` (5 s). `CallStamps.forget()` drops those seconds; call it when the endpoint's clock offset
+    changes (GO-SHARENOTE-0017, N2SF-PY-1: else a client ahead, refused `clock-skew`, signs its retry ahead again).
   - Parity CLI: `plan_settles` / `plan_ln_periods` print `carried`.
 
 ### Removed
