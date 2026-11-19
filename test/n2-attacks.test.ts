@@ -78,13 +78,13 @@ describe("SNP-05 §Settling: one payout zap carries at most the payee server's m
     expect(p.rest).toEqual([]);
     expect(p.held).toEqual([{ receipt: id(1), period: 0 }]);
     // nothing fits at all: no tag, everything held (never an error)
-    expect(plan(owing([1000n, 2000n]), 500n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(2), period: 1 }] });
+    expect(plan(owing([1000n, 2000n]), 500n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(2), period: 1 }], carried: [] });
   });
 
   it("a maxSendable of 0, below 0, absent or not a bigint is a server no zap can pay: every period held, no error (N2SF-4)", () => {
     const o = owing([5n, 0n, 5n]);
     for (const m of [0n, -1n, undefined, 100, "100"])
-      expect(S.planSettles(o.due, [], o.l, undefined, m as never), String(m)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }] });
+      expect(S.planSettles(o.due, [], o.l, undefined, m as never), String(m)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }], carried: [] });
   });
 
   it("attack (low-cap or malicious payee server): retrying after each payout pays every period that fits, never past the cap, never twice", () => {

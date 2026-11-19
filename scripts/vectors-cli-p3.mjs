@@ -416,7 +416,7 @@ async function outcome(c, raw) {
           sendable("min_sendable", c.min_sendable), // N2SF-1/4: the payee server's minSendable and maxSendable
           sendable("max_sendable", c.max_sendable),
         );
-        return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period) };
+        return { tags: p.tags.map(snp05.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period), carried: p.carried.map((d) => d.period) };
       } catch (e) {
         return planError(e);
       }
@@ -432,7 +432,7 @@ async function outcome(c, raw) {
       const maxSendable = sendable("max_sendable", c.max_sendable);
       try {
         const p = snp05.planLnPeriods(due, sentOf(c), c.guest ?? "", lnLedger(c), minSendable, maxSendable);
-        return { periods: list(p.periods), rest: list(p.rest), held: list(p.held) };
+        return { periods: list(p.periods), rest: list(p.rest), held: list(p.held), carried: list(p.carried) };
       } catch (e) {
         return planError(e);
       }

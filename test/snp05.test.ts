@@ -299,7 +299,7 @@ describe("snp05 settles (snp05.json)", () => {
     let out: unknown;
     try {
       const p = S.planSettles(c.owed, sentOf(c), ledgerOf(c), bound(c.min_sendable), bound(c.max_sendable));
-      out = { tags: p.tags.map(S.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period) };
+      out = { tags: p.tags.map(S.settlesTag), rest: p.rest.map((d) => d.period), held: p.held.map((d) => d.period), carried: p.carried.map((d) => d.period) };
     } catch (e) {
       out = planError(e);
     }
@@ -312,7 +312,7 @@ describe("snp05 settles (snp05.json)", () => {
     let out: unknown;
     try {
       const p = S.planLnPeriods(due, sentOf(c), c.guest, lnLedgerOf(c), bound(c.min_sendable), bound(c.max_sendable));
-      out = { periods: list(p.periods), rest: list(p.rest), held: list(p.held) };
+      out = { periods: list(p.periods), rest: list(p.rest), held: list(p.held), carried: list(p.carried) };
     } catch (e) {
       out = planError(e);
     }

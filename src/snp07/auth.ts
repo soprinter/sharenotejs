@@ -339,3 +339,41 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
 export function clockOffset(serverTimeMs: number, localMs: number, rttMs: number): number {
   return serverTimeMs - localMs + rttMs / 2;
 }
+
+/** How long a client remembers the `created_at` it signed a call at, in seconds: past it the clock has moved on. */
+export const SIGNED_MEMORY = 5;
+
+/**
+ * A client's memory of the `created_at` it signed each call at (SNP-07 §Auth, "Identical calls", N2SF-13): an event id
+ * covers `created_at` in whole seconds, so two identical calls — the same method and request bytes, the same auth
+ * event but for its `created_at` — signed in one second would be one event, the second answered `auth-replayed`.
+ * {@link CallStamps.stamp} gives the `created_at` to pass {@link authEvent}: the clock's second, or one second past the
+ * one the same call was last signed at when that is not earlier. Only identical calls are moved: every other call keeps
+ * its clock's second. Keep one per client (per key and endpoint).
+ */
+export class CallStamps {
+  readonly #signed = new Map<string, number>();
+  #swept = Number.NEGATIVE_INFINITY;
+
+  /**
+   * The `created_at` to sign a call to `fullMethod` over `request` at, where `at` is the client's clock plus its
+   * endpoint offset ({@link clockOffset}), Unix seconds (the fraction dropped). Entries older than
+   * {@link SIGNED_MEMORY} seconds are swept at most once a second, so a call costs O(1) amortized.
+   */
+  stamp(fullMethod: string, request: Uint8Array, at: number): number {
+    let sec = Math.floor(at);
+    const m = new TextEncoder().encode(fullMethod);
+    const b = new Uint8Array(m.length + 1 + request.length);
+    b.set(m);
+    b.set(request, m.length + 1);
+    const k = sha256Hex(b);
+    const last = this.#signed.get(k);
+    if (last !== undefined && last >= sec) sec = last + 1;
+    if (sec > this.#swept) {
+      this.#swept = sec;
+      for (const [q, s] of this.#signed) if (s < sec - SIGNED_MEMORY) this.#signed.delete(q);
+    }
+    this.#signed.set(k, sec);
+    return sec;
+  }
+}

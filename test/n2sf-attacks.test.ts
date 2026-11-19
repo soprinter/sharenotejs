@@ -31,19 +31,19 @@ const named = (ts: readonly S.Settles[]): number[] =>
     return Array.from({ length: b - a + 1 }, (_, i) => a + i);
   });
 
-describe("SNP-05 §Settling: one zap carries at least the payee server's minSendable; a plan below it restarts (SNPS-0038, N2SF-1)", () => {
-  it("[600 000, 1 200 000] at 1 000 000…1 500 000: restarts at period 1 and pays it; period 0 waits", () => {
+describe("SNP-05 §Settling: one zap carries at least the payee server's minSendable, in one linear pass (SNPS-0038, SNPS-0043, SNPS-0046; N2SF-1, N2SF-10, N2SF-14)", () => {
+  it("[600 000, 1 200 000] at 1 000 000…1 500 000: planned again from period 1, which pays; period 0 held (no-pay-address)", () => {
     const p = plan(owing([600_000n, 1_200_000n]), 1_000_000n, 1_500_000n);
-    expect(p).toEqual({ tags: [{ first: id(2), msat: 1_200_000n }], rest: [{ receipt: id(1), period: 0 }], held: [] });
+    expect(p).toEqual({ tags: [{ first: id(2), msat: 1_200_000n }], rest: [], held: [{ receipt: id(1), period: 0 }], carried: [] });
   });
 
-  it("90 000 then five of 20 000 at 95 000…100 000: the five are one zap, period 0 waits", () => {
+  it("90 000 then five of 20 000 at 95 000…100 000: no period owes the least alone — everything held", () => {
     const p = plan(owing([90_000n, 20_000n, 20_000n, 20_000n, 20_000n, 20_000n]), 95_000n, 100_000n);
-    expect([p.tags.length, sum(p.tags), periods(p.rest)]).toEqual([5, 100_000n, [0]]);
+    expect([p.tags.length, p.rest.length, periods(p.held), p.carried.length]).toEqual([0, 0, [0, 1, 2, 3, 4, 5], 0]);
   });
 
-  it("everything below minSendable: nothing planned, every period owing something waits (below-min), nothing held", () => {
-    expect(plan(owing([10n, 0n, 20n]), 31n, 1000n)).toEqual({ tags: [], rest: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }], held: [] });
+  it("everything below minSendable: nothing planned, every period owing something carried (below-min), nothing held", () => {
+    expect(plan(owing([10n, 0n, 20n]), 31n, 1000n)).toEqual({ tags: [], rest: [], held: [], carried: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }] });
   });
 
   it("at minSendable exactly it pays; absent, 0 or negative is 1 msat; above maxSendable holds everything", () => {
@@ -52,14 +52,14 @@ describe("SNP-05 §Settling: one zap carries at least the payee server's minSend
       const p = plan(o, lo, 1000n);
       expect([p.tags.length, p.rest.length], String(lo)).toEqual([2, 0]);
     }
-    expect(plan(o, 2000n, 1000n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }] });
+    expect(plan(o, 2000n, 1000n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(1), period: 0 }, { receipt: id(3), period: 2 }], carried: [] });
   });
 });
 
 describe("SNP-05 §Settling: a period over the bound on its own is held and is a gap for the range (SNPS-0040, N2SF-3)", () => {
   it("a held head, then 48 × 1 at 100: one range 1…48, the head held", () => {
     const p = plan(owing([200n, ...Array<bigint>(48).fill(1n)]), undefined, 100n);
-    expect(p).toEqual({ tags: [{ first: id(2), msat: 48n, last: id(49) }], rest: [], held: [{ receipt: id(1), period: 0 }] });
+    expect(p).toEqual({ tags: [{ first: id(2), msat: 48n, last: id(49) }], rest: [], held: [{ receipt: id(1), period: 0 }], carried: [] });
   });
 
   it("the review's input (PAR-01): 10^9 then 99 × 30 at 1000…10^8 is one range of 2970 that judges clean, not 24 singles of 720", () => {
@@ -92,10 +92,10 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
   });
 
   it("a period owing nothing is never held, even at bound 0", () => {
-    expect(plan(owing([0n, 5n]), undefined, 0n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(2), period: 1 }] });
+    expect(plan(owing([0n, 5n]), undefined, 0n)).toEqual({ tags: [], rest: [], held: [{ receipt: id(2), period: 1 }], carried: [] });
   });
 
-  it("attack (tight server bounds, uneven periods): retrying never plans outside [min, max] or a period twice; ends paid, held or below min", () => {
+  it("attack (tight server bounds, uneven periods): retrying never plans outside [min, max] or a period twice; ends paid, held or carried", () => {
     for (const [lo, hi] of [
       [1n, 30_000n],
       [25_000n, 30_000n],
@@ -111,12 +111,16 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
       let done = false;
       for (let round = 0; round <= 400 && !done; round++) {
         const p = plan(o, lo, hi, sent);
-        expect(periods(p.held), `${lo}`).toEqual([50]);
+        expect(periods(p.held), `${lo}`).toContain(50);
         if (p.tags.length === 0) {
-          const tail = p.rest.reduce((s, d) => s + msats[d.period]!, 0n);
-          expect(tail >= lo && p.rest.length <= S.MAX_SETTLES && tail <= hi, `${lo}: an empty plan while the rest would pay`).toBe(false);
+          // the end: nothing waits; what is left is carried (all of it below the least) or held (enough owed, no zap
+          // within the range carries it, no open period owing the least alone)
+          expect(p.rest, `${lo}: an empty plan leaves periods waiting`).toEqual([]);
+          const owed = p.carried.reduce((s, d) => s + msats[d.period]!, 0n);
+          expect(p.carried.length > 0 && owed >= lo, `${lo}: carried while the least is owed`).toBe(false);
+          for (const d of p.held) if (d.period !== 50) expect(msats[d.period]! < lo, `${lo}: held period ${d.period} pays alone`).toBe(true);
           for (let k = 0; k < 120; k++)
-            if (msats[k]! > 0n && k !== 50) expect(paid.has(k) || periods(p.rest).includes(k), `${lo}: period ${k} neither paid nor left`).toBe(true);
+            if (msats[k]! > 0n) expect(paid.has(k) || periods(p.held).includes(k) || periods(p.carried).includes(k), `${lo}: period ${k} neither paid, held nor carried`).toBe(true);
           done = true;
           break;
         }
@@ -133,7 +137,7 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
     }
   });
 
-  it("property (Go FuzzPlanSettles, both bounds): a plan is within [min, max] and 24 tags or empty; every owed period once in tags, rest or held", () => {
+  it("property (Go FuzzPlanSettles, both bounds): a plan is within [min, max] and 24 tags or empty; every owed period once in tags, rest, held or carried", () => {
     fc.assert(
       fc.property(
         fc.array(fc.bigInt({ min: 0n, max: 1n << 20n }), { minLength: 1, maxLength: 70 }),
@@ -149,17 +153,17 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
             expect(S.parseSettles(p.tags.map(S.settlesTag), sum(p.tags))).toEqual(p.tags);
           }
           const owed = msats.flatMap((m, k) => (m > 0n ? [k] : []));
-          const all = [...named(p.tags).filter((k) => msats[k]! > 0n), ...periods(p.rest), ...periods(p.held)].sort((a, b) => a - b);
+          const all = [...named(p.tags).filter((k) => msats[k]! > 0n), ...periods(p.rest), ...periods(p.held), ...periods(p.carried)].sort((a, b) => a - b);
           expect(all).toEqual(owed);
-          expect(periods(p.held)).toEqual(owed.filter((k) => msats[k]! > most));
-          // nothing planned only when no newest run of at most 24 waiting periods lies within [min, max]
-          if (p.tags.length === 0) {
-            let tail = 0n;
-            for (let i = p.rest.length - 1; i >= 0; i--) {
-              tail += msats[p.rest[i]!.period]!;
-              expect(tail >= least && tail <= most && p.rest.length - i <= S.MAX_SETTLES, "an empty zap while the newest periods would pay").toBe(false);
-            }
-          }
+          const over = (k: number) => msats[k]! > most;
+          const within = msats.reduce((s, m) => (m > most ? s : s + m), 0n);
+          for (const k of owed.filter(over)) expect(periods(p.held)).toContain(k);
+          // N2SF-10: carried only when all within the bound is below the least, and then all of it is
+          expect(p.carried.length > 0 && within >= least).toBe(false);
+          if (within < least) expect([p.tags.length, p.rest.length]).toEqual([0, 0]);
+          // N2SF-14: a period held within the bound owes less than the least on its own
+          for (const k of periods(p.held)) if (!over(k)) expect(msats[k]! < least).toBe(true);
+          if (p.tags.length === 0) expect(p.rest).toEqual([]);
         },
       ),
       { numRuns: 300 },
@@ -167,7 +171,7 @@ describe("SNP-05 §Settling: the planners list the held periods (SNP-08 no-pay-a
   });
 });
 
-describe("SNP-05 ln: guests: the same bounds, restart and held list (N2SF-1/4)", () => {
+describe("SNP-05 ln: guests: the same bounds and lists (N2SF-1/4/10/14)", () => {
   const owed = new Map<number, { end: number; msat: bigint }>([
     [0, { end: 3600, msat: 90_000n }],
     [3600, { end: 7200, msat: 20_000n }],
@@ -176,18 +180,19 @@ describe("SNP-05 ln: guests: the same bounds, restart and held list (N2SF-1/4)",
     [14400, { end: 18000, msat: 20_000n }],
     [18000, { end: 21600, msat: 20_000n }],
     [21600, { end: 25200, msat: 500_000_000n }],
+    [25200, { end: 28800, msat: 96_000n }],
   ]);
   const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === OF ? owed.get(s) : undefined) };
   const due: S.LnDue[] = [...owed.keys()].map((start) => ({ offer: OF, start }));
 
-  it("95 000…100 000: the five of 20 000 go, the 90 000 waits, the 5·10^8 is held; the zap builds", () => {
+  it("95 000…100 000: the oldest-first plan [90 000] is below the least; 25200 owes 96 000 alone and goes, every older one held; the zap builds", () => {
     const p = S.planLnPeriods(due, [], "alice@ln.example", ln, 95_000n, 100_000n);
-    expect([p.periods.length, p.periods[0]!.start, p.rest.map((x) => x.start), p.held.map((x) => x.start)]).toEqual([5, 3600, [0], [21600]]);
-    expect(S.lnGuestPayout("alice@ln.example", p.periods).amountMsat).toBe(100_000n);
+    expect([p.periods.map((x) => x.start), p.rest.length, p.held.length, p.carried.length]).toEqual([[25200], 0, 7, 0]);
+    expect(S.lnGuestPayout("alice@ln.example", p.periods).amountMsat).toBe(96_000n);
   });
 
-  it("below minSendable however it is planned: nothing, everything waits", () => {
-    expect(S.planLnPeriods(due.slice(0, 1), [], "alice@ln.example", ln, 95_000n, 100_000n)).toEqual({ periods: [], rest: [{ offer: OF, start: 0, end: 3600, msat: 90_000n }], held: [] });
+  it("below minSendable however it is planned: nothing, everything carried", () => {
+    expect(S.planLnPeriods(due.slice(0, 1), [], "alice@ln.example", ln, 95_000n, 100_000n)).toEqual({ periods: [], rest: [], held: [], carried: [{ offer: OF, start: 0, end: 3600, msat: 90_000n }] });
   });
 });
 

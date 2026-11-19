@@ -276,8 +276,8 @@ describe("snp05 P3 R1: payee, final parts, contiguous ranges, ln: payouts", () =
     const r = planDue(many);
     expect(r.tags).toEqual([{ first: id(2), msat: 27n, last: id(29) }]); // trimmed to ends owed something; 10 inside
     expect(r.rest).toEqual([]);
-    expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [], held: [] });
-    expect(planDue([at(0, 0n), at(1, 0n)])).toEqual({ tags: [], rest: [], held: [] }); // nothing owed: no error (P3F9-5)
+    expect(planDue([at(0, 0n), at(1, 5n), at(2, 0n)])).toEqual({ tags: [{ first: id(2), msat: 5n }], rest: [], held: [], carried: [] });
+    expect(planDue([at(0, 0n), at(1, 0n)])).toEqual({ tags: [], rest: [], held: [], carried: [] }); // nothing owed: no error (P3F9-5)
     expect(() => planDue([at(0, -1n), at(1, 5n)])).toThrow(snp05.SettlesError);
   });
 

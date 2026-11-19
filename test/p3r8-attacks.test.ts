@@ -218,12 +218,13 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
 
   it("planLnPeriods: the 24 oldest open, pending and already-paid out, a short payment and a failed one owed again", () => {
     const O = "0f".repeat(32);
-    const periods = Array.from({ length: 30 }, (_, i) => ({ offer: O, start: i * 10, end: i * 10 + 10, msat: 5n }));
+    // a gap between periods (N2SF-11: a run of consecutive ones past 24 folds into a range)
+    const periods = Array.from({ length: 30 }, (_, i) => ({ offer: O, start: i * 20, end: i * 20 + 10, msat: 5n }));
     const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => periods.find((p) => p.offer === o && p.start === s) };
     const zap = (ps: S.LnPeriod[]) => ({ ...S.lnGuestPayout("g@ex.com", ps), id: id(1), createdAt: 1, signer: ISSUER });
     const starts = (r: { periods: S.LnPeriod[]; rest: S.LnPeriod[] }) => [r.periods.map((p) => p.start), r.rest.map((p) => p.start)];
     const s = (ps: S.LnPeriod[], n: number, state: S.SentState, at?: number) => sent(zap(ps), n, state, at);
-    expect(starts(S.planLnPeriods(periods, [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT))).toEqual([periods.slice(0, 24).map((p) => p.start), [240, 250, 260, 270, 280, 290]]);
+    expect(starts(S.planLnPeriods(periods, [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT))).toEqual([periods.slice(0, 24).map((p) => p.start), [480, 500, 520, 540, 560, 580]]);
     const r = S.planLnPeriods(
       periods,
       [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 2, "pending"), s([periods[2]!], 3, "failed"), s([{ ...periods[3]!, msat: 4n }], 4, "settled", 2), s([periods[0]!, periods[4]!], 5, "settled", 3)],
@@ -233,7 +234,7 @@ describe("SNP-05: the issuer's books are its own wallet (P3F8-1, P3F8P-1…4)", 
       S.MAX_ZAP_MSAT,
     );
     // 0 settled; 1 pending; 2 failed (owed again); 3 paid 1 msat short (owed again); 4 settled by the tag beside an already-paid one
-    expect(starts(r)[0]!.slice(0, 3)).toEqual([20, 30, 50]);
+    expect(starts(r)[0]!.slice(0, 3)).toEqual([40, 60, 100]);
     expect(() => S.planLnPeriods(periods, [s([periods[0]!], 1, "settled", 1), s([periods[1]!], 1, "pending")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
     expect(() => S.planLnPeriods([{ offer: O, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
     expect(() => S.planLnPeriods([periods[1]!, periods[0]!], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not ascending

@@ -374,9 +374,9 @@ describe("SNP-05 planSettles: every amount the ledger's; nothing owed is no erro
     const OFFER = "0f".repeat(32);
     const ln: S.LnLedger = { issuer: () => ISSUER, serverKey: () => true, owed: (o, s) => (o === OFFER && s % 10 === 0 ? { end: s + 10, msat: 5n } : undefined) };
     const p0 = { offer: OFFER, start: 0, end: 10, msat: 5n };
-    expect(S.planLnPeriods([], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [] });
+    expect(S.planLnPeriods([], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     const z = { ...S.lnGuestPayout("g@ex.com", [p0]), id: id(1), createdAt: 1, signer: ISSUER, payee: LNURL_SERVER };
-    expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [] });
+    expect(S.planLnPeriods([p0], [sent(z, 1, "settled", 3)], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toEqual({ periods: [], rest: [], held: [], carried: [] });
     expect(() => S.planLnPeriods([{ offer: OFFER, start: 5 }], [], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SettlesError); // not one of the issuer's periods
     expect(() => S.planLnPeriods([p0], [sent(z, 1, "settled")], "g@ex.com", ln, undefined, S.MAX_ZAP_MSAT)).toThrow(S.SentError);
   });
