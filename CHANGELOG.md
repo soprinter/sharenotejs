@@ -11,6 +11,11 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Changed — sdk/0026-2004 (go-sharenote sdk/0026-2004, 2026-11-25, GO-SHARENOTE-0026)
+
+- `backs`, `laterOf` and the new `isStillHeld` (SNP-07 block report pair rules) are exported, as go-sharenote's
+  `Backs` / `LaterOf` / `StillHeld`.
+
 ### Added
 
 - `types` (sharenote.types.v1): `ChainId` grammar, the built-in `ChainRegistry` (z-chain and six chains on main net

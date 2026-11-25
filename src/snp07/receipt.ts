@@ -497,8 +497,10 @@ export function refusalReason(r: string): boolean {
  * pending (delivered or not) or accepted, with no reason, at the NSP's tip + 1 (P3F3-2) — a stale, rejected, orphaned
  * or matured answer, a reason, or a block already behind the NSP's tip shows the block lost or too late on its own;
  * false-refusal only on a refused chain, whose disproof is checked after the signatures ({@link refusalDisproved}).
+ * Exported for a client judging its own kept receipts before it builds a report (GO-SHARENOTE-0026), so it never
+ * mirrors the rule.
  */
-function backs(c: ChainResult, claim: Claim): boolean {
+export function backs(c: ChainResult, claim: Claim): boolean {
   const onTip = c.tipHeight < c.height && c.height === c.tipHeight + 1n;
   if (claim === "withheld" || claim === "late") return (c.state === State.PENDING || c.state === State.ACCEPTED) && c.reason === "" && onTip;
   return refusalReason(c.reason);
@@ -568,7 +570,7 @@ function signedPath(path: string): boolean {
  * opaque and the server's to write: it is not matched, so a server writing a new one per answer cannot escape an
  * accusation. A cheap check, made before any key lookup.
  */
-function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
+export function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
   return (
     later !== undefined &&
     bytesEqual(first.receiptPubkey, later.receiptPubkey) &&
@@ -580,6 +582,14 @@ function laterOf(first: ReceiptBody, later: ReceiptBody | undefined): boolean {
     later.receivedAt >= first.receivedAt &&
     later.receivedAt - first.receivedAt >= BigInt(LATER_RECEIPT_GAP)
   );
+}
+
+/**
+ * Whether a `later_receipt`'s answer for one chain still holds the block: pending, not delivered, no reason
+ * ({@link ReportClaim} `stillHeld`, P3F5-3). Exported with {@link backs} and {@link laterOf} (GO-SHARENOTE-0026).
+ */
+export function isStillHeld(c: ChainResult): boolean {
+  return c.state === State.PENDING && !c.delivered && c.reason === "";
 }
 
 /** A block report whose receipt is signed under a tag this reader does not know: not valid here (`report`), and `unknown-version`. */
@@ -746,7 +756,7 @@ export function verifyBlockReport(ev: NostrEvent, versions: readonly AnnouncedVe
   const stillHeld = new Map<string, boolean>();
   for (const c of later?.body?.chains ?? []) {
     const x = results.get(c.chain);
-    if (x && bytesEqual(c.block, x.block)) stillHeld.set(c.chain, c.state === State.PENDING && !c.delivered && c.reason === "");
+    if (x && bytesEqual(c.block, x.block)) stillHeld.set(c.chain, isStillHeld(c));
   }
   return {
     claims: sorted.map(([chain, claim]) => ({ chain, claim, ...answer(chain), stillHeld: stillHeld.get(chain) ?? false })),

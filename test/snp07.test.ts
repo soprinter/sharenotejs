@@ -1210,3 +1210,24 @@ describe("snp07 P3 R8 attacks: a coinbase lock time below its height (P3F8-6)", 
     );
   });
 });
+
+// GO-SHARENOTE-0026: the pair rules are exported (backs, laterOf, isStillHeld), so a client judging its own kept
+// receipts never mirrors them.
+describe("the exported pair rules", () => {
+  it("laterOf: the same server's receipt at least LATER_RECEIPT_GAP later", () => {
+    const first = freshBody({ receivedAt: 1_000n });
+    expect(snp07.laterOf(first, { ...first, receivedAt: 1_000n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(true);
+    expect(snp07.laterOf(first, { ...first, receivedAt: 999n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(false);
+    expect(snp07.laterOf(first, { ...first, group: "other", receivedAt: 1_000n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(false);
+    expect(snp07.laterOf(first, undefined)).toBe(false);
+  });
+  it("backs and isStillHeld", () => {
+    const c = pb.ChainResult.create({ chain: "flc", height: 120n, tipHeight: 119n, state: snp07.State.PENDING });
+    expect(snp07.backs(c, "withheld")).toBe(true);
+    expect(snp07.backs({ ...c, tipHeight: 118n }, "withheld")).toBe(false);
+    expect(snp07.isStillHeld(c)).toBe(true);
+    expect(snp07.isStillHeld({ ...c, delivered: true })).toBe(false);
+    expect(snp07.isStillHeld({ ...c, reason: "untracked" })).toBe(false);
+    expect(snp07.isStillHeld({ ...c, state: snp07.State.ACCEPTED })).toBe(false);
+  });
+});
