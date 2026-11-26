@@ -241,12 +241,31 @@ export class ReplayGuard {
 export interface AuthCheck {
   /** The endpoint's url, exactly as announced. */
   readonly endpointUrl: string;
-  /** The NSP's last start (Unix seconds): an event created before it is auth-replayed. 0: none. */
+  /**
+   * The NSP's last start (Unix seconds, a fraction allowed): an event created before it is auth-replayed — a
+   * created_at of the start's own second too when the start has a fraction, the start rounded up (HASHUB-2004). An
+   * NSP passes {@link startAfter}(its start, the highest created_at it accepted before). 0: none.
+   */
   readonly started: number;
   /** Accepted event ids, a quota per key; absent checks no replay (tests only). */
   readonly replay?: ReplayGuard;
   /** The NSP's clock, Unix seconds. */
   readonly now: () => number;
+  /**
+   * Called with each accepted event's created_at, after its id is recorded and before the call is answered: the NSP
+   * keeps the highest across a restart (HASHUB-2004). A throw refuses the call rate-limited, retry_after 1.
+   */
+  readonly accepted?: (createdAt: number) => void;
+}
+
+/**
+ * The started of an NSP that starts at start (Unix seconds) after accepting events up to created_at highest before
+ * it: the later of start and highest + 1 (SNP-07 §Auth). An event dated ahead of the NSP's clock, inside the window,
+ * accepted before a restart is then auth-replayed after it. highest <= 0 is none kept.
+ */
+export function startAfter(start: number, highest: number): number {
+  if (!(highest > 0) || highest >= 2 ** 62) return start;
+  return Math.max(start, highest + 1);
 }
 
 const MAX_UNIX = 2 ** 62 - 1;
@@ -328,6 +347,13 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
     if (u === "full") return limited("auth replay cache full");
     if (u === "key-quota") return limited("this key's auth quota is used up");
     if (u === "nearly-full") return limited("auth replay memory nearly full: only keys this NSP serves get in until ids expire");
+  }
+  if (a.accepted) {
+    try {
+      a.accepted(createdAt);
+    } catch {
+      return { refusal: new Refusal("rate-limited", "auth accept not kept", { retry_after: "1" }) };
+    }
   }
   return { key: e.pubkey };
 }

@@ -15,6 +15,9 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
 
 - `backs`, `laterOf` and the new `isStillHeld` (SNP-07 block report pair rules) are exported, as go-sharenote's
   `Backs` / `LaterOf` / `StillHeld`.
+- `AuthCheck.accepted` (called with each accepted `created_at` before the answer; a throw refuses `rate-limited`)
+  and `startAfter(start, highest)`, as go-sharenote's `Accepted` / `StartAfter` (HASHUB-2004 M1); the `started` doc
+  states the fractional start is rounded up.
 
 ### Added
 

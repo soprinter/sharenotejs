@@ -1231,3 +1231,43 @@ describe("the exported pair rules", () => {
     expect(snp07.isStillHeld({ ...c, state: snp07.State.ACCEPTED })).toBe(false);
   });
 });
+
+// HASHUB-2004: the start-second rule (L1) and the highest accepted created_at kept across a restart (M1).
+describe("auth across a restart", () => {
+  const req = pb.ChainInfoRequest.encode(pb.ChainInfoRequest.create({}));
+  const m = snp07.METHODS.ChainInfo;
+  const at = (t: number) => signEvent(snp07.authEvent("https://nsp", m, req, t), sk(SK.ALICE));
+  const T = 1_800_000_000;
+
+  it("a fractional start refuses its own second: the start rounded up", () => {
+    for (const [started, createdAt, replayed] of [
+      [T + 0.4, T, true],
+      [T + 0.999999, T, true],
+      [T + 0.4, T + 1, false],
+      [T, T, false],
+      [T, T - 1, true],
+    ] as const) {
+      const r = snp07.verifyAuth({ endpointUrl: "https://nsp", started, now: () => started + 0.5, replay: new snp07.ReplayGuard() }, at(createdAt), m, req);
+      expect([started, createdAt, "refusal" in r ? r.refusal.code : "ok"]).toEqual([started, createdAt, replayed ? "auth-replayed" : "ok"]);
+    }
+  });
+
+  it("an event dated ahead, accepted before a restart, is auth-replayed after it (startAfter)", () => {
+    const ev = at(T + 30); // a client clock 30 s ahead: honest, in the window
+    let hw = 0;
+    const run1 = snp07.verifyAuth({ endpointUrl: "https://nsp", started: T - 3600, now: () => T, replay: new snp07.ReplayGuard(), accepted: (c) => { hw = Math.max(hw, c); } }, ev, m, req);
+    expect("key" in run1).toBe(true);
+    expect(hw).toBe(T + 30);
+    const restart = T + 2.4;
+    const run2 = { endpointUrl: "https://nsp", started: snp07.startAfter(restart, hw), now: () => restart + 1, replay: new snp07.ReplayGuard() };
+    const r = snp07.verifyAuth(run2, ev, m, req);
+    expect("refusal" in r && r.refusal.code).toBe("auth-replayed");
+    expect("key" in snp07.verifyAuth(run2, at(hw + 1), m, req)).toBe(true);
+    expect([snp07.startAfter(restart, 0), snp07.startAfter(restart, T - 10), snp07.startAfter(restart, T + 2), snp07.startAfter(restart, 2 ** 62)]).toEqual([restart, restart, T + 3, restart]);
+  });
+
+  it("an accept the NSP could not keep is refused rate-limited, retry_after 1", () => {
+    const r = snp07.verifyAuth({ endpointUrl: "https://nsp", started: 0, now: () => T, replay: new snp07.ReplayGuard(), accepted: () => { throw new Error("disk"); } }, at(T), m, req);
+    expect("refusal" in r && [r.refusal.code, r.refusal.metadata.retry_after]).toEqual(["rate-limited", "1"]);
+  });
+});
