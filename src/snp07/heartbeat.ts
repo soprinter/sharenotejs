@@ -15,6 +15,8 @@ export const STALE_AFTER_MS = 30_000;
 /** A chain's normal tip-age bound: max(TIP_AGE_INTERVALS × its target interval, TIP_AGE_FLOOR_S) seconds. */
 export const TIP_AGE_INTERVALS = 12;
 export const TIP_AGE_FLOOR_S = 600;
+/** The least failback hold: a source that was stream-owed is returned to only after max(its target interval, this) owing nothing. */
+export const FAILBACK_FLOOR_MS = 60_000;
 
 /** A decoded heartbeat: the template the stream serves and the NSP's parent tip, its age on the NSP's node (s). */
 export interface Heartbeat {
@@ -64,6 +66,14 @@ export function tipAgeBound(intervalSeconds: number): number {
   return Math.max(TIP_AGE_INTERVALS * intervalSeconds, TIP_AGE_FLOOR_S);
 }
 
+/**
+ * How long (ms) a source that was stream-owed must owe nothing before the client returns to it: max(one target
+ * interval, FAILBACK_FLOOR_MS). A builder late on every block owes again before it ends, so the group stays put.
+ */
+export function failbackHold(intervalSeconds: number): number {
+  return Math.max(intervalSeconds * 1000, FAILBACK_FLOOR_MS);
+}
+
 /** The stale verdicts, in the order they are checked. */
 export type StaleCode = "stream-silent" | "stream-owed" | "tip-age" | "stream-unproven";
 
@@ -71,11 +81,12 @@ export type StaleCode = "stream-silent" | "stream-owed" | "tip-age" | "stream-un
  * SNP-07 §Heartbeat's stale rules for one source (an endpoint): one per source, kept across the source's reopens
  * ({@link reopen}). Feed every Full ({@link template}) and heartbeat in arrival order; ask {@link stale} (leave),
  * {@link unproven} (failover rank: fresh > unproven > stale) and {@link clean} (return). Pure: every time (unix ms) is
- * the caller's. An AuxDelta needs no call. Cross-source detection is not in v1 (SPEC-2): a source whose own
- * heartbeats and templates lie consistently is caught only by tip-age.
+ * the caller's. An AuxDelta needs no call. v1 checks the source's own stream only: a source whose heartbeats and
+ * templates lie consistently is not caught (one sending only Fulls on one tip, never a heartbeat, is stream-unproven);
+ * the independent tip check is SPEC-2's header follower in the family drivers.
  */
 export class Freshness {
-  private opened: number;
+  private since: number | undefined; // the unproven clock: the first Full while unproven, kept across an unproven reopen
   private live: number;
   private served = 0n;
   private prev = new Uint8Array(32);
@@ -83,19 +94,22 @@ export class Freshness {
   private proven = false;
   private aged: bigint | undefined;
   private owedSince: number | undefined;
+  private held: number | undefined; // the end of a debt that reached stream-owed
 
   /** The parent chain `chain` (its target interval); the source's stream opened at `openedMs`. */
   constructor(
     private readonly chain: Chain,
     openedMs: number,
   ) {
-    this.opened = openedMs;
     this.live = openedMs;
   }
 
-  /** A new stream to the same source at `at`: unproven and silent from `at`; every debt and tip age kept. */
+  /**
+   * A new stream to the same source at `at`: unproven and silent from `at`; every debt, tip age and failback hold kept.
+   * The unproven clock restarts (at the next Full) only when the stream was proven.
+   */
   reopen(at: number): void {
-    this.opened = at;
+    if (this.proven) this.since = undefined;
     this.live = at;
     this.proven = false;
   }
@@ -106,7 +120,10 @@ export class Freshness {
   }
 
   private update(at: number): void {
-    if (!this.owes()) this.owedSince = undefined;
+    if (!this.owes()) {
+      if (this.owedSince !== undefined && at - this.owedSince >= STALE_AFTER_MS) this.held = at;
+      this.owedSince = undefined;
+    }
     else if (this.owedSince === undefined) this.owedSince = at;
   }
 
@@ -116,6 +133,7 @@ export class Freshness {
       if (this.served !== 0n) this.proven = true;
       this.own = undefined;
     }
+    if (!this.proven && this.since === undefined) this.since = at;
     this.live = at;
     this.served = height;
     this.prev = prev.slice();
@@ -137,16 +155,21 @@ export class Freshness {
     if (now - this.live >= STALE_AFTER_MS) return "stream-silent";
     if (this.owedSince !== undefined && now - this.owedSince >= STALE_AFTER_MS) return "stream-owed";
     if (this.aged !== undefined) return "tip-age";
-    return !this.proven && now - this.opened >= STALE_AFTER_MS ? "stream-unproven" : null;
+    return !this.proven && this.since !== undefined && now - this.since >= STALE_AFTER_MS ? "stream-unproven" : null;
   }
 
-  /** `stream-unproven` while the stream has no proof since it opened, else null. */
+  /** `stream-unproven` while the stream has no proof since it (re)opened, else null; stale 30 s after its first Full. */
   unproven(): "stream-unproven" | null {
     return this.proven ? null : "stream-unproven";
   }
 
-  /** Whether the client may return to the source at `now` (failback): not stale, proven, owing nothing. */
+  /** Whether the client may return to the source at `now` (failback): not stale, proven, owing nothing, past the failback hold. */
   clean(now: number): boolean {
-    return this.stale(now) === null && this.proven && this.owedSince === undefined;
+    return (
+      this.stale(now) === null &&
+      this.proven &&
+      this.owedSince === undefined &&
+      (this.held === undefined || now - this.held >= failbackHold(this.chain.targetInterval))
+    );
   }
 }

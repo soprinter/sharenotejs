@@ -76,8 +76,36 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
     const h = ev[last]!.height;
     if (!ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n)) return "tip-age";
   }
-  const openedAt = open >= 0 ? ev[open]!.at : opened;
-  return modelUnproven(interval, ev) && now - openedAt >= snp07.STALE_AFTER_MS ? "stream-unproven" : null;
+  void open;
+  if (!modelUnproven(interval, ev)) return null;
+  const clk = unprovenClock(interval, ev);
+  return clk !== undefined && now - clk >= snp07.STALE_AFTER_MS ? "stream-unproven" : null;
+}
+
+/** Between events lo and hi (exclusive): a heartbeat within the bound or a template on another tip than the one served. */
+function provenIn(interval: number, ev: readonly Ev[], lo: number, hi: number): boolean {
+  let served = 0n;
+  let prev = -1;
+  for (const [k, e] of ev.slice(0, hi).entries()) {
+    if (e.kind === 0) {
+      if (k > lo && served !== 0n && (e.height !== served || e.hash !== prev)) return true;
+      [served, prev] = [e.height, e.hash];
+    }
+    if (k > lo && e.kind === 1 && e.age <= snp07.tipAgeBound(interval)) return true;
+  }
+  return false;
+}
+
+/** The unproven clock: the first Full after the last reopen of a proven stream (or the open); a reopen while unproven keeps it. */
+function unprovenClock(interval: number, ev: readonly Ev[]): number | undefined {
+  let base = -1;
+  let from = -1;
+  ev.forEach((e, k) => {
+    if (e.kind !== 2) return;
+    if (provenIn(interval, ev, from, k)) base = k;
+    from = k;
+  });
+  return ev.slice(base + 1).find((e) => e.kind === 0)?.at;
 }
 
 /** Since the last (re)open: no heartbeat within the bound and no template on another tip than the one served. */
@@ -86,23 +114,43 @@ function modelUnproven(interval: number, ev: readonly Ev[]): boolean {
   ev.forEach((e, k) => {
     if (e.kind === 2) open = k;
   });
+  return !provenIn(interval, ev, open, ev.length);
+}
+
+/** Whether the own latest heartbeat after event k (inclusive) names another tip than the served template's parent. */
+function owedAt(ev: readonly Ev[], k: number): boolean {
   let served = 0n;
   let prev = -1;
-  for (const [k, e] of ev.entries()) {
+  let hb: Ev | undefined;
+  for (const e of ev.slice(0, k + 1)) {
     if (e.kind === 0) {
-      if (k > open && served !== 0n && (e.height !== served || e.hash !== prev)) return false;
+      if (e.height !== served || e.hash !== prev) hb = undefined;
       [served, prev] = [e.height, e.hash];
-    }
-    if (k > open && e.kind === 1 && e.age <= snp07.tipAgeBound(interval)) return false;
+    } else if (e.kind === 1) hb = e;
   }
-  return true;
+  return served > 0n && hb !== undefined && (hb.height + 1n !== served || hb.hash !== prev);
+}
+
+/** Failback from the whole history: not stale, proven, owing nothing, max(interval, 60 s) past the end of a debt of 30 s. */
+function modelClean(interval: number, opened: number, ev: readonly Ev[], now: number): boolean {
+  if (model(interval, opened, ev, now) !== null || modelUnproven(interval, ev) || (ev.length > 0 && owedAt(ev, ev.length - 1))) return false;
+  let held: number | undefined;
+  for (let k = 1; k < ev.length; k++) {
+    if (!owedAt(ev, k - 1) || owedAt(ev, k)) continue;
+    let start = k - 1;
+    while (start > 0 && owedAt(ev, start - 1)) start--;
+    if (ev[k]!.at - ev[start]!.at >= snp07.STALE_AFTER_MS) held = ev[k]!.at;
+  }
+  return held === undefined || now - held >= Math.max(interval * 1000, 60_000);
 }
 
 describe("SNP-07 stale rules", () => {
   it("Freshness agrees with the history model", () => {
     const ev = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 2, 3) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(3), hash: fc.nat(1), age: fc.oneof(fc.nat(60), fc.integer({ min: 590, max: 2500 })) });
+    // long debts that end: two heights, one hash, mostly Fulls and heartbeats, young tips
+    const narrow = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 1, 1, 2) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(1), hash: fc.constant(0), age: fc.nat(60) });
     fc.assert(
-      fc.property(fc.constantFrom(1, 60, 150), fc.nat(4), fc.array(ev, { minLength: 1, maxLength: 30 }), fc.array(fc.nat(40_000), { minLength: 1, maxLength: 3 }), (interval, base, evs, asks) => {
+      fc.property(fc.constantFrom(1, 60, 150), fc.nat(4), fc.oneof(fc.array(ev, { minLength: 1, maxLength: 30 }), fc.array(narrow, { minLength: 1, maxLength: 30 })), fc.array(fc.nat(200_000), { minLength: 1, maxLength: 3 }), (interval, base, evs, asks) => {
         const opened = 1_800_000_000_000;
         const f = new snp07.Freshness({ ...CHAIN, targetInterval: interval }, opened);
         const hist: Ev[] = [];
@@ -116,9 +164,10 @@ describe("SNP-07 stale rules", () => {
           else if (e.kind === 2) f.reopen(at);
           for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
           expect(f.unproven() !== null).toBe(modelUnproven(interval, hist));
+          for (const d of [0, 30_000, ...asks]) expect(f.clean(at + d)).toBe(modelClean(interval, opened, hist, at + d));
         }
       }),
-      { numRuns: 1500 },
+      { numRuns: 3000 },
     );
   });
 
