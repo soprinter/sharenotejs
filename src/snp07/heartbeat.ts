@@ -5,7 +5,7 @@
  * @module
  */
 import { bytesEqual, toHex } from "../bytes.js";
-import { HEADER_SIZE, PARENT_POW, isBlock, parentHash } from "../snp02/index.js";
+import { HEADER_SIZE, PARENT_POW, compactTarget, isBlock, parentHash } from "../snp02/index.js";
 import { type Chain, blockHash } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
 
@@ -72,6 +72,8 @@ export type StaleCode = "stream-silent" | "stream-owed" | "tip-age";
 export const TIP_WINDOW = 16;
 /** How many of each chain's last blocks an NSP sends, oldest first, when a ChainEvents stream opens or resyncs. */
 export const CHAIN_EVENTS_BACKFILL = 6;
+/** The per-block retarget factor a tip's target may differ from the served one by where the registry gives none. */
+export const DEFAULT_RETARGET_STEP = 4;
 /** How many distinct other NSPs' latest tips must be one block before it counts against a source. */
 export const TIP_QUORUM = 2;
 
@@ -95,6 +97,7 @@ export class Tips {
   private readonly pool = new Map<string, Pooled>();
   private readonly liars = new Set<string>();
   private checks = 0;
+  private step = DEFAULT_RETARGET_STEP;
 
   constructor(
     private readonly chain: Chain,
@@ -118,6 +121,11 @@ export class Tips {
     n.hashes.splice(i, 1);
     n.headers.splice(i, 1);
     this.drop(k);
+  }
+
+  /** Sets the chain's per-block retarget factor (at least 1): a tip's target may be at most the served target × step. */
+  setRetargetStep(step: number): void {
+    this.step = Math.max(1, step);
   }
 
   /** A KIND_CONNECTED header of the NSP `nsp` (a backfilled block or a new tip; a block reported again moves to the top); `tip-work` for another size. */
@@ -166,6 +174,22 @@ export class Tips {
     return this.pool.size;
   }
 
+  private auxPow(hd: Uint8Array): boolean {
+    return this.chain.auxPowFlag !== 0 && (new DataView(hd.buffer, hd.byteOffset).getUint32(0, true) & this.chain.auxPowFlag) !== 0;
+  }
+
+  /** Whether the pooled header meets its own bits and is no AuxPoW header: hashed once while held. */
+  private worked(k: string): boolean {
+    const p = this.pool.get(k);
+    if (!p || this.auxPow(p.header)) return false;
+    if (p.met === undefined) {
+      this.checks++;
+      const pow = PARENT_POW.get(this.algorithm);
+      p.met = pow !== undefined && isBlock(parentHash(pow, p.header), new DataView(p.header.buffer, p.header.byteOffset).getUint32(72, true));
+    }
+    return p.met;
+  }
+
   private inAncestry(self: string, prev: string, b: string): boolean {
     if (b === prev) return true;
     const n = this.nsps.get(self);
@@ -173,15 +197,26 @@ export class Tips {
     let cur = prev;
     for (let steps = 0; steps < n.hashes.length; steps++) {
       const i = n.hashes.indexOf(cur);
-      if (i < 0) return false;
+      if (i < 0 || !this.worked(cur)) return false;
       cur = toHex(n.headers[i]!.subarray(4, 36));
       if (cur === b) return true;
     }
     return false;
   }
 
-  /** @internal Whether two other NSPs' latest tips are one block outside the source's ancestry with `bits` and their work. */
+  /** @internal Whether nsp has an entry. */
+  has(nsp: string): boolean {
+    return this.nsps.has(nsp);
+  }
+
+  /** @internal Whether no NSP reported anything. */
+  empty(): boolean {
+    return this.nsps.size === 0;
+  }
+
+  /** @internal Whether two other NSPs' latest tips are one block outside the source's ancestry with plausible bits and their own work. */
   ahead(self: string, prevBytes: Uint8Array, bits: number): boolean {
+    if (!this.nsps.has(self)) return false;
     const prev = toHex(prevBytes);
     const cands: { k: string; who: string[] }[] = [];
     for (const [name, n] of this.nsps) {
@@ -192,17 +227,15 @@ export class Tips {
       else cands.push({ k: tip, who: [name] });
     }
     let owed = false;
+    const st = compactTarget(bits);
     for (const c of cands) {
       if (c.who.length < TIP_QUORUM || this.inAncestry(self, prev, c.k)) continue;
-      const p = this.pool.get(c.k)!;
-      if (new DataView(p.header.buffer, p.header.byteOffset).getUint32(72, true) !== bits) continue;
-      if (p.met === undefined) {
-        this.checks++;
-        const pow = PARENT_POW.get(this.algorithm);
-        p.met = pow !== undefined && isBlock(parentHash(pow, p.header), bits);
-      }
-      if (p.met) owed = true;
-      else for (const w of c.who) this.liars.add(w); // a tip with the served bits and no work: its NSPs lie
+      const hd = this.pool.get(c.k)!.header;
+      if (this.auxPow(hd)) continue;
+      const t = compactTarget(new DataView(hd.buffer, hd.byteOffset).getUint32(72, true));
+      if (t === 0n || st === 0n || t > st * BigInt(this.step)) continue;
+      if (this.worked(c.k)) owed = true;
+      else for (const w of c.who) this.liars.add(w); // a tip without the work of its own bits: its NSPs lie
     }
     return owed;
   }
@@ -297,13 +330,13 @@ export class Freshness {
     return this.aged !== undefined ? "tip-age" : null;
   }
 
-  /** `stream-unproven` while no heartbeat within the bound came since the stream opened, else null: not stale. */
+  /** `stream-unproven` while no heartbeat within the bound came since the stream opened, or no own ChainEvents entry while others report; else null: not stale. */
   unproven(): "stream-unproven" | null {
-    return this.proven ? null : "stream-unproven";
+    return this.proven && (this.tips === undefined || this.tips.empty() || this.tips.has(this.me)) ? null : "stream-unproven";
   }
 
   /** Whether the client may return to the source at `now` (failback): not stale, proven, owing nothing. */
   clean(now: number): boolean {
-    return this.stale(now) === null && this.proven && this.owedSince === undefined;
+    return this.stale(now) === null && this.unproven() === null && this.owedSince === undefined;
   }
 }

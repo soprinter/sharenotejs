@@ -1126,6 +1126,7 @@ const SNP07_SECTIONS = {
     const chain = { ...c, targetInterval: i.interval };
     const f = new snp07.Freshness(chain, i.algorithm, i.opened);
     const view = new snp07.Tips(chain, i.algorithm);
+    view.setRetargetStep(i.step || 4);
     f.self(i.self ?? "");
     f.watch(view, i.opened);
     const o = { stale: [], unproven: [], clean: [], tips: [] };
