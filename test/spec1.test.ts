@@ -76,17 +76,26 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
     const h = ev[last]!.height;
     if (!ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n)) return "tip-age";
   }
-  void open;
-  return null;
+  const openedAt = open >= 0 ? ev[open]!.at : opened;
+  return modelUnproven(interval, ev) && now - openedAt >= snp07.STALE_AFTER_MS ? "stream-unproven" : null;
 }
 
-/** No heartbeat within the bound since the last (re)open. */
+/** Since the last (re)open: no heartbeat within the bound and no template on another tip than the one served. */
 function modelUnproven(interval: number, ev: readonly Ev[]): boolean {
   let open = -1;
   ev.forEach((e, k) => {
     if (e.kind === 2) open = k;
   });
-  return !ev.slice(open + 1).some((e) => e.kind === 1 && e.age <= snp07.tipAgeBound(interval));
+  let served = 0n;
+  let prev = -1;
+  for (const [k, e] of ev.entries()) {
+    if (e.kind === 0) {
+      if (k > open && served !== 0n && (e.height !== served || e.hash !== prev)) return false;
+      [served, prev] = [e.height, e.hash];
+    }
+    if (k > open && e.kind === 1 && e.age <= snp07.tipAgeBound(interval)) return false;
+  }
+  return true;
 }
 
 describe("SNP-07 stale rules", () => {
@@ -95,14 +104,14 @@ describe("SNP-07 stale rules", () => {
     fc.assert(
       fc.property(fc.constantFrom(1, 60, 150), fc.nat(4), fc.array(ev, { minLength: 1, maxLength: 30 }), fc.array(fc.nat(40_000), { minLength: 1, maxLength: 3 }), (interval, base, evs, asks) => {
         const opened = 1_800_000_000_000;
-        const f = new snp07.Freshness({ ...CHAIN, targetInterval: interval }, "scrypt-aux", opened);
+        const f = new snp07.Freshness({ ...CHAIN, targetInterval: interval }, opened);
         const hist: Ev[] = [];
         let at = opened;
         for (const x of evs) {
           at += x.dt;
           const e: Ev = { at, kind: x.kind, height: BigInt(100 + base + x.dh), hash: x.hash, age: x.age };
           hist.push(e);
-          if (e.kind === 0) f.template(e.height, b32(e.hash), 0x207fffff, at);
+          if (e.kind === 0) f.template(e.height, b32(e.hash), at);
           else if (e.kind === 1) f.heartbeat({ height: e.height, tip: b32(e.hash), tipAge: e.age }, at);
           else if (e.kind === 2) f.reopen(at);
           for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
@@ -115,8 +124,8 @@ describe("SNP-07 stale rules", () => {
 
   it("an honest quiet stream is clean from its first heartbeat on", () => {
     let at = 1_800_000_000_000;
-    const f = new snp07.Freshness(CHAIN, "scrypt-aux", at);
-    f.template(101n, b32(1), 0x207fffff, at);
+    const f = new snp07.Freshness(CHAIN, at);
+    f.template(101n, b32(1), at);
     for (let i = 1; i <= 360; i++) {
       at += snp07.HEARTBEAT_EVERY_MS;
       f.heartbeat({ height: 100n, tip: b32(1), tipAge: i % 60 }, at);
