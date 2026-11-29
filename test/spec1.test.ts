@@ -54,10 +54,10 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
     let prev = -1;
     let hb: Ev | undefined;
     for (const e of ev.slice(0, k + 1)) {
-      if (e.kind === 0) [served, prev] = [e.height, e.hash];
+      if (e.kind === 0) [served, prev, hb] = [e.height, e.hash, undefined];
       else if (e.kind === 1) hb = e;
     }
-    return served > 0n && hb !== undefined && (hb.height >= served || (hb.height + 1n === served && hb.hash !== prev));
+    return served > 0n && hb !== undefined && (hb.height + 1n !== served || hb.hash !== prev);
   };
   let since: number | undefined;
   for (let k = ev.length - 1; k >= 0 && owedAfter(k); k--) since = ev[k]!.at;
@@ -73,7 +73,17 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
     const h = ev[last]!.height;
     if (!ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n)) return "tip-age";
   }
-  return ev.slice(open + 1).some((e) => e.kind === 1 && e.age <= bound) ? null : "stream-unproven";
+  void open;
+  return null;
+}
+
+/** No heartbeat within the bound since the last (re)open. */
+function modelUnproven(interval: number, ev: readonly Ev[]): boolean {
+  let open = -1;
+  ev.forEach((e, k) => {
+    if (e.kind === 2) open = k;
+  });
+  return !ev.slice(open + 1).some((e) => e.kind === 1 && e.age <= snp07.tipAgeBound(interval));
 }
 
 describe("SNP-07 stale rules", () => {
@@ -93,6 +103,7 @@ describe("SNP-07 stale rules", () => {
           else if (e.kind === 1) f.heartbeat({ height: e.height, tip: b32(e.hash), tipAge: e.age }, at);
           else if (e.kind === 2) f.reopen(at);
           for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
+          expect(f.unproven() !== null).toBe(modelUnproven(interval, hist));
         }
       }),
       { numRuns: 1500 },

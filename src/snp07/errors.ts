@@ -33,8 +33,7 @@ const MESSAGES = {
   "stream-owed": "the stream has owed a template on a newer parent tip for 30 s",
   "tip-age": "the NSP's parent tip is older than the chain's normal bound",
   "stream-unproven": "no heartbeat within the tip-age bound since the stream opened",
-  "tip-work": "a tip's header does not carry the served template's bits and their work",
-  "tip-unlinked": "a tip's prev_block is no block the client knows on the served chain",
+  "tip-work": "a reported tip's header is not an 80-byte header",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",

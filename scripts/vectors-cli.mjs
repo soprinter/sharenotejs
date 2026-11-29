@@ -1123,22 +1123,28 @@ const SNP07_SECTIONS = {
   },
   freshness(i) {
     const c = types.defaultChainRegistry().lookup(i.chain);
-    const f = new snp07.Freshness({ ...c, targetInterval: i.interval }, i.algorithm, i.opened);
-    const stale = [];
-    const clean = [];
-    const tips = [];
+    const chain = { ...c, targetInterval: i.interval };
+    const f = new snp07.Freshness(chain, i.algorithm, i.opened);
+    const view = new snp07.Tips(chain);
+    f.watch(view, i.opened);
+    const o = { stale: [], unproven: [], clean: [], tips: [] };
     for (const e of i.events) {
       if (e.full) f.template(BigInt(e.full.height), fixedHex(e.full.prev, 32), e.full.bits, e.at);
       else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tip: fixedHex(e.heartbeat.tip, 32), tipAge: e.heartbeat.tip_age }, e.at);
-      else if (e.tip) tips.push(f.tip(fromHex(e.tip), e.at));
-      else if (e.disconnect) f.disconnect(fixedHex(e.disconnect, 32), e.at);
-      else if (e.reopen) f.reopen(e.at);
+      else if (e.tip) {
+        o.tips.push(view.report(e.tip.nsp, BigInt(e.tip.height), fromHex(e.tip.header)));
+        f.refresh(e.at);
+      } else if (e.disconnect) {
+        view.disconnect(e.disconnect.nsp, fixedHex(e.disconnect.block, 32));
+        f.refresh(e.at);
+      } else if (e.reopen) f.reopen(e.at);
       else if (e.ask) {
-        stale.push(f.stale(e.at));
-        clean.push(f.clean(e.at));
+        o.stale.push(f.stale(e.at));
+        o.unproven.push(f.unproven() !== null);
+        o.clean.push(f.clean(e.at));
       }
     }
-    return { stale, clean, tips };
+    return { ...o, pow_checks: view.powChecks() };
   },
   status_receipts(i) {
     const j = i.receipt;
