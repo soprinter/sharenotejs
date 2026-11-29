@@ -1126,6 +1126,7 @@ const SNP07_SECTIONS = {
     const chain = { ...c, targetInterval: i.interval };
     const f = new snp07.Freshness(chain, i.algorithm, i.opened);
     const view = new snp07.Tips(chain, i.algorithm);
+    f.self(i.self ?? "");
     f.watch(view, i.opened);
     const o = { stale: [], unproven: [], clean: [], tips: [] };
     for (const e of i.events) {
@@ -1138,13 +1139,17 @@ const SNP07_SECTIONS = {
         view.disconnect(e.disconnect.nsp, fixedHex(e.disconnect.block, 32));
         f.refresh(e.at);
       } else if (e.reopen) f.reopen(e.at);
+      else if (e.forget) {
+        view.forget(e.forget);
+        f.refresh(e.at);
+      }
       else if (e.ask) {
         o.stale.push(f.stale(e.at));
         o.unproven.push(f.unproven() !== null);
         o.clean.push(f.clean(e.at));
       }
     }
-    return { ...o, pow_checks: view.powChecks() };
+    return { ...o, pow_checks: view.powChecks(), pooled: view.pooled() };
   },
   status_receipts(i) {
     const j = i.receipt;
