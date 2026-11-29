@@ -1124,7 +1124,7 @@ const SNP07_SECTIONS = {
   freshness(i) {
     const c = types.defaultChainRegistry().lookup(i.chain);
     const f = new snp07.Freshness({ ...c, targetInterval: i.interval }, i.opened);
-    const o = { stale: [], unproven: [], clean: [] };
+    const o = { stale: [], unproven: [], clean: [], backoff: [] };
     for (const e of i.events) {
       if (e.full) f.template(BigInt(e.full.height), fixedHex(e.full.prev, 32), e.at);
       else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tip: fixedHex(e.heartbeat.tip, 32), tipAge: e.heartbeat.tip_age }, e.at);
@@ -1133,6 +1133,7 @@ const SNP07_SECTIONS = {
         o.stale.push(f.stale(e.at));
         o.unproven.push(f.unproven() !== null);
         o.clean.push(f.clean(e.at));
+        o.backoff.push(f.reopenBackoff());
       }
     }
     return o;

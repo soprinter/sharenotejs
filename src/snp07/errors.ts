@@ -29,7 +29,7 @@ const MESSAGES = {
   repeat: "a template repeats the id of the template last written on the stream",
   heartbeat: "a heartbeat with an id or token, a tip not of 32 bytes, or another template_id than the last written",
   // stale streams (SNP-07 §Heartbeat)
-  "stream-silent": "no Heartbeat nor Full on a new tip on the stream for 30 s",
+  "stream-silent": "no Heartbeat, first Full nor Full on a new tip on the stream for 30 s",
   "stream-owed": "the stream has owed a template on a newer parent tip for 30 s",
   "tip-age": "the NSP's parent tip is older than the chain's normal bound",
   "stream-unproven": "no heartbeat within the tip-age bound since the stream opened",

@@ -8,7 +8,7 @@ import { bytesEqual } from "../bytes.js";
 import type { Chain } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
 
-/** When an NSP sends a heartbeat: this long after the stream's last Heartbeat or Full on a new tip (ms), never sooner; a fee refresh does not count. */
+/** When an NSP sends a heartbeat: this long after the stream's last Heartbeat, its first Full or a Full on a new tip (ms), never sooner; a fee refresh does not count. */
 export const HEARTBEAT_EVERY_MS = 10_000;
 /** How long a stream may go without a Heartbeat or a Full on a new tip, or owe a template, before it is stale (ms). */
 export const STALE_AFTER_MS = 30_000;
@@ -17,6 +17,11 @@ export const TIP_AGE_INTERVALS = 12;
 export const TIP_AGE_FLOOR_S = 600;
 /** The least failback hold: a source that was stream-owed is returned to only after max(its target interval, this) owing nothing. */
 export const FAILBACK_FLOOR_MS = 60_000;
+/** After this many reopens of a source with no proof since, the client backs off ({@link Freshness.reopenBackoff}). */
+export const BLIND_REOPENS = 3;
+/** The first reopen backoff (ms), doubling per reopen up to REOPEN_BACKOFF_CAP_MS. */
+export const REOPEN_BACKOFF_FLOOR_MS = 30_000;
+export const REOPEN_BACKOFF_CAP_MS = 600_000;
 
 /** A decoded heartbeat: the template the stream serves and the NSP's parent tip, its age on the NSP's node (s). */
 export interface Heartbeat {
@@ -95,6 +100,8 @@ export class Freshness {
   private aged: bigint | undefined;
   private owedSince: number | undefined;
   private held: number | undefined; // the end of a debt that reached stream-owed
+  private opening = true; // a new stream: its first Full is life even on the served tip
+  private blind = 0; // reopens since the last proof
 
   /** The parent chain `chain` (its target interval); the source's stream opened at `openedMs`. */
   constructor(
@@ -105,13 +112,24 @@ export class Freshness {
   }
 
   /**
-   * A new stream to the same source at `at`: unproven and silent from `at`; every debt, tip age and failback hold kept.
-   * The unproven clock restarts (at the next Full) only when the stream was proven.
+   * Every new stream to the same source at `at` (after stream-silent, or after the stream ended): unproven and silent
+   * from `at`, its first Full is life even on the served tip; every debt, tip age and failback hold kept. The unproven
+   * clock restarts (at the next Full) only when the stream was proven.
    */
   reopen(at: number): void {
     if (this.proven) this.since = undefined;
     this.live = at;
     this.proven = false;
+    this.opening = true;
+    this.blind++;
+  }
+
+  /** How long (ms) the client waits, once the source is stream-silent, before it reopens: none for the first BLIND_REOPENS reopens with no proof since, then REOPEN_BACKOFF_FLOOR_MS doubling up to REOPEN_BACKOFF_CAP_MS; a proof resets it. */
+  reopenBackoff(): number {
+    if (this.blind < BLIND_REOPENS) return 0;
+    let d = REOPEN_BACKOFF_FLOOR_MS;
+    for (let i = BLIND_REOPENS; i < this.blind && d < REOPEN_BACKOFF_CAP_MS; i++) d *= 2;
+    return Math.min(d, REOPEN_BACKOFF_CAP_MS);
   }
 
   private owes(): boolean {
@@ -130,9 +148,16 @@ export class Freshness {
   /** A Full of height `height` (its parent's + 1) on `prev`, at `at`: one on another tip proves the stream and leaves the old heartbeat; a fee refresh keeps it and its debt. */
   template(height: bigint, prev: Uint8Array, at: number): void {
     if (height !== this.served || !bytesEqual(prev, this.prev)) {
-      if (this.served !== 0n) this.proven = true;
+      if (this.served !== 0n) {
+        this.proven = true;
+        this.blind = 0;
+      }
       this.own = undefined;
       this.live = at; // a fee refresh is no sign of life: the NSP's heartbeats run through it
+    }
+    if (this.opening) {
+      this.live = at; // a new stream's first Full is life even on the served tip
+      this.opening = false;
     }
     if (!this.proven && this.since === undefined) this.since = at;
     this.served = height;
@@ -146,7 +171,10 @@ export class Freshness {
     this.live = at;
     this.own = { height: h.height, tip: h.tip.slice() };
     this.aged = h.tipAge > tipAgeBound(this.chain.targetInterval) ? h.height : undefined;
-    if (this.aged === undefined) this.proven = true;
+    if (this.aged === undefined) {
+      this.proven = true;
+      this.blind = 0;
+    }
     this.update(at);
   }
 

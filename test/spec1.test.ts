@@ -50,9 +50,11 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
   {
     let served = 0n;
     let prev = -1;
+    let first = true; // a new stream's first Full is life even on the served tip
     for (const e of ev) {
-      if (e.kind === 1 || e.kind === 2 || (e.kind === 0 && (e.height !== served || e.hash !== prev))) live = e.at;
-      if (e.kind === 0) [served, prev] = [e.height, e.hash];
+      if (e.kind === 1 || e.kind === 2 || (e.kind === 0 && (first || e.height !== served || e.hash !== prev))) live = e.at;
+      if (e.kind === 0) [served, prev, first] = [e.height, e.hash, false];
+      if (e.kind === 2) first = true;
     }
   }
   if (now - live >= snp07.STALE_AFTER_MS) return "stream-silent";
@@ -151,6 +153,20 @@ function modelClean(interval: number, opened: number, ev: readonly Ev[], now: nu
   return held === undefined || now - held >= Math.max(interval * 1000, 60_000);
 }
 
+/** Reopens since the last proof: none for 3, then 30 s doubling, at most 10 min. */
+function modelBackoff(interval: number, ev: readonly Ev[]): number {
+  let n = 0;
+  let served = 0n;
+  let prev = -1;
+  for (const e of ev) {
+    if (e.kind === 2) n++;
+    else if (e.kind === 1 && e.age <= snp07.tipAgeBound(interval)) n = 0;
+    else if (e.kind === 0 && served !== 0n && (e.height !== served || e.hash !== prev)) n = 0;
+    if (e.kind === 0) [served, prev] = [e.height, e.hash];
+  }
+  return n < 3 ? 0 : Math.min(30_000 * 2 ** (n - 3), 600_000);
+}
+
 describe("SNP-07 stale rules", () => {
   it("Freshness agrees with the history model", () => {
     const ev = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 2, 3) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(3), hash: fc.nat(1), age: fc.oneof(fc.nat(60), fc.integer({ min: 590, max: 2500 })) });
@@ -171,6 +187,7 @@ describe("SNP-07 stale rules", () => {
           else if (e.kind === 2) f.reopen(at);
           for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
           expect(f.unproven() !== null).toBe(modelUnproven(interval, hist));
+          expect(f.reopenBackoff()).toBe(modelBackoff(interval, hist));
           for (const d of [0, 30_000, ...asks]) expect(f.clean(at + d)).toBe(modelClean(interval, opened, hist, at + d));
         }
       }),
