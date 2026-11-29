@@ -76,6 +76,8 @@ const MESSAGES = {
   "status-other": "the status receipt names another block, state, key, group or endpoint",
   "status-time": "the status receipt's recorded_at lies outside the client's window",
   "payment-other": "the payment receipt names another order, key, invoice or amount",
+  // a block row's claim (verifyBlockRow)
+  "row-claim": "the row claims a state its signed verdicts do not give",
   "checked-template": "checked template malformed (a field of the wrong size, an AuxCommit of the wrong shape, a chain twice or an unknown field)",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",

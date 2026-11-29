@@ -104,6 +104,16 @@ function receipt(j: Any): snp07.SubmitReceipt {
     sig: fromHex(j.sig),
   });
 }
+function statusReceipt(j: Any): snp07.StatusReceipt {
+  return pb.StatusReceipt.create({
+    body: withUnknown(pb.StatusBody.create({
+      receiptPubkey: fromHex(j.receipt_pubkey), announcer: fromHex(j.announcer), group: j.group, submitter: fromHex(j.submitter),
+      chain: j.chain, block: fromHex(j.block), height: BigInt(j.height), state: j.state, reason: j.reason, recordedAt: BigInt(j.recorded_at),
+    }), j.unknown),
+    sig: fromHex(j.sig),
+    tag: j.tag ?? "",
+  });
+}
 const versions = (js: Any[]): snp07.AnnouncedVersion[] =>
   (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), groups: v.groups ?? [], receiptKeys: (v.receipt_keys ?? []).map((k: string) => fixedHex(k, 32)) }));
 const submitted = (s: Any): snp07.Submitted => ({
@@ -187,6 +197,37 @@ describe("snp07 vectors through the source", () => {
       expect(errOf(() => snp07.checkOutputs(outs, rule)), c.case).toBe(c.expect.error);
     }
     for (const c of V.fee_of) expect(snp07.feeOf(BigInt(c.input.value), c.input.ppm).toString(), c.case).toBe(c.expect.fee);
+  });
+
+  it("can_move and proven (H5-EV-1)", () => {
+    for (const c of V.can_move) expect(snp07.canMove(c.input.from, c.input.to), c.case).toBe(c.expect.allowed);
+    for (const c of V.proven) {
+      const p = snp07.proven(c.input.verdicts.map((v: Any) => ({ state: v.state, reason: v.reason, at: BigInt(v.at) })));
+      expect({ ...p, at: Number(p.at) }, c.case).toEqual(c.expect);
+    }
+  });
+
+  it("block_rows: a RowError's code, index and, for the claim, the proven state", () => {
+    for (const c of V.block_rows) {
+      const j = c.input.row;
+      const row: snp07.BlockRow = {
+        chain: j.chain, block: fixedHex(j.block, 32), height: BigInt(j.height), announcer: fixedHex(j.announcer, 32), group: j.group,
+        submitter: fixedHex(j.submitter, 32), submissionDigest: fixedHex(j.submission_digest, 32), claimSigned: j.claim_signed,
+        claimState: j.claim_state, claimReason: j.claim_reason,
+        receipts: (j.receipts ?? []).map((x: Any) => ({ submit: x.submit ? receipt(x.submit) : undefined, status: x.status ? statusReceipt(x.status) : undefined })),
+      };
+      try {
+        const p = snp07.verifyBlockRow(row, versions(c.input.versions), BigInt(c.input.exported_at));
+        expect(c.expect.error, c.case).toBeNull();
+        expect({ ...p, at: Number(p.at) }, c.case).toEqual(c.expect.proven);
+      } catch (e) {
+        expect(e, c.case).toBeInstanceOf(snp07.RowError);
+        const re = e as snp07.RowError;
+        expect([snp07.errName(re), re.index], c.case).toEqual([c.expect.error, c.expect.index]);
+        if (re.index < 0) expect({ ...re.proven!, at: Number(re.proven!.at) }, c.case).toEqual(c.expect.proven);
+        else expect(re.proven, c.case).toBeUndefined();
+      }
+    }
   });
 
   it("receipts: canonical encoding, digest, validity, naming", () => {

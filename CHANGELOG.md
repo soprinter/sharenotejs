@@ -11,6 +11,14 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Added — sdk/h5s5 (go-sharenote sdk/h5s5 36002e6, 2026-11-29, H5-EV-1: snps sdk/h5s5 §Block states)
+
+- `snp07`: `canMove` (the SNP-07 move table), `proven` (a block's signed verdicts → the state a client shows as the
+  NSP's word, with refusals set aside, late arrivals ignored and conflicts listed; `Verdict`, `Conflict`,
+  `ProvenState`), `verifyBlockRow` (one exported block row checked offline: every submit/status receipt valid and
+  naming the row, the time bounds, the claim; `BlockRow`, `RowReceipt`, `RowError` with `index` and, for the claim,
+  `proven`); error code `row-claim`; vectors `can_move`, `proven`, `block_rows` (894 snp07 cases).
+
 ### Added — sdk/spec1 (go-sharenote sdk/spec1, 2026-11-29, SPEC-1)
 
 - `snp07`: `Stream.read`, `appendHeartbeat`, `Freshness`, `tipAgeBound`; `signStatus` / `verifyStatus` /
