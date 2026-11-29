@@ -46,8 +46,15 @@ const b32 = (x: number) => new Uint8Array(32).fill(0).map((_, i) => (i === 0 ? x
 
 /** The stale rules from the whole history (SNP-07 §Heartbeat), independently of Freshness's incremental state. */
 function model(interval: number, opened: number, ev: readonly Ev[], now: number): snp07.StaleCode | null {
-  let live = opened;
-  for (const e of ev) if (e.kind <= 2) live = e.at;
+  let live = opened; // a heartbeat, a reopen, or a Full on a new tip (a fee refresh is no sign of life)
+  {
+    let served = 0n;
+    let prev = -1;
+    for (const e of ev) {
+      if (e.kind === 1 || e.kind === 2 || (e.kind === 0 && (e.height !== served || e.hash !== prev))) live = e.at;
+      if (e.kind === 0) [served, prev] = [e.height, e.hash];
+    }
+  }
   if (now - live >= snp07.STALE_AFTER_MS) return "stream-silent";
   const owedAfter = (k: number) => {
     let served = 0n;

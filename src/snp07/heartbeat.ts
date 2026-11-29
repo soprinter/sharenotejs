@@ -8,9 +8,9 @@ import { bytesEqual } from "../bytes.js";
 import type { Chain } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
 
-/** When an NSP sends a heartbeat: this long after the stream's last Full or Heartbeat (ms), never sooner. */
+/** When an NSP sends a heartbeat: this long after the stream's last Heartbeat or Full on a new tip (ms), never sooner; a fee refresh does not count. */
 export const HEARTBEAT_EVERY_MS = 10_000;
-/** How long a stream may go without a Full or Heartbeat, or owe a template, before it is stale (ms). */
+/** How long a stream may go without a Heartbeat or a Full on a new tip, or owe a template, before it is stale (ms). */
 export const STALE_AFTER_MS = 30_000;
 /** A chain's normal tip-age bound: max(TIP_AGE_INTERVALS × its target interval, TIP_AGE_FLOOR_S) seconds. */
 export const TIP_AGE_INTERVALS = 12;
@@ -132,9 +132,9 @@ export class Freshness {
     if (height !== this.served || !bytesEqual(prev, this.prev)) {
       if (this.served !== 0n) this.proven = true;
       this.own = undefined;
+      this.live = at; // a fee refresh is no sign of life: the NSP's heartbeats run through it
     }
     if (!this.proven && this.since === undefined) this.since = at;
-    this.live = at;
     this.served = height;
     this.prev = prev.slice();
     if (this.aged !== undefined && height > this.aged + 1n) this.aged = undefined;
