@@ -27,8 +27,8 @@ import type { ChainBlock } from "./block.js";
  */
 const RECEIPT_V1_REASONS: readonly string[] = Object.freeze(["aux-root-mismatch", "not-delivered", "untracked", "node-rejected", "block-malformed", "coinbase-mismatch"]);
 
-/** Whether `r` may stand in a `snp07-receipt-v1` ChainResult: "" or a v1 receipt reason. */
-function receiptV1Reason(r: string): boolean {
+/** Whether `r` may stand in a `snp07-receipt-v1` ChainResult (or a status receipt): "" or a v1 receipt reason. @internal */
+export function receiptV1Reason(r: string): boolean {
   return r === "" || RECEIPT_V1_REASONS.includes(r);
 }
 

@@ -88,11 +88,18 @@ export interface ChainPayout extends Unknown {
   chain: string;
   script: Uint8Array;
 }
-/** `Template`: a Full or an AuxDelta. */
+/** `Template`: a Full, an AuxDelta, or a Heartbeat (no template: id and token empty, SNP-07 §Heartbeat). */
 export interface TemplateMsg extends Unknown {
   id: Uint8Array;
   token: Uint8Array;
-  body?: { case: "full"; value: Full } | { case: "auxDelta"; value: AuxDelta };
+  body?: { case: "full"; value: Full } | { case: "auxDelta"; value: AuxDelta } | { case: "heartbeat"; value: HeartbeatMsg };
+}
+/** `Heartbeat` (SNP-07 §Heartbeat). */
+export interface HeartbeatMsg extends Unknown {
+  templateId: Uint8Array;
+  height: bigint;
+  tip: Uint8Array;
+  tipAge: number;
 }
 /** `Full`. */
 export interface Full extends Unknown {
@@ -212,11 +219,18 @@ const auxDeltaDef = def("sharenote.snp07.v1.AuxDelta", [
   M(4, "tree", () => auxTreeDef),
   M(5, "omitted", () => omittedDef, { repeated: true }),
 ]);
+const heartbeatDef = def("sharenote.snp07.v1.Heartbeat", [
+  F(1, "template_id", "bytes"),
+  F(2, "height", "uint64"),
+  F(3, "tip", "bytes"),
+  F(4, "tip_age", "uint32"),
+]);
 const templateDef = def("sharenote.snp07.v1.Template", [
   F(1, "id", "bytes"),
   F(2, "token", "bytes"),
   M(3, "full", () => fullDef, { oneof: "body" }),
   M(4, "aux_delta", () => auxDeltaDef, { oneof: "body" }),
+  M(5, "heartbeat", () => heartbeatDef, { oneof: "body" }),
 ]);
 
 // ---------------------------------------------------------------------------------------------- chain events
@@ -299,6 +313,28 @@ export interface BlockState extends Unknown {
   reason: string;
   nodeText: string;
   updatedAt: bigint;
+  /** The signed verdict (SNP-07 §Status receipts). */
+  receipt?: StatusReceipt;
+}
+/** `StatusReceipt` (SNP-07 §Status receipts). */
+export interface StatusReceipt extends Unknown {
+  body?: StatusBody;
+  sig: Uint8Array;
+  tag: string;
+}
+/** `StatusBody`: frozen under snp07-status-v1. */
+export interface StatusBody extends Unknown {
+  receiptPubkey: Uint8Array;
+  announcer: Uint8Array;
+  group: string;
+  submitter: Uint8Array;
+  chain: string;
+  block: Uint8Array;
+  height: bigint;
+  state: number;
+  reason: string;
+  /** Unix ms on the NSP's clock, when it recorded this verdict. */
+  recordedAt: bigint;
 }
 /** `SubmitReceipt`. */
 export interface SubmitReceipt extends Unknown {
@@ -420,7 +456,21 @@ const blockStateDef = def("sharenote.snp07.v1.BlockState", [
   F(7, "reason", "string"),
   F(8, "node_text", "string"),
   F(9, "updated_at", "uint64"),
+  M(10, "receipt", () => statusReceiptDef),
 ]);
+const statusBodyDef = def("sharenote.snp07.v1.StatusBody", [
+  F(1, "receipt_pubkey", "bytes"),
+  F(2, "announcer", "bytes"),
+  F(3, "group", "string"),
+  F(4, "submitter", "bytes"),
+  F(5, "chain", "string"),
+  F(6, "block", "bytes"),
+  F(7, "height", "uint64"),
+  F(8, "state", "enum", { enumNames: STATE_NAMES }),
+  F(9, "reason", "string"),
+  F(10, "recorded_at", "uint64"),
+]);
+const statusReceiptDef = def("sharenote.snp07.v1.StatusReceipt", [M(1, "body", () => statusBodyDef), F(2, "sig", "bytes"), F(3, "tag", "string")]);
 const chainHeaderDef = def("sharenote.snp07.v1.ChainHeader", [F(1, "chain", "string"), F(2, "header", "bytes"), F(3, "auxpow", "bytes")]);
 const blockReportDef = def("sharenote.snp07.v1.BlockReport", [
   M(1, "receipt", () => submitReceiptDef),
@@ -532,6 +582,36 @@ export interface AccountInfo extends Unknown {
   serverTime: bigint;
   sessionVersion?: SessionVersion;
   entitlement?: { case: "prepaid"; value: Prepaid } | { case: "feeOnly"; value: FeeOnlyAccess };
+  /** The key's last 8 payments booked in the group, newest first (SNP-07 §Payment receipts). */
+  receipts: PaymentReceipt[];
+}
+/** `PaymentReceipt` (SNP-07 §Payment receipts). */
+export interface PaymentReceipt extends Unknown {
+  body?: PaymentBody;
+  sig: Uint8Array;
+  tag: string;
+}
+/** `PaymentBody`: frozen under snp07-payment-v1. */
+export interface PaymentBody extends Unknown {
+  receiptPubkey: Uint8Array;
+  announcer: Uint8Array;
+  group: string;
+  key: Uint8Array;
+  /** 16 bytes. */
+  orderId: Uint8Array;
+  paymentHash: Uint8Array;
+  announcement: string;
+  msat: bigint;
+  receivedMsat: bigint;
+  settledAt: bigint;
+  seconds: bigint;
+  heldMsat: bigint;
+  heldReason: number;
+  overpaidMsat: bigint;
+  surplus: boolean;
+  paidUntil: bigint;
+  /** Unix ms on the NSP's clock. */
+  bookedAt: bigint;
 }
 /** `SessionVersion`. */
 export interface SessionVersion extends Unknown {
@@ -653,7 +733,28 @@ const accountInfoDef = def("sharenote.snp07.v1.AccountInfo", [
   M(3, "session_version", () => sessionVersionDef),
   M(4, "prepaid", () => prepaidDef, { oneof: "entitlement" }),
   M(5, "fee_only", () => feeOnlyDef, { oneof: "entitlement" }),
+  M(6, "receipts", () => paymentReceiptDef, { repeated: true }),
 ]);
+const paymentBodyDef = def("sharenote.snp07.v1.PaymentBody", [
+  F(1, "receipt_pubkey", "bytes"),
+  F(2, "announcer", "bytes"),
+  F(3, "group", "string"),
+  F(4, "key", "bytes"),
+  F(5, "order_id", "bytes"),
+  F(6, "payment_hash", "bytes"),
+  F(7, "announcement", "string"),
+  F(8, "msat", "uint64"),
+  F(9, "received_msat", "uint64"),
+  F(10, "settled_at", "uint64"),
+  F(11, "seconds", "uint64"),
+  F(12, "held_msat", "uint64"),
+  F(13, "held_reason", "enum", { enumNames: HELD_NAMES }),
+  F(14, "overpaid_msat", "uint64"),
+  F(15, "surplus", "bool"),
+  F(16, "paid_until", "uint64"),
+  F(17, "booked_at", "uint64"),
+]);
+const paymentReceiptDef = def("sharenote.snp07.v1.PaymentReceipt", [M(1, "body", () => paymentBodyDef), F(2, "sig", "bytes"), F(3, "tag", "string")]);
 const adjustmentBodyDef = def("sharenote.snp07.v1.AdjustmentBody", [
   F(1, "adjust_id", "string"),
   F(2, "key", "bytes"),
@@ -677,6 +778,7 @@ export const pb = {
   WorkRequest: messageType<WorkRequest>(workRequestDef),
   ChainPayout: messageType<ChainPayout>(chainPayoutDef),
   Template: messageType<TemplateMsg>(templateDef),
+  Heartbeat: messageType<HeartbeatMsg>(heartbeatDef),
   Full: messageType<Full>(fullDef),
   AuxTree: messageType<AuxTreeMsg>(auxTreeDef),
   AuxEntry: messageType<AuxEntry>(auxEntryDef),
@@ -692,6 +794,8 @@ export const pb = {
   BlockStatusRequest: messageType<BlockStatusRequest>(blockStatusRequestDef),
   BlockRef: messageType<BlockRef>(blockRefDef),
   BlockState: messageType<BlockState>(blockStateDef),
+  StatusReceipt: messageType<StatusReceipt>(statusReceiptDef),
+  StatusBody: messageType<StatusBody>(statusBodyDef),
   SubmitReceipt: messageType<SubmitReceipt>(submitReceiptDef),
   ReceiptBody: messageType<ReceiptBody>(receiptBodyDef),
   BlockReport: messageType<BlockReportMsg>(blockReportDef),
@@ -715,6 +819,8 @@ export const pb = {
   AdjustmentCredit: messageType<AdjustmentCredit>(adjustmentCreditDef),
   AdjustmentBody: messageType<AdjustmentBody>(adjustmentBodyDef),
   HeldPayment: messageType<HeldPayment>(heldPaymentDef),
+  PaymentReceipt: messageType<PaymentReceipt>(paymentReceiptDef),
+  PaymentBody: messageType<PaymentBody>(paymentBodyDef),
 } as const;
 
 /** The gRPC service name and its methods' full names (the NIP-98 `u` is the endpoint url followed by one). */

@@ -1,0 +1,162 @@
+// SPEC-1 (SNP-07 §Heartbeat, §Status receipts, §Payment receipts, orders): the heartbeat's canonical bytes, a
+// heartbeat that never changes work, the stale rules against an independent history model, status and payment
+// receipts signed and verified, and an order paid twice.
+import { schnorr } from "@noble/curves/secp256k1.js";
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import * as snp07 from "../src/snp07/index.js";
+import { pb } from "../src/snp07/index.js";
+import { sk } from "./helpers.js";
+
+const errOf = (f: () => unknown) => {
+  try {
+    f();
+    return null;
+  } catch (e) {
+    return snp07.errName(e);
+  }
+};
+
+describe("SNP-07 heartbeat", () => {
+  it("appendHeartbeat writes what pb.Template.encode writes", () => {
+    fc.assert(
+      fc.property(fc.uint8Array({ maxLength: 128 }), fc.bigInt({ min: 0n, max: (1n << 64n) - 1n }), fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.nat(2 ** 32 - 1), (id, height, tip, age) => {
+        const h = { templateId: id, height, tip, tipAge: age };
+        const m = pb.Template.create({ body: { case: "heartbeat", value: pb.Heartbeat.create(h) } });
+        expect(Buffer.from(snp07.appendHeartbeat(h)).toString("hex")).toBe(Buffer.from(pb.Template.encode(m)).toString("hex"));
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("apply refuses a heartbeat as not-template; read leaves the stream as it was", () => {
+    const s = new snp07.Stream();
+    expect(errOf(() => s.read(pb.Template.create({ body: { case: "heartbeat", value: pb.Heartbeat.create({ tip: new Uint8Array(32) }) } })))).toBe("first-not-full");
+    const hb = pb.Template.create({ body: { case: "heartbeat", value: pb.Heartbeat.create({ templateId: new Uint8Array([1]), tip: new Uint8Array(32) }) } });
+    expect(() => s.apply(hb)).toThrow(expect.objectContaining({ code: "not-template" }));
+    expect(snp07.reopens(new snp07.Snp07Error("not-template"))).toBe(false);
+  });
+});
+
+type Ev = { at: number; kind: 0 | 1 | 2 | 3; height: bigint; age: number };
+
+/** The stale rules from the whole history (SNP-07 §Heartbeat), independently of Freshness's incremental state. */
+function model(interval: number, opened: number, ev: readonly Ev[], now: number): snp07.StaleCode | null {
+  let live = opened;
+  for (const e of ev) if (e.kind === 0 || e.kind === 1) live = e.at;
+  if (now - live >= snp07.STALE_AFTER_MS) return "stream-silent";
+  const owedAfter = (k: number) => {
+    let served = 0n;
+    let known = 0n;
+    for (const e of ev.slice(0, k + 1)) {
+      if (e.kind === 0) served = e.height;
+      else if (e.kind !== 3 && e.height > known) known = e.height;
+    }
+    return served > 0n && known >= served;
+  };
+  let since: number | undefined;
+  for (let k = ev.length - 1; k >= 0 && owedAfter(k); k--) since = ev[k]!.at;
+  if (since !== undefined && now - since >= snp07.STALE_AFTER_MS) return "stream-owed";
+  let last = -1;
+  ev.forEach((e, k) => {
+    if (e.kind === 1) last = k;
+  });
+  if (last >= 0 && ev[last]!.age > snp07.tipAgeBound(interval)) {
+    const h = ev[last]!.height;
+    return ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n) ? null : "tip-age";
+  }
+  return null;
+}
+
+describe("SNP-07 stale rules", () => {
+  it("Freshness agrees with the history model", () => {
+    const ev = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 2, 3) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(3), age: fc.oneof(fc.nat(60), fc.integer({ min: 590, max: 2500 })) });
+    fc.assert(
+      fc.property(fc.constantFrom(1, 60, 150), fc.nat(4), fc.array(ev, { minLength: 1, maxLength: 30 }), fc.array(fc.nat(40_000), { minLength: 1, maxLength: 3 }), (interval, base, evs, asks) => {
+        const opened = 1_800_000_000_000;
+        const f = new snp07.Freshness(interval, opened);
+        const hist: Ev[] = [];
+        let at = opened;
+        for (const x of evs) {
+          at += x.dt;
+          const e: Ev = { at, kind: x.kind, height: BigInt(100 + base + x.dh), age: x.age };
+          hist.push(e);
+          if (e.kind === 0) f.template(e.height, at);
+          else if (e.kind === 1) f.heartbeat({ height: e.height, tipAge: e.age }, at);
+          else if (e.kind === 2) f.tip(e.height, at);
+          for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
+        }
+      }),
+      { numRuns: 1500 },
+    );
+  });
+
+  it("an honest quiet stream is never stale", () => {
+    let at = 1_800_000_000_000;
+    const f = new snp07.Freshness(60, at);
+    f.template(101n, at);
+    for (let i = 1; i <= 360; i++) {
+      at += snp07.HEARTBEAT_EVERY_MS;
+      f.heartbeat({ height: 100n, tipAge: i % 60 }, at);
+      expect(f.stale(at + snp07.HEARTBEAT_EVERY_MS - 1)).toBeNull();
+    }
+  });
+});
+
+const RSK = sk(0x5ec7n);
+const RPK = schnorr.getPublicKey(RSK);
+const AN = schnorr.getPublicKey(sk(0xa11n));
+const KEY = schnorr.getPublicKey(sk(0xc11n));
+const versions: snp07.AnnouncedVersion[] = [{ announcer: AN, service: "nsp1", id: "11".repeat(32), createdAt: 1_700_000_000n, groups: ["g"], receiptKeys: [RPK] }];
+
+describe("SNP-07 status receipts", () => {
+  it("a signed verdict verifies and counts; any signed field altered does not verify", () => {
+    fc.assert(
+      fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.bigInt({ min: 0n, max: (1n << 40n) - 1n }), fc.integer({ min: 1, max: 6 }), fc.constantFrom("", "untracked", "node-rejected"), fc.nat(4), (block, height, state, reason, which) => {
+        const body = pb.StatusBody.create({ receiptPubkey: RPK, announcer: AN, group: "g", submitter: KEY, chain: "flokicoin-regtest", block, height, state, reason, recordedAt: 1_800_000_000_000n });
+        const r = snp07.signStatus(body, RSK, new Uint8Array(32));
+        expect(errOf(() => snp07.verifyStatus(r, versions))).toBeNull();
+        const asked = { receiptPubkey: RPK, submitter: KEY, announcer: AN, group: "g", sentAt: 1_800_000_000_000n, answeredAt: 1_800_000_000_100n };
+        expect(errOf(() => snp07.statusNames(r, body, asked))).toBeNull();
+        const m = pb.StatusReceipt.decode(pb.StatusReceipt.encode(r));
+        const b = m.body!;
+        if (which === 0) b.height ^= 1n;
+        else if (which === 1) b.state = (b.state % 6) + 1;
+        else if (which === 2) b.recordedAt += 1n;
+        else if (which === 3) b.block[0]! ^= 1;
+        else b.reason = b.reason === "" ? "untracked" : "";
+        expect(errOf(() => snp07.verifyStatus(m, versions))).toBe("receipt-sig");
+      }),
+      { numRuns: 100 },
+    );
+  });
+
+  it("STATE_UNSPECIFIED never signs", () => {
+    const body = pb.StatusBody.create({ receiptPubkey: RPK, announcer: AN, submitter: KEY, block: new Uint8Array(32), state: 0 });
+    expect(errOf(() => snp07.signStatus(body, RSK))).toBe("receipt-shape");
+  });
+});
+
+describe("SNP-07 orders and payment receipts", () => {
+  it("an order paid twice: the receipts verify, count for the order, the second says surplus", () => {
+    const book = { versions: [{ id: "v1", createdAt: 1n, effectiveAt: 1n, hourly: true, priceMsat: 50_000n, minHours: 1n }] };
+    const order = snp07.newOrderId();
+    expect(snp07.parseOrderId(Buffer.from(order).toString("hex"))).toEqual(order);
+    const po: { key: Uint8Array; announcer: Uint8Array; group: string; orderId: Uint8Array; invoices: snp07.OrderInvoice[] } = { key: KEY, announcer: AN, group: "g", orderId: order, invoices: [] };
+    let acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
+    const now = 1_800_000_000n;
+    for (const [i, want] of [false, true].entries()) {
+      const p = { hash: new Uint8Array(32).fill(i + 1), order, msat: 24n * 50_000n, settledAt: now, version: "v1" };
+      const out = snp07.credit(acc, p, book, now, 31n * 86400n);
+      expect(out.error).toBeUndefined();
+      expect(out.surplus).toBe(want);
+      acc = out.account;
+      po.invoices.push({ paymentHash: p.hash, announcement: p.version, msat: p.msat });
+      const r = snp07.signPayment(snp07.paymentBodyOf(RPK, AN, KEY, "g", p, out, now * 1000n + 1n), RSK);
+      expect(errOf(() => snp07.verifyPayment(r, versions))).toBeNull();
+      expect(errOf(() => snp07.paymentNames(r, po))).toBeNull();
+      expect(r.body!.surplus).toBe(want);
+      expect(r.body!.seconds).toBe(86400n);
+    }
+  });
+});
