@@ -54,7 +54,10 @@ function model(interval: number, opened: number, ev: readonly Ev[], now: number)
     let prev = -1;
     let hb: Ev | undefined;
     for (const e of ev.slice(0, k + 1)) {
-      if (e.kind === 0) [served, prev, hb] = [e.height, e.hash, undefined];
+      if (e.kind === 0) {
+        if (e.height !== served || e.hash !== prev) hb = undefined; // a fee refresh on the same tip keeps the heartbeat
+        [served, prev] = [e.height, e.hash];
+      }
       else if (e.kind === 1) hb = e;
     }
     return served > 0n && hb !== undefined && (hb.height + 1n !== served || hb.hash !== prev);

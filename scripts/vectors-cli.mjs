@@ -1125,14 +1125,14 @@ const SNP07_SECTIONS = {
     const c = types.defaultChainRegistry().lookup(i.chain);
     const chain = { ...c, targetInterval: i.interval };
     const f = new snp07.Freshness(chain, i.algorithm, i.opened);
-    const view = new snp07.Tips(chain);
+    const view = new snp07.Tips(chain, i.algorithm);
     f.watch(view, i.opened);
     const o = { stale: [], unproven: [], clean: [], tips: [] };
     for (const e of i.events) {
       if (e.full) f.template(BigInt(e.full.height), fixedHex(e.full.prev, 32), e.full.bits, e.at);
       else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tip: fixedHex(e.heartbeat.tip, 32), tipAge: e.heartbeat.tip_age }, e.at);
       else if (e.tip) {
-        o.tips.push(view.report(e.tip.nsp, BigInt(e.tip.height), fromHex(e.tip.header)));
+        o.tips.push(view.report(e.tip.nsp, fromHex(e.tip.header)));
         f.refresh(e.at);
       } else if (e.disconnect) {
         view.disconnect(e.disconnect.nsp, fixedHex(e.disconnect.block, 32));

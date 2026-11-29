@@ -68,48 +68,78 @@ export function tipAgeBound(intervalSeconds: number): number {
 /** The stale verdicts, in the order they are checked (unproven is no stale verdict). */
 export type StaleCode = "stream-silent" | "stream-owed" | "tip-age";
 
-/** How many blocks a Tips view keeps, oldest forgotten first. */
-export const MAX_TIPS = 64;
-/** How many distinct NSPs must report a block before it counts against another source. */
+/** How many of each NSP's latest headers a Tips view keeps. */
+export const TIP_WINDOW = 16;
+/** How many of each chain's last blocks an NSP sends, oldest first, when a ChainEvents stream opens or resyncs. */
+export const CHAIN_EVENTS_BACKFILL = 6;
+/** How many distinct NSPs' latest tips must pass through one block before it counts against a source. */
 export const TIP_QUORUM = 2;
 
-interface TipBlock {
-  height: bigint;
-  header: Uint8Array;
-  reporters: string[];
-  met?: boolean; // the work, hashed once
-}
-
 /**
- * The client's view of the parent tips other NSPs report (their ChainEvents), shared by every source's Freshness on one
- * parent chain (SNP-07 §Heartbeat, rule 2): a block counts against a source only once {@link TIP_QUORUM} distinct NSPs
- * report it, at or above the source's served template's height, with the served bits and their work — the bits first,
- * the work hashed once per block and only after its quorum. No link is needed.
+ * The client's view of the parent headers other NSPs report (their ChainEvents), shared by every source's Freshness on
+ * one parent chain (SNP-07 §Heartbeat, rule 2): one entry per NSP (by announcer), its last {@link TIP_WINDOW} headers,
+ * the latest its tip — a flood overwrites only its own entry. Heights are derived by linking, never read: a block B on
+ * the served prev_block counts when the latest tips of {@link TIP_QUORUM} distinct NSPs are B or descend from it, and
+ * B carries the served bits (first) and meets them (hashed once, cached).
  */
 export class Tips {
-  private readonly blocks = new Map<string, TipBlock>();
+  private readonly nsps = new Map<string, { hashes: string[]; headers: Uint8Array[] }>();
+  private readonly pool = new Map<string, { header: Uint8Array; refs: number }>();
+  private readonly work = new Map<string, boolean>();
   private checks = 0;
 
-  constructor(private readonly chain: Chain) {}
+  constructor(
+    private readonly chain: Chain,
+    private readonly algorithm: string,
+  ) {}
 
-  /** The NSP `nsp` (its announcer) reports a tip at `height` by its 80-byte header; `tip-work` for another size. */
-  report(nsp: string, height: bigint, header: Uint8Array): "tip-work" | null {
+  private hold(k: string, h: Uint8Array): void {
+    const p = this.pool.get(k);
+    if (p) p.refs++;
+    else this.pool.set(k, { header: h, refs: 1 });
+  }
+
+  private drop(k: string): void {
+    const p = this.pool.get(k);
+    if (p && --p.refs === 0) this.pool.delete(k);
+  }
+
+  /** A KIND_CONNECTED header of the NSP `nsp` (a backfilled block or a new tip); `tip-work` for another size. */
+  report(nsp: string, header: Uint8Array): "tip-work" | null {
     if (header.length !== HEADER_SIZE) return "tip-work";
     const k = toHex(blockHash(this.chain, header));
-    let b = this.blocks.get(k);
-    if (!b) {
-      if (this.blocks.size === MAX_TIPS) this.blocks.delete(this.blocks.keys().next().value!);
-      b = { height, header: header.slice(), reporters: [] };
-      this.blocks.set(k, b);
+    let n = this.nsps.get(nsp);
+    if (!n) {
+      n = { hashes: [], headers: [] };
+      this.nsps.set(nsp, n);
     }
-    if (!b.reporters.includes(nsp)) b.reporters.push(nsp);
+    const i = n.hashes.indexOf(k);
+    if (i >= 0) {
+      n.hashes.splice(i, 1);
+      n.headers.splice(i, 1);
+      this.drop(k);
+    }
+    if (n.hashes.length === TIP_WINDOW) {
+      this.drop(n.hashes.shift()!);
+      n.headers.shift();
+    }
+    const h = header.slice();
+    n.hashes.push(k);
+    n.headers.push(h);
+    this.hold(k, h);
     return null;
   }
 
-  /** `nsp` disconnected `block`: its report no longer counts. */
+  /** `nsp` disconnected `block`: the header leaves its entry. */
   disconnect(nsp: string, block: Uint8Array): void {
-    const b = this.blocks.get(toHex(block));
-    if (b) b.reporters = b.reporters.filter((r) => r !== nsp);
+    const n = this.nsps.get(nsp);
+    if (!n) return;
+    const k = toHex(block);
+    const i = n.hashes.indexOf(k);
+    if (i < 0) return;
+    n.hashes.splice(i, 1);
+    n.headers.splice(i, 1);
+    this.drop(k);
   }
 
   /** How many proofs of work the view hashed (each block at most once). */
@@ -117,17 +147,40 @@ export class Tips {
     return this.checks;
   }
 
-  /** @internal Whether a block with its quorum, at or above `served`, with `bits` and their work, is known. */
-  ahead(algorithm: string, served: bigint, bits: number): boolean {
-    for (const b of this.blocks.values()) {
-      if (b.reporters.length < TIP_QUORUM || b.height < served) continue;
-      if (new DataView(b.header.buffer, b.header.byteOffset).getUint32(72, true) !== bits) continue;
-      if (b.met === undefined) {
-        this.checks++;
-        const pow = PARENT_POW.get(algorithm);
-        b.met = pow !== undefined && isBlock(parentHash(pow, b.header), bits);
+  /** @internal Whether a child of `prev` with `bits` and their work has its quorum. */
+  ahead(prev: Uint8Array, bits: number): boolean {
+    const p = toHex(prev);
+    const children: { k: string; n: number }[] = [];
+    for (const n of this.nsps.values()) {
+      if (n.hashes.length === 0) continue;
+      let cur = n.hashes[n.hashes.length - 1]!;
+      let hd = n.headers[n.headers.length - 1]!;
+      for (let steps = 0; steps <= this.pool.size; steps++) {
+        const hp = toHex(hd.subarray(4, 36));
+        if (hp === p) {
+          const c = children.find((x) => x.k === cur);
+          if (c) c.n++;
+          else children.push({ k: cur, n: 1 });
+          break;
+        }
+        const next = this.pool.get(hp);
+        if (!next) break;
+        cur = hp;
+        hd = next.header;
       }
-      if (b.met) return true;
+    }
+    for (const c of children) {
+      if (c.n < TIP_QUORUM) continue;
+      const hd = this.pool.get(c.k)!.header;
+      if (new DataView(hd.buffer, hd.byteOffset).getUint32(72, true) !== bits) continue;
+      let met = this.work.get(c.k);
+      if (met === undefined) {
+        this.checks++;
+        const pow = PARENT_POW.get(this.algorithm);
+        met = pow !== undefined && isBlock(parentHash(pow, hd), bits);
+        this.work.set(c.k, met);
+      }
+      if (met) return true;
     }
     return false;
   }
@@ -175,7 +228,7 @@ export class Freshness {
     if (this.served === 0n) return false;
     const h = this.own;
     if (h && (h.height + 1n !== this.served || !bytesEqual(h.tip, this.prev))) return true;
-    return this.tips !== undefined && this.tips.ahead(this.algorithm, this.served, this.bits);
+    return this.tips !== undefined && this.tips.ahead(this.prev, this.bits);
   }
 
   private update(at: number): void {
@@ -185,11 +238,12 @@ export class Freshness {
 
   /** A Full of height `height` (its parent's + 1) on `prev` with `bits`, at `at`. */
   template(height: bigint, prev: Uint8Array, bits: number, at: number): void {
+    // a template on another tip: the old heartbeat no longer speaks for it; a fee refresh keeps it and its debt
+    if (height !== this.served || !bytesEqual(prev, this.prev)) this.own = undefined;
     this.live = at;
     this.served = height;
     this.prev = prev.slice();
     this.bits = bits;
-    this.own = undefined;
     if (this.aged !== undefined && height > this.aged + 1n) this.aged = undefined;
     this.update(at);
   }
