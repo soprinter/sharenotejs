@@ -252,10 +252,15 @@ export interface AuthCheck {
   /** The NSP's clock, Unix seconds. */
   readonly now: () => number;
   /**
-   * Called with each accepted event's created_at, after its id is recorded and before the call is answered: the NSP
-   * keeps the highest across a restart (HASHUB-2004). A throw refuses the call rate-limited, retry_after 1.
+   * Called with each accepted event's key and created_at, after its id is recorded and before the call is answered: the NSP
+   * keeps each key's highest past its stop across a restart (HASHUB-2004, SPEC1-16: per key). A throw refuses the call rate-limited, retry_after 1.
    */
-  readonly accepted?: (createdAt: number) => void;
+  readonly accepted?: (key: string, createdAt: number) => void;
+  /**
+   * The highest created_at the NSP accepted from `key` before its last start (0: none): that key's start bound is
+   * {@link startAfter}(started, it), so a key that sent an event dated ahead holds back only itself (SPEC1-16).
+   */
+  readonly highestBefore?: (key: string) => number;
 }
 
 /**
@@ -320,7 +325,10 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   const e = ev as NostrEvent;
   if (!authShape(e)) return refuse("auth-invalid", "shape");
   const createdAt = e.created_at;
-  if (a.started !== 0 && typeof createdAt === "number" && createdAt < a.started && createdAt <= 2 ** 62) return refuse("auth-replayed");
+  if (a.started !== 0 && typeof createdAt === "number" && createdAt <= 2 ** 62) {
+    const bound = a.highestBefore && typeof e.pubkey === "string" ? startAfter(a.started, a.highestBefore(e.pubkey)) : a.started;
+    if (createdAt < bound) return refuse("auth-replayed");
+  }
   // 1. kind 27235 from a key in its one spelling; 2. the signature
   if (e.kind !== KIND_HTTP_AUTH || typeof e.pubkey !== "string" || !lowerHex64(e.pubkey) || !verifyEvent(e)) return refuse("auth-invalid", "bad-sig");
   // 3. the window, in whole seconds as Go's now.Unix() (P3R7-ATT-07: a fractional now never moves the boundary)
@@ -350,7 +358,7 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   }
   if (a.accepted) {
     try {
-      a.accepted(createdAt);
+      a.accepted(e.pubkey, createdAt);
     } catch {
       return { refusal: new Refusal("rate-limited", "auth accept not kept", { retry_after: "1" }) };
     }

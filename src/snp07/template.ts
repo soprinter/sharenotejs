@@ -319,7 +319,7 @@ export class Stream {
   private resolve(m: TemplateMsg): Template {
     checkIdToken(m);
     if (this.lastId !== undefined && bytesEqual(m.id, this.lastId)) throw new Snp07Error("repeat");
-    this.lastId = m.id.slice();
+    this.lastId = m.id.slice(); // a copy: the message's bytes may be reused by the caller
     const b = m.body;
     if (b?.case === "full") {
       const f = b.value;

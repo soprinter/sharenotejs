@@ -911,9 +911,10 @@ const SNP07_SECTIONS = {
     const replay = new snp07.ReplayGuard();
     for (const id of i.seen ?? []) replay.use(ev?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
     const req = fromHex(i.request);
-    let started = i.started_ms ? i.started_ms / 1000 : i.started;
-    if (i.highest) started = snp07.startAfter(started, i.highest);
-    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started, replay, now: () => i.now }, ev, i.method, req);
+    const started = i.started_ms ? i.started_ms / 1000 : i.started;
+    // the highest created_at accepted before the start: this event's key's, or another key's (highest_other)
+    const highestBefore = i.highest ? (k) => (i.highest_other || k !== ev?.pubkey ? 0 : i.highest) : undefined;
+    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started, replay, now: () => i.now, ...(highestBefore ? { highestBefore } : {}) }, ev, i.method, req);
     const o = { key: null, code: null, why: null, payload: snp07.payloadHash(req) };
     if ("key" in r) o.key = nullable(r.key);
     else [o.code, o.why] = [r.refusal.code, r.refusal.metadata.why ?? null];
@@ -1121,15 +1122,23 @@ const SNP07_SECTIONS = {
     });
   },
   freshness(i) {
-    const f = new snp07.Freshness(i.interval, i.opened);
+    const c = types.defaultChainRegistry().lookup(i.chain);
+    const f = new snp07.Freshness({ ...c, targetInterval: i.interval }, i.algorithm, i.opened);
     const stale = [];
+    const clean = [];
+    const tips = [];
     for (const e of i.events) {
-      if (e.full !== undefined && e.full !== null) f.template(BigInt(e.full), e.at);
-      else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tipAge: e.heartbeat.tip_age }, e.at);
-      else if (e.tip !== undefined && e.tip !== null) f.tip(BigInt(e.tip), e.at);
-      else if (e.ask) stale.push(f.stale(e.at));
+      if (e.full) f.template(BigInt(e.full.height), fixedHex(e.full.prev, 32), e.full.bits, e.at);
+      else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tip: fixedHex(e.heartbeat.tip, 32), tipAge: e.heartbeat.tip_age }, e.at);
+      else if (e.tip) tips.push(f.tip(fromHex(e.tip), e.at));
+      else if (e.disconnect) f.disconnect(fixedHex(e.disconnect, 32), e.at);
+      else if (e.reopen) f.reopen(e.at);
+      else if (e.ask) {
+        stale.push(f.stale(e.at));
+        clean.push(f.clean(e.at));
+      }
     }
-    return { stale };
+    return { stale, clean, tips };
   },
   status_receipts(i) {
     const j = i.receipt;
@@ -1143,7 +1152,7 @@ const SNP07_SECTIONS = {
     });
     const st = { chain: i.state.chain, block: fromHex(i.state.block), height: BigInt(i.state.height), state: i.state.state, reason: i.state.reason };
     const a = i.asked;
-    const asked = { receiptPubkey: fixedHex(a.receipt_pubkey, 32), submitter: fixedHex(a.submitter, 32), announcer: fixedHex(a.announcer, 32), group: a.group, sentAt: BigInt(a.sent_at), answeredAt: BigInt(a.answered_at) };
+    const asked = { submitter: fixedHex(a.submitter, 32), announcer: fixedHex(a.announcer, 32), group: a.group, sentAt: BigInt(a.sent_at), answeredAt: BigInt(a.answered_at) };
     const o = { canonical: null, digest: null, valid: errOf(() => snp07.verifyStatus(r, versions07(i.versions))), names: errOf(() => snp07.statusNames(r, st, asked)) };
     try {
       const enc = snp07.statusBytes(r.body);

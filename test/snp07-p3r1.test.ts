@@ -13,6 +13,8 @@ import { sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
+// every access payment has an order (SPEC1-15)
+const ANY_ORDER = new Uint8Array(16).fill(0x0f);
 const V = vector("snp07.json");
 const caseOf = (section: string, name: string) => {
   const c = V[section].find((x: { case: string }) => x.case === name);
@@ -646,12 +648,12 @@ describe("order fit with a pending next, adjustment deltas, a payment that fits 
     const book: snp07.Book = { versions: [{ id: "v1", createdAt: 1n, effectiveAt: 1n, hourly: true, priceMsat: 3600n, minHours: 1n }] };
     const cap = 31n * DAY;
     const acc = { entitlement: { announcement: "v1", paidUntil: 1000n + cap }, creditSeq: 1n, carry: 77n, zaps: [], graceUsed: {} };
-    const r = snp07.credit(acc, { hash: new Uint8Array(32), msat: 5000n, settledAt: 1000n, version: "v1" }, book, 1000n, cap);
+    const r = snp07.credit(acc, { order: ANY_ORDER, hash: new Uint8Array(32), msat: 5000n, settledAt: 1000n, version: "v1" }, book, 1000n, cap);
     expect(r.credited).toBe(false);
     expect(r.held).toMatchObject({ msat: 5000n, whole: true, capSeconds: cap });
     expect(r.account.carry).toBe(77n);
     // 1 s under the cap: credited 1 s, the rest held (not whole), carry the remainder
-    const r2 = snp07.credit({ ...acc, entitlement: { announcement: "v1", paidUntil: 999n + cap } }, { hash: new Uint8Array(32), msat: 5000n, settledAt: 1000n, version: "v1" }, book, 1000n, cap);
+    const r2 = snp07.credit({ ...acc, entitlement: { announcement: "v1", paidUntil: 999n + cap } }, { order: ANY_ORDER, hash: new Uint8Array(32), msat: 5000n, settledAt: 1000n, version: "v1" }, book, 1000n, cap);
     expect([r2.credited, r2.seconds, r2.held?.whole]).toEqual([true, 1n, false]);
   });
 });

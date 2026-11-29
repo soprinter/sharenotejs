@@ -116,9 +116,12 @@ export function verifyPayment(r: PaymentReceipt, versions: readonly AnnouncedVer
   verifySigned(versions, b!.announcer, b!.receiptPubkey, b!.group, b!.bookedAt, d, r.sig);
 }
 
-/** What a client knows of a block it follows; times in unix ms on the NSP's clock. */
+/**
+ * What a client knows of a block it follows; times in unix ms on the NSP's clock. Any receipt key the version valid at
+ * recorded_at lists for an endpoint of the group counts ({@link verifyStatus}): endpoint B after a failover, a
+ * rotated key.
+ */
 export interface StatusAsked {
-  receiptPubkey: Uint8Array;
   submitter: Uint8Array;
   announcer: Uint8Array;
   group: string;
@@ -133,7 +136,7 @@ const inWindow = (t: bigint, sent: bigint, answered: bigint) => t >= (sent > REC
 /** A status receipt counts for its BlockState: else `status-other` (another key, block or state) or `status-time` (recorded outside the window). */
 export function statusNames(r: StatusReceipt, st: Pick<BlockState, "chain" | "block" | "height" | "state" | "reason">, a: StatusAsked): void {
   const b = r.body!;
-  if (!bytesEqual(b.receiptPubkey, a.receiptPubkey) || !bytesEqual(b.submitter, a.submitter) || !bytesEqual(b.announcer, a.announcer) || b.group !== a.group ||
+  if (!bytesEqual(b.submitter, a.submitter) || !bytesEqual(b.announcer, a.announcer) || b.group !== a.group ||
     b.chain !== st.chain || !bytesEqual(b.block, st.block) || b.height !== st.height || b.state !== st.state || b.reason !== st.reason)
     throw new Snp07Error("status-other");
   if (!inWindow(b.recordedAt, a.sentAt, a.answeredAt)) throw new Snp07Error("status-time");

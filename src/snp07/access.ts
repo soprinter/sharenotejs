@@ -203,7 +203,7 @@ export interface Payment {
   readonly settledAt: bigint;
   /** The version its zap request's e names. */
   readonly version: string;
-  /** The zap request's order id (16 bytes); absent or all zero: none, never a surplus. */
+  /** The zap request's order id (16 bytes); absent or all zero is no order: credit refuses it (`access-zap`). */
   readonly order?: Uint8Array;
 }
 
@@ -295,11 +295,13 @@ function creditInputsInRange(acc: Account, p: Payment, now: bigint, capSeconds: 
  * returned unchanged, the payment left to the operator.
  */
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
+  // no access payment without an order (the callback refuses such a zap request): refused first, account unchanged
+  const order = p.order && p.order.length === ORDER_ID_SIZE && p.order.some((b) => b !== 0) ? p.order : undefined;
+  if (!order) return { credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error("access-zap"), surplus: false };
   const r = creditPayment(acc0, p, book, now, capSeconds);
   // An order is fulfilled once (SNP-07 §Crediting, Orders): a later payment of a booked order is a surplus, booked by
-  // the same steps. A refusal books nothing; unmappable books the hash, and the order with it.
-  const order = p.order && p.order.some((b) => b !== 0) ? p.order : undefined;
-  if (!order || (r.error && r.error.code !== "unmappable")) return { ...r, surplus: false };
+  // the same steps. A refusal books nothing, nor does an unmappable payment (no version, no receipt).
+  if (r.error) return { ...r, surplus: false };
   const keep = MAX_CAP_SECONDS;
   const orders = (acc0.orders ?? []).filter((o) => !(o.settledAt + keep <= U64 && o.settledAt + keep <= now));
   const surplus = orders.some((o) => bytesEqual(o.order, order));
@@ -503,14 +505,17 @@ export function accessZapTags(announcer: string, version: string, group: string,
 /** The size of an order id: 16 random bytes, 32 lowercase hex characters in a zap request (SNP-07 §Paying). */
 export const ORDER_ID_SIZE = 16;
 
-/** Draws an order id, once per purchase. */
+/** Draws an order id, once per purchase: never all zero. */
 export function newOrderId(): Uint8Array {
-  return globalThis.crypto.getRandomValues(new Uint8Array(ORDER_ID_SIZE));
+  for (;;) {
+    const o = globalThis.crypto.getRandomValues(new Uint8Array(ORDER_ID_SIZE));
+    if (o.some((b) => b !== 0)) return o;
+  }
 }
 
-/** Reads an order tag's value: exactly 32 lowercase hex characters; else undefined. */
+/** Reads an order tag's value: exactly 32 lowercase hex characters, not all zero (no order); else undefined. */
 export function parseOrderId(s: string): Uint8Array | undefined {
-  if (!/^[0-9a-f]{32}$/.test(s)) return undefined;
+  if (!/^[0-9a-f]{32}$/.test(s) || /^0{32}$/.test(s)) return undefined;
   return Uint8Array.from(s.match(/../g)!.map((h) => parseInt(h, 16)));
 }
 

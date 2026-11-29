@@ -98,7 +98,7 @@ describe("parity CLI over the vectors", () => {
         expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
         n++;
       });
-    expect(n).toBe(766); // SPEC-1: heartbeat, freshness, status and payment receipts, orders, the start bound; P3 R11: the adjust case with its sig in upper case; P3 R12: an ignored 4400-digit literal
+    expect(n).toBe(783); // SPEC1F1: freshness by header, orders, per-key bound; SPEC-1: heartbeat, freshness, status and payment receipts, orders, the start bound; P3 R11: the adjust case with its sig in upper case; P3 R12: an ignored 4400-digit literal
   });
 
   it("snp09: payments and the header", () => {

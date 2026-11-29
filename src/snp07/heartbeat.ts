@@ -4,6 +4,9 @@
  *
  * @module
  */
+import { bytesEqual } from "../bytes.js";
+import { HEADER_SIZE, PARENT_POW, isBlock, parentHash } from "../snp02/index.js";
+import { type Chain, blockHash } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
 
 /** When an NSP sends a heartbeat: this long after the stream's last Full or Heartbeat (ms), never sooner. */
@@ -63,59 +66,128 @@ export function tipAgeBound(intervalSeconds: number): number {
 }
 
 /** The stale verdicts, in the order they are checked. */
-export type StaleCode = "stream-silent" | "stream-owed" | "tip-age";
+export type StaleCode = "stream-silent" | "stream-owed" | "tip-age" | "stream-unproven";
+
+/** How many blocks Freshness keeps to link another source's tip to (served parents, counted tips), oldest first out. */
+export const MAX_KNOWN_BLOCKS = 16;
+
+interface KnownBlock {
+  hash: Uint8Array;
+  height: bigint;
+}
 
 /**
- * SNP-07 §Heartbeat's stale rules for one stream: feed every Full ({@link template}), heartbeat and confirmed parent
- * tip learned from another source ({@link tip}) in arrival order, then ask {@link stale}. Pure: every time (unix ms)
- * is the caller's. An AuxDelta needs no call.
+ * SNP-07 §Heartbeat's stale rules for one source (an endpoint): one per source, kept across the source's reopens
+ * ({@link reopen}). Feed every Full ({@link template}), heartbeat, tip of another source ({@link tip}, checked here)
+ * and disconnected block in arrival order, then ask {@link stale} (leave the source) and {@link clean} (return to it).
+ * Pure: every time (unix ms) is the caller's. An AuxDelta needs no call.
  */
 export class Freshness {
   private live: number;
   private served = 0n;
-  private known = 0n;
-  private owedSince: number | undefined;
+  private prev = new Uint8Array(32);
+  private bits = 0;
+  private own: { height: bigint; tip: Uint8Array } | undefined;
+  private proven = false;
   private aged: bigint | undefined;
+  private known: KnownBlock[] = [];
+  private tips: KnownBlock[] = [];
+  private owedSince: number | undefined;
 
-  /** `intervalSeconds`: the parent's target interval (the registry); `openedMs`: the stream's open. */
+  /** The parent chain `chain` (its target interval and block hash) of a group mined under the -aux algorithm `algorithm`; the source's stream opened at `openedMs`. */
   constructor(
-    private readonly intervalSeconds: number,
+    private readonly chain: Chain,
+    private readonly algorithm: string,
     openedMs: number,
   ) {
     this.live = openedMs;
   }
 
-  private owe(at: number): void {
-    if (this.served > 0n && this.known >= this.served && this.owedSince === undefined) this.owedSince = at;
+  /** A new stream to the same source at `at`: unproven and silent from `at`; every debt, tip and tip age kept. */
+  reopen(at: number): void {
+    this.live = at;
+    this.proven = false;
   }
 
-  /** A Full of height `height` (its parent tip + 1): one on every known tip or newer settles the debt; one on a tip newer than an aged heartbeat's clears the tip age. */
-  template(height: bigint, at: number): void {
+  private know(b: KnownBlock): void {
+    if (this.known.some((k) => bytesEqual(k.hash, b.hash))) return;
+    if (this.known.length === MAX_KNOWN_BLOCKS) this.known.shift();
+    this.known.push(b);
+  }
+
+  private owes(): boolean {
+    if (this.served === 0n) return false;
+    const h = this.own;
+    if (h && (h.height >= this.served || (h.height + 1n === this.served && !bytesEqual(h.tip, this.prev)))) return true;
+    return this.tips.some((t) => t.height >= this.served);
+  }
+
+  private update(at: number): void {
+    if (!this.owes()) this.owedSince = undefined;
+    else if (this.owedSince === undefined) this.owedSince = at;
+  }
+
+  /** A Full of height `height` (its parent's + 1) on `prev` with `bits`, at `at`. */
+  template(height: bigint, prev: Uint8Array, bits: number, at: number): void {
     this.live = at;
     this.served = height;
-    if (height > this.known) this.owedSince = undefined;
+    this.prev = prev.slice();
+    this.bits = bits;
+    if (height > 0n) this.know({ hash: prev.slice(), height: height - 1n });
     if (this.aged !== undefined && height > this.aged + 1n) this.aged = undefined;
-    this.owe(at);
+    this.update(at);
   }
 
-  /** A heartbeat at `at`. */
-  heartbeat(h: Pick<Heartbeat, "height" | "tipAge">, at: number): void {
+  /** The stream's heartbeat at `at`: its tip replaces the last one; a tip age within the bound proves the stream. */
+  heartbeat(h: Pick<Heartbeat, "height" | "tip" | "tipAge">, at: number): void {
     this.live = at;
-    if (h.height > this.known) this.known = h.height;
-    this.aged = h.tipAge > tipAgeBound(this.intervalSeconds) ? h.height : undefined;
-    this.owe(at);
+    this.own = { height: h.height, tip: h.tip.slice() };
+    this.aged = h.tipAge > tipAgeBound(this.chain.targetInterval) ? h.height : undefined;
+    if (this.aged === undefined) this.proven = true;
+    this.update(at);
   }
 
-  /** A confirmed parent tip at `height` the client learned at `at` from another source (another endpoint or NSP, its own node). */
-  tip(height: bigint, at: number): void {
-    if (height > this.known) this.known = height;
-    this.owe(at);
+  /**
+   * A parent tip of another source at `at`, by its 80-byte header: it counts only with the served template's bits
+   * and their work (else `tip-work`) on a block the client knows (else `tip-unlinked`); null when counted.
+   */
+  tip(header: Uint8Array, at: number): "tip-work" | "tip-unlinked" | null {
+    if (header.length !== HEADER_SIZE || this.served === 0n) return "tip-work";
+    if (new DataView(header.buffer, header.byteOffset).getUint32(72, true) !== this.bits) return "tip-work";
+    const pow = PARENT_POW.get(this.algorithm);
+    if (!pow || !isBlock(parentHash(pow, header), this.bits)) return "tip-work";
+    const prev = header.subarray(4, 36);
+    let parent: KnownBlock | undefined;
+    for (const k of this.known) if (bytesEqual(k.hash, prev)) parent = k;
+    if (!parent) return "tip-unlinked";
+    const t = { hash: blockHash(this.chain, header), height: parent.height + 1n };
+    this.know(t);
+    if (this.tips.some((x) => bytesEqual(x.hash, t.hash))) return null;
+    if (this.tips.length === MAX_KNOWN_BLOCKS) this.tips.shift();
+    this.tips.push(t);
+    this.update(at);
+    return null;
   }
 
-  /** Why the stream is stale at `now`, the first rule that holds, or null while it is fresh. */
+  /** `block` was disconnected at `at`: a tip of it counts no more. */
+  disconnect(block: Uint8Array, at: number): void {
+    const i = this.tips.findIndex((t) => bytesEqual(t.hash, block));
+    if (i >= 0) this.tips.splice(i, 1);
+    const k = this.known.findIndex((t) => bytesEqual(t.hash, block));
+    if (k >= 0) this.known.splice(k, 1);
+    this.update(at);
+  }
+
+  /** Why the client leaves the source at `now`, the first rule that holds, or null. */
   stale(now: number): StaleCode | null {
     if (now - this.live >= STALE_AFTER_MS) return "stream-silent";
     if (this.owedSince !== undefined && now - this.owedSince >= STALE_AFTER_MS) return "stream-owed";
-    return this.aged !== undefined ? "tip-age" : null;
+    if (this.aged !== undefined) return "tip-age";
+    return this.proven ? null : "stream-unproven";
+  }
+
+  /** Whether the client may return to the source at `now` (failback): not stale and owing nothing at all. */
+  clean(now: number): boolean {
+    return this.stale(now) === null && this.owedSince === undefined;
   }
 }

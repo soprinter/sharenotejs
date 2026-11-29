@@ -31,6 +31,8 @@ type Any = any;
 
 // ---------------------------------------------------------------------------------------------- SNP-01 plaintexts
 
+// every access payment has an order (SPEC1-15)
+const ANY_ORDER = new Uint8Array(16).fill(0x0f);
 describe("a seal or rumor plaintext holding U+FFFD is malformed, however written (P3F4-10)", () => {
   const ev = signEvent({ kind: 1728, created_at: NOW, tags: [["d", "askZ"]], content: "x" }, sk(SK.ALICE));
   const text = JSON.stringify(ev);
@@ -502,7 +504,7 @@ describe("credits: cap-range first, duplicate before the horizon, stored state a
   const v = { id: "c".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 60_000n, minHours: 1n };
   const book: snp07.Book = { versions: [v] };
   const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-  const pay = { hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: v.id };
+  const pay = { order: ANY_ORDER, hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: v.id };
   const D = 86400n;
 
   it("a cap of 0, 31 d − 1 s, 400 d + 1 s or 2^64 − 1 is cap-range, the account unchanged; 31 d and 400 d credit", () => {

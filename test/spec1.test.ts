@@ -6,6 +6,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
+import { defaultChainRegistry } from "../src/types/index.js";
 import { sk } from "./helpers.js";
 
 const errOf = (f: () => unknown) => {
@@ -38,52 +39,59 @@ describe("SNP-07 heartbeat", () => {
   });
 });
 
-type Ev = { at: number; kind: 0 | 1 | 2 | 3; height: bigint; age: number };
+type Ev = { at: number; kind: 0 | 1 | 2 | 3; height: bigint; hash: number; age: number };
+
+const CHAIN = { ...defaultChainRegistry().lookup("flokicoin-regtest" as never)!, targetInterval: 60 };
+const b32 = (x: number) => new Uint8Array(32).fill(0).map((_, i) => (i === 0 ? x : 0));
 
 /** The stale rules from the whole history (SNP-07 §Heartbeat), independently of Freshness's incremental state. */
 function model(interval: number, opened: number, ev: readonly Ev[], now: number): snp07.StaleCode | null {
   let live = opened;
-  for (const e of ev) if (e.kind === 0 || e.kind === 1) live = e.at;
+  for (const e of ev) if (e.kind <= 2) live = e.at;
   if (now - live >= snp07.STALE_AFTER_MS) return "stream-silent";
   const owedAfter = (k: number) => {
     let served = 0n;
-    let known = 0n;
+    let prev = -1;
+    let hb: Ev | undefined;
     for (const e of ev.slice(0, k + 1)) {
-      if (e.kind === 0) served = e.height;
-      else if (e.kind !== 3 && e.height > known) known = e.height;
+      if (e.kind === 0) [served, prev] = [e.height, e.hash];
+      else if (e.kind === 1) hb = e;
     }
-    return served > 0n && known >= served;
+    return served > 0n && hb !== undefined && (hb.height >= served || (hb.height + 1n === served && hb.hash !== prev));
   };
   let since: number | undefined;
   for (let k = ev.length - 1; k >= 0 && owedAfter(k); k--) since = ev[k]!.at;
   if (since !== undefined && now - since >= snp07.STALE_AFTER_MS) return "stream-owed";
+  const bound = snp07.tipAgeBound(interval);
   let last = -1;
+  let open = -1;
   ev.forEach((e, k) => {
     if (e.kind === 1) last = k;
+    if (e.kind === 2) open = k;
   });
-  if (last >= 0 && ev[last]!.age > snp07.tipAgeBound(interval)) {
+  if (last >= 0 && ev[last]!.age > bound) {
     const h = ev[last]!.height;
-    return ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n) ? null : "tip-age";
+    if (!ev.slice(last + 1).some((e) => e.kind === 0 && e.height > h + 1n)) return "tip-age";
   }
-  return null;
+  return ev.slice(open + 1).some((e) => e.kind === 1 && e.age <= bound) ? null : "stream-unproven";
 }
 
 describe("SNP-07 stale rules", () => {
   it("Freshness agrees with the history model", () => {
-    const ev = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 2, 3) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(3), age: fc.oneof(fc.nat(60), fc.integer({ min: 590, max: 2500 })) });
+    const ev = fc.record({ dt: fc.nat(16_000), kind: fc.constantFrom(0, 1, 2, 3) as fc.Arbitrary<0 | 1 | 2 | 3>, dh: fc.nat(3), hash: fc.nat(1), age: fc.oneof(fc.nat(60), fc.integer({ min: 590, max: 2500 })) });
     fc.assert(
       fc.property(fc.constantFrom(1, 60, 150), fc.nat(4), fc.array(ev, { minLength: 1, maxLength: 30 }), fc.array(fc.nat(40_000), { minLength: 1, maxLength: 3 }), (interval, base, evs, asks) => {
         const opened = 1_800_000_000_000;
-        const f = new snp07.Freshness(interval, opened);
+        const f = new snp07.Freshness({ ...CHAIN, targetInterval: interval }, "scrypt-aux", opened);
         const hist: Ev[] = [];
         let at = opened;
         for (const x of evs) {
           at += x.dt;
-          const e: Ev = { at, kind: x.kind, height: BigInt(100 + base + x.dh), age: x.age };
+          const e: Ev = { at, kind: x.kind, height: BigInt(100 + base + x.dh), hash: x.hash, age: x.age };
           hist.push(e);
-          if (e.kind === 0) f.template(e.height, at);
-          else if (e.kind === 1) f.heartbeat({ height: e.height, tipAge: e.age }, at);
-          else if (e.kind === 2) f.tip(e.height, at);
+          if (e.kind === 0) f.template(e.height, b32(e.hash), 0x207fffff, at);
+          else if (e.kind === 1) f.heartbeat({ height: e.height, tip: b32(e.hash), tipAge: e.age }, at);
+          else if (e.kind === 2) f.reopen(at);
           for (const d of [0, 29_999, 30_000, ...asks]) expect(f.stale(at + d)).toBe(model(interval, opened, hist, at + d));
         }
       }),
@@ -91,14 +99,15 @@ describe("SNP-07 stale rules", () => {
     );
   });
 
-  it("an honest quiet stream is never stale", () => {
+  it("an honest quiet stream is clean from its first heartbeat on", () => {
     let at = 1_800_000_000_000;
-    const f = new snp07.Freshness(60, at);
-    f.template(101n, at);
+    const f = new snp07.Freshness(CHAIN, "scrypt-aux", at);
+    f.template(101n, b32(1), 0x207fffff, at);
     for (let i = 1; i <= 360; i++) {
       at += snp07.HEARTBEAT_EVERY_MS;
-      f.heartbeat({ height: 100n, tipAge: i % 60 }, at);
+      f.heartbeat({ height: 100n, tip: b32(1), tipAge: i % 60 }, at);
       expect(f.stale(at + snp07.HEARTBEAT_EVERY_MS - 1)).toBeNull();
+      expect(f.clean(at)).toBe(true);
     }
   });
 });
@@ -116,7 +125,7 @@ describe("SNP-07 status receipts", () => {
         const body = pb.StatusBody.create({ receiptPubkey: RPK, announcer: AN, group: "g", submitter: KEY, chain: "flokicoin-regtest", block, height, state, reason, recordedAt: 1_800_000_000_000n });
         const r = snp07.signStatus(body, RSK, new Uint8Array(32));
         expect(errOf(() => snp07.verifyStatus(r, versions))).toBeNull();
-        const asked = { receiptPubkey: RPK, submitter: KEY, announcer: AN, group: "g", sentAt: 1_800_000_000_000n, answeredAt: 1_800_000_000_100n };
+        const asked = { submitter: KEY, announcer: AN, group: "g", sentAt: 1_800_000_000_000n, answeredAt: 1_800_000_000_100n };
         expect(errOf(() => snp07.statusNames(r, body, asked))).toBeNull();
         const m = pb.StatusReceipt.decode(pb.StatusReceipt.encode(r));
         const b = m.body!;
