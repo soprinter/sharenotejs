@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { bytesEqual } from "../bytes.js";
+import { bytesEqual, MAX_U64 } from "../bytes.js";
 import { Snp07Error } from "./errors.js";
 import { type ChainResult, State, type StatusReceipt, type SubmitReceipt } from "./messages.js";
 import { type AnnouncedVersion, RECEIPT_SLACK, refusalReason, verifyReceipt } from "./receipt.js";
@@ -75,7 +75,8 @@ export interface ProvenState {
  *   stands; else, signed more than RECEIPT_SLACK after c, it is a conflict, and within RECEIPT_SLACK it moves nothing
  *   (the endpoints' clocks may differ by that much: arrival order decides).
  *
- * It is pure: a client's write path and a verifier of its export give the same state from the same list.
+ * It is pure: a client's write path and a verifier of its export give the same state from the same list. Times
+ * saturate at 2^64 − 1 (every SDK reads the same times the same way).
  */
 export function proven(vs: readonly Verdict[]): ProvenState {
   const p: ProvenState = { signed: false, state: State.UNSPECIFIED, reason: "", at: 0n, index: -1, refused: [], ignored: [], conflicts: [] };
@@ -88,9 +89,9 @@ export function proven(vs: readonly Verdict[]): ProvenState {
       Object.assign(p, { signed: true, state: v.state, reason: v.reason, at: v.at, index: i });
       return;
     }
-    if (v.at + RECEIPT_SLACK < p.at) p.ignored.push(i);
+    if (satAdd(v.at, RECEIPT_SLACK) < p.at) p.ignored.push(i);
     else if (canMove(p.state, v.state)) Object.assign(p, { state: v.state, reason: v.reason, at: v.at, index: i });
-    else if (v.at > p.at + RECEIPT_SLACK) p.conflicts.push({ index: i, from: p.state, to: v.state });
+    else if (v.at > satAdd(p.at, RECEIPT_SLACK)) p.conflicts.push({ index: i, from: p.state, to: v.state });
     else p.ignored.push(i);
   });
   if (!p.signed && p.refused.length > 0) {
@@ -101,6 +102,24 @@ export function proven(vs: readonly Verdict[]): ProvenState {
   return p;
 }
 
+/** a + b, at most 2^64 − 1 (go-sharenote's satAdd: never past a uint64). */
+const satAdd = (a: bigint, b: bigint): bigint => (a + b > MAX_U64 ? MAX_U64 : a + b);
+
+/**
+ * The earliest received_at of a block row's submit receipts (undefined when it holds none): the start of every status
+ * receipt's window, recorded_at ≥ firstReceived − RECEIPT_SLACK (SNP-07 §Block states). A client's write path and a
+ * verifier of its export take this one bound ({@link verifyBlockRow}; StatusAsked.sentAt).
+ */
+export function firstReceived(receipts: readonly RowReceipt[]): bigint | undefined {
+  let lo: bigint | undefined;
+  for (const r of receipts) {
+    if (!r.submit) continue;
+    const at = r.submit.body?.receivedAt ?? 0n;
+    if (lo === undefined || at < lo) lo = at;
+  }
+  return lo;
+}
+
 /** One signed answer a client kept of a block: exactly one of `submit` (a SubmitBlock answer) or `status` (a BlockState's status receipt). */
 export interface RowReceipt {
   submit?: SubmitReceipt;
@@ -109,7 +128,9 @@ export interface RowReceipt {
 
 /**
  * One chain's block of a submission as a client records it: the block (raw byte order, 32 bytes) and height, the
- * submission's announcer, group, submitter (the client key) and submissionDigest (SHA-256 of the bytes sent), the
+ * submission's announcer — the author of the version the submission names, bound by the caller to the NSP the row
+ * says it was sent to (never taken from a receipt or a version the receipts name: a client could pin a version of its
+ * own) — group, submitter (the client key) and submissionDigest (SHA-256 of the bytes sent), the
  * signed answers kept, in the order received, and the state the row claims — `claimSigned` true: the NSP's signed
  * verdict `claimState` / `claimReason`; false: the client's own word (no signed verdict).
  */
@@ -151,24 +172,24 @@ export class RowError extends Snp07Error {
  *   the row's (`receipt-other`); it holds a chain result for the row's chain with the row's block and height
  *   (`receipt-other`); received_at ≤ exportedAt + RECEIPT_SLACK (`receipt-time`);
  * - a status receipt: {@link verifyStatus} under versions; it names the row's submitter, announcer, group, chain,
- *   block and height (`status-other`); recorded_at within [the earliest submit receipt's received_at − RECEIPT_SLACK
- *   (no lower bound without one), exportedAt + RECEIPT_SLACK] (`status-time`).
+ *   block and height (`status-other`); recorded_at within [{@link firstReceived} − RECEIPT_SLACK (no lower bound
+ *   without a submit receipt), exportedAt + RECEIPT_SLACK] (`status-time`).
+ *
+ * A row whose announcer is 32 zero bytes verifies no receipt (`receipt-key` at the first receipt): the caller binds
+ * it. Times saturate at 2^64 − 1.
  *
  * Then {@link proven} over the verdicts in the row's order, and the claim (`row-claim`, index -1): with a signed
  * verdict the row must claim it signed, state and reason exactly; without one, it must not claim a signed state.
  * exportedAt is unix ms (the client's export time). versions are every announcement version the client pinned.
  */
 export function verifyBlockRow(row: BlockRow, versions: readonly AnnouncedVersion[], exportedAt: bigint): ProvenState {
-  const hi = exportedAt + RECEIPT_SLACK;
-  let lo: bigint | undefined;
-  for (const r of row.receipts) {
-    if (!r.submit) continue;
-    const at = r.submit.body?.receivedAt ?? 0n;
-    if (lo === undefined || at < lo) lo = at;
-  }
-  lo = lo !== undefined && lo > RECEIPT_SLACK ? lo - RECEIPT_SLACK : 0n;
+  const hi = satAdd(exportedAt, RECEIPT_SLACK);
+  const first = firstReceived(row.receipts) ?? 0n;
+  const lo = first > RECEIPT_SLACK ? first - RECEIPT_SLACK : 0n;
+  const noAnnouncer = row.announcer.every((b) => b === 0);
   const vs: Verdict[] = [];
   row.receipts.forEach((r, i) => {
+    if (noAnnouncer) throw new RowError(i, new Snp07Error("receipt-key", "the row names no announcer"));
     try {
       vs.push(rowVerdict(row, r, versions, lo, hi));
     } catch (e) {

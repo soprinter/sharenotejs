@@ -78,6 +78,8 @@ const MESSAGES = {
   "payment-other": "the payment receipt names another order, key, invoice or amount",
   // a block row's claim (verifyBlockRow)
   "row-claim": "the row claims a state its signed verdicts do not give",
+  // JCS (signed exports)
+  "jcs-number": "a number JCS does not write here (a fraction, an exponent, or an integer past ±2^53)",
   "checked-template": "checked template malformed (a field of the wrong size, an AuxCommit of the wrong shape, a chain twice or an unknown field)",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",

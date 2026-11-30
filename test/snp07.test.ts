@@ -203,7 +203,7 @@ describe("snp07 vectors through the source", () => {
     for (const c of V.can_move) expect(snp07.canMove(c.input.from, c.input.to), c.case).toBe(c.expect.allowed);
     for (const c of V.proven) {
       const p = snp07.proven(c.input.verdicts.map((v: Any) => ({ state: v.state, reason: v.reason, at: BigInt(v.at) })));
-      expect({ ...p, at: Number(p.at) }, c.case).toEqual(c.expect);
+      expect({ ...p, at: p.at.toString() }, c.case).toEqual(c.expect);
     }
   });
 
@@ -219,15 +219,75 @@ describe("snp07 vectors through the source", () => {
       try {
         const p = snp07.verifyBlockRow(row, versions(c.input.versions), BigInt(c.input.exported_at));
         expect(c.expect.error, c.case).toBeNull();
-        expect({ ...p, at: Number(p.at) }, c.case).toEqual(c.expect.proven);
+        expect({ ...p, at: p.at.toString() }, c.case).toEqual(c.expect.proven);
       } catch (e) {
         expect(e, c.case).toBeInstanceOf(snp07.RowError);
         const re = e as snp07.RowError;
         expect([snp07.errName(re), re.index], c.case).toEqual([c.expect.error, c.expect.index]);
-        if (re.index < 0) expect({ ...re.proven!, at: Number(re.proven!.at) }, c.case).toEqual(c.expect.proven);
+        if (re.index < 0) expect({ ...re.proven!, at: re.proven!.at.toString() }, c.case).toEqual(c.expect.proven);
         else expect(re.proven, c.case).toBeUndefined();
       }
     }
+  });
+
+  it("jcs: the canonical text, SHA-256(tag ‖ canonical), jcs-number, a text that is no JSON (H5S5F1)", () => {
+    for (const c of V.jcs) {
+      let canonical: string;
+      try {
+        canonical = snp07.jcs(c.input.json);
+      } catch (e) {
+        const code = snp07.errName(e);
+        expect(code === "other" ? "jcs-json" : code, c.case).toBe(c.expect.error);
+        if (code === "other") expect(e, c.case).toBeInstanceOf(SyntaxError);
+        continue;
+      }
+      expect(c.expect.error, c.case).toBeNull();
+      expect(canonical, c.case).toBe(c.expect.canonical);
+      expect(toHex(sha256Bytes(new TextEncoder().encode(c.input.tag + canonical))), c.case).toBe(c.expect.digest);
+    }
+  });
+
+  it("jcs: strict JSON, last duplicate wins, lone surrogates as U+FFFD, -0, numbers checked after the syntax", () => {
+    const bad = (t: string) => expect(() => snp07.jcs(t), t).toThrow(SyntaxError);
+    for (const t of ["", "01", "[1,]", '{"a":1,}', "1 x", "{} {}", '"\u0001"', '"\\x"', '"\\u12"', "tru", "-", "+1", ".5", "[1.]", '{"x":1.5,'])
+      bad(t);
+    expect(snp07.jcs('{"a":1,"a":2}')).toBe('{"a":2}');
+    expect(snp07.jcs('"\\ud83d"')).toBe('"\uFFFD"');
+    expect(snp07.jcs('"\\ud83d\\ud83d\\ude00"')).toBe('"\uFFFD😀"');
+    expect(snp07.jcs("-0")).toBe("0");
+    expect(snp07.jcs(" [ ] ")).toBe("[]");
+    expect(snp07.jcs('"\\u007f\\u001f"')).toBe('"\u007f\\u001f"');
+    for (const t of ["-9007199254740993", "1E3", "1e-0", "0.0", "123456789012345678901234567890"])
+      expect(snp07.errName((() => { try { snp07.jcs(t); } catch (e) { return e; } })()), t).toBe("jcs-number");
+    // Deeper than the bound: a SyntaxError, never a stack overflow.
+    bad("[".repeat(10002) + "]".repeat(10002));
+    expect(snp07.jcs("[".repeat(1000) + "]".repeat(1000))).toBe("[".repeat(1000) + "]".repeat(1000));
+  });
+
+  it("proven / verifyBlockRow: times saturate at 2^64 − 1; firstReceived (H5S5F1)", () => {
+    const M = (1n << 64n) - 1n;
+    const p = snp07.proven([{ state: snp07.State.ACCEPTED, reason: "", at: M - 100n }, { state: snp07.State.PENDING, reason: "", at: M - 2000n }]);
+    expect([p.conflicts, p.ignored]).toEqual([[], [1]]);
+    const q = snp07.proven([{ state: snp07.State.ACCEPTED, reason: "", at: M - 3000n }, { state: snp07.State.PENDING, reason: "", at: M }]);
+    expect(q.conflicts).toEqual([{ index: 1, from: snp07.State.ACCEPTED, to: snp07.State.PENDING }]);
+    const sub = (at: bigint) => ({ submit: pb.SubmitReceipt.create({ body: pb.ReceiptBody.create({ receivedAt: at }) }) });
+    const st = { status: pb.StatusReceipt.create({ body: pb.StatusBody.create({ recordedAt: 1n }) }) };
+    expect(snp07.firstReceived([])).toBeUndefined();
+    expect(snp07.firstReceived([st])).toBeUndefined();
+    expect(snp07.firstReceived([st, sub(9n), sub(4n), sub(7n)])).toBe(4n);
+    expect(snp07.firstReceived([sub(0n)])).toBe(0n);
+  });
+
+  it("verifyBlockRow: a row naming no announcer verifies no receipt (receipt-key at the first; none: the claim)", () => {
+    const z = new Uint8Array(32);
+    const row: snp07.BlockRow = { chain: "flc", block: z, height: 1n, announcer: z, group: "g", submitter: z, submissionDigest: z, receipts: [{}], claimSigned: false, claimState: 0, claimReason: "" };
+    try {
+      snp07.verifyBlockRow(row, [], 0n);
+      expect.unreachable();
+    } catch (e) {
+      expect([snp07.errName(e), (e as snp07.RowError).index]).toEqual(["receipt-key", 0]);
+    }
+    expect(snp07.verifyBlockRow({ ...row, receipts: [] }, [], 0n).signed).toBe(false);
   });
 
   it("receipts: canonical encoding, digest, validity, naming", () => {

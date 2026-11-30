@@ -690,7 +690,7 @@ function status07(j) {
 
 /** A ProvenState as the reference prints it. */
 const proven07 = (p) => ({
-  signed: p.signed, state: p.state, reason: p.reason, at: num(p.at), index: p.index, refused: p.refused, ignored: p.ignored,
+  signed: p.signed, state: p.state, reason: p.reason, at: p.at.toString(), index: p.index, refused: p.refused, ignored: p.ignored,
   conflicts: p.conflicts.map((c) => ({ index: c.index, from: c.from, to: c.to })),
 });
 
@@ -1213,6 +1213,16 @@ const SNP07_SECTIONS = {
       if (!(e instanceof snp07.RowError)) return { error: snp07.errName(e), index: null, proven: null };
       return { error: snp07.errName(e), index: e.index, proven: e.index < 0 ? proven07(e.proven) : null };
     }
+  },
+  jcs(i) {
+    let c;
+    try {
+      c = snp07.jcs(i.json);
+    } catch (e) {
+      const code = snp07.errName(e);
+      return { canonical: null, digest: null, error: code === "other" ? "jcs-json" : code };
+    }
+    return { canonical: c, digest: bytes.sha256Hex(bytes.utf8ToBytes(i.tag + c)), error: null };
   },
   refusals(i) {
     const md = i.metadata ?? {};
