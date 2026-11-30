@@ -11,6 +11,8 @@ import { SK, sk, vector } from "./helpers.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
+// every access payment has an order (SPEC1-15)
+const ANY_ORDER = new Uint8Array(16).fill(0x0f);
 const V = vector("snp07.json");
 const caseOf = (section: string, name: string) => {
   const c = V[section].find((x: { case: string }) => x.case === name);
@@ -519,7 +521,7 @@ describe("snp07 bigint precision (no float anywhere)", () => {
   it("credit with 2^64 − 1 msat conserves every 1/3600 msat", () => {
     const book: snp07.Book = { versions: [{ id: "v1", createdAt: 1n, effectiveAt: 1n, hourly: true, priceMsat: 7n, minHours: 1n }] };
     const acc: snp07.Account = { creditSeq: 0n, carry: 3599n, zaps: [], graceUsed: {} };
-    const r = snp07.credit(acc, { hash: new Uint8Array(32), msat: U64, settledAt: 10n, version: "v1" }, book, 10n, 400n * 86400n);
+    const r = snp07.credit(acc, { order: ANY_ORDER, hash: new Uint8Array(32), msat: U64, settledAt: 10n, version: "v1" }, book, 10n, 400n * 86400n);
     const h = r.held!;
     expect(h.reason).toBe(snp07.HeldReason.OVER_CAP);
     expect(r.seconds * 7n + h.msat * 3600n + r.account.carry).toBe(U64 * 3600n + 3599n);
@@ -859,7 +861,7 @@ describe("snp07 access: properties", () => {
         (msat, carry, cap, older, settled) => {
           const e = book.versions[older ? 0 : 1]!;
           const acc = { creditSeq: 0n, carry, zaps: [{ settledAt: 0n, seconds: 3600n }], graceUsed: {} };
-          const r = snp07.credit(acc, { hash: new Uint8Array(32), msat, settledAt: settled, version: e.id }, book, settled, cap);
+          const r = snp07.credit(acc, { order: ANY_ORDER, hash: new Uint8Array(32), msat, settledAt: settled, version: e.id }, book, settled, cap);
           if (r.error) {
             expect(r.account).toBe(acc); // refused (a cap of 0 s: the payment past its own horizon): the account unchanged
             expect(r.credited).toBe(false);
@@ -901,7 +903,7 @@ describe("snp07 access: properties", () => {
   it("money math never wraps: now + cap, paid_until, credit_seq past 2^64 − 1 are refused `overflow`, the account unchanged", () => {
     const U64 = (1n << 64n) - 1n;
     const v = book.versions[0]!;
-    const pay = (msat: bigint) => ({ hash: new Uint8Array(32), msat, settledAt: 200n, version: v.id });
+    const pay = (msat: bigint) => ({ order: ANY_ORDER, hash: new Uint8Array(32), msat, settledAt: 200n, version: v.id });
     const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
     const alone = { ...book, versions: [v] }; // no newer version to supersede a payment settled at U64 − 20
     const horizon = snp07.credit(acc, { ...pay(50_000n), settledAt: U64 - 20n }, alone, U64 - 10n, 400n * 86400n); // now + cap past 2^64 − 1
@@ -1122,7 +1124,7 @@ describe("snp07 P3 R2 attacks: coinbase shape, height push, template digest, fal
     const book: snp07.Book = { versions: [{ id: "c".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 60_000n, minHours: 1n }] };
     const v = book.versions[0]!;
     const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-    const pay = { hash: new Uint8Array(32).fill(1), msat: 50_000n, settledAt: 1000n, version: v.id };
+    const pay = { order: ANY_ORDER, hash: new Uint8Array(32).fill(1), msat: 50_000n, settledAt: 1000n, version: v.id };
     const cap = 31n * 86400n;
     const first = snp07.credit(acc, pay, book, 1000n, cap);
     expect(first.error).toBeUndefined();
@@ -1208,5 +1210,66 @@ describe("snp07 P3 R8 attacks: a coinbase lock time below its height (P3F8-6)", 
     expect(() => snp07.check(locked(Number(HT().height)), HTERMS())).toThrow(
       "a coinbase has not exactly one input with a null prevout (32 zero bytes, index ffffffff) and a lock time below its height",
     );
+  });
+});
+
+// GO-SHARENOTE-0026: the pair rules are exported (backs, laterOf, isStillHeld), so a client judging its own kept
+// receipts never mirrors them.
+describe("the exported pair rules", () => {
+  it("laterOf: the same server's receipt at least LATER_RECEIPT_GAP later", () => {
+    const first = freshBody({ receivedAt: 1_000n });
+    expect(snp07.laterOf(first, { ...first, receivedAt: 1_000n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(true);
+    expect(snp07.laterOf(first, { ...first, receivedAt: 999n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(false);
+    expect(snp07.laterOf(first, { ...first, group: "other", receivedAt: 1_000n + BigInt(snp07.LATER_RECEIPT_GAP) })).toBe(false);
+    expect(snp07.laterOf(first, undefined)).toBe(false);
+  });
+  it("backs and isStillHeld", () => {
+    const c = pb.ChainResult.create({ chain: "flc", height: 120n, tipHeight: 119n, state: snp07.State.PENDING });
+    expect(snp07.backs(c, "withheld")).toBe(true);
+    expect(snp07.backs({ ...c, tipHeight: 118n }, "withheld")).toBe(false);
+    expect(snp07.isStillHeld(c)).toBe(true);
+    expect(snp07.isStillHeld({ ...c, delivered: true })).toBe(false);
+    expect(snp07.isStillHeld({ ...c, reason: "untracked" })).toBe(false);
+    expect(snp07.isStillHeld({ ...c, state: snp07.State.ACCEPTED })).toBe(false);
+  });
+});
+
+// HASHUB-2004: the start-second rule (L1) and the highest accepted created_at kept across a restart (M1).
+describe("auth across a restart", () => {
+  const req = pb.ChainInfoRequest.encode(pb.ChainInfoRequest.create({}));
+  const m = snp07.METHODS.ChainInfo;
+  const at = (t: number) => signEvent(snp07.authEvent("https://nsp", m, req, t), sk(SK.ALICE));
+  const T = 1_800_000_000;
+
+  it("a fractional start refuses its own second: the start rounded up", () => {
+    for (const [started, createdAt, replayed] of [
+      [T + 0.4, T, true],
+      [T + 0.999999, T, true],
+      [T + 0.4, T + 1, false],
+      [T, T, false],
+      [T, T - 1, true],
+    ] as const) {
+      const r = snp07.verifyAuth({ endpointUrl: "https://nsp", started, now: () => started + 0.5, replay: new snp07.ReplayGuard() }, at(createdAt), m, req);
+      expect([started, createdAt, "refusal" in r ? r.refusal.code : "ok"]).toEqual([started, createdAt, replayed ? "auth-replayed" : "ok"]);
+    }
+  });
+
+  it("an event dated ahead, accepted before a restart, is auth-replayed after it (startAfter)", () => {
+    const ev = at(T + 30); // a client clock 30 s ahead: honest, in the window
+    let hw = 0;
+    const run1 = snp07.verifyAuth({ endpointUrl: "https://nsp", started: T - 3600, now: () => T, replay: new snp07.ReplayGuard(), accepted: (_k, c) => { hw = Math.max(hw, c); } }, ev, m, req);
+    expect("key" in run1).toBe(true);
+    expect(hw).toBe(T + 30);
+    const restart = T + 2.4;
+    const run2 = { endpointUrl: "https://nsp", started: snp07.startAfter(restart, hw), now: () => restart + 1, replay: new snp07.ReplayGuard() };
+    const r = snp07.verifyAuth(run2, ev, m, req);
+    expect("refusal" in r && r.refusal.code).toBe("auth-replayed");
+    expect("key" in snp07.verifyAuth(run2, at(hw + 1), m, req)).toBe(true);
+    expect([snp07.startAfter(restart, 0), snp07.startAfter(restart, T - 10), snp07.startAfter(restart, T + 2), snp07.startAfter(restart, 2 ** 62)]).toEqual([restart, restart, T + 3, restart]);
+  });
+
+  it("an accept the NSP could not keep is refused rate-limited, retry_after 1", () => {
+    const r = snp07.verifyAuth({ endpointUrl: "https://nsp", started: 0, now: () => T, replay: new snp07.ReplayGuard(), accepted: () => { throw new Error("disk"); } }, at(T), m, req);
+    expect("refusal" in r && [r.refusal.code, r.refusal.metadata.retry_after]).toEqual(["rate-limited", "1"]);
   });
 });

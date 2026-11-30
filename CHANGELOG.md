@@ -11,6 +11,23 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Added — sdk/spec1 (go-sharenote sdk/spec1, 2026-11-29, SPEC-1)
+
+- `snp07`: `Stream.read`, `appendHeartbeat`, `Freshness`, `tipAgeBound`; `signStatus` / `verifyStatus` /
+  `statusNames` / `stateSigned`; `signPayment` / `verifyPayment` / `paymentNames` / `paymentBodyOf`; orders
+  (`Payment.order`, `Account.orders`, `CreditOutcome.surplus`, `newOrderId`, `parseOrderId`); messages `Heartbeat`,
+  `StatusReceipt`, `StatusBody`, `PaymentReceipt`, `PaymentBody`, `BlockState.receipt`, `AccountInfo.receipts`.
+- **Breaking:** `accessZapTags(…, order, …)`; `accessZapTarget` returns `{version, group, order}`; `Stream.apply`
+  throws `not-template` on a heartbeat and `repeat` on a repeated id.
+
+### Changed — sdk/0026-2004 (go-sharenote sdk/0026-2004, 2026-11-25, GO-SHARENOTE-0026)
+
+- `backs`, `laterOf` and the new `isStillHeld` (SNP-07 block report pair rules) are exported, as go-sharenote's
+  `Backs` / `LaterOf` / `StillHeld`.
+- `AuthCheck.accepted` (called with each accepted `created_at` before the answer; a throw refuses `rate-limited`)
+  and `startAfter(start, highest)`, as go-sharenote's `Accepted` / `StartAfter` (HASHUB-2004 M1); the `started` doc
+  states the fractional start is rounded up.
+
 ### Added
 
 - `types` (sharenote.types.v1): `ChainId` grammar, the built-in `ChainRegistry` (z-chain and six chains on main net

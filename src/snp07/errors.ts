@@ -26,6 +26,13 @@ const MESSAGES = {
   "delta-chain": "AuxDelta removes a chain the base template lacks, or upserts and removes one chain",
   "stream-chains": "a stream wrote AuxCommits for more than 255 chains",
   features: "Template.features not a subset of the requested features on the stream's first Full",
+  repeat: "a template repeats the id of the template last written on the stream",
+  heartbeat: "a heartbeat with an id or token, a tip not of 32 bytes, or another template_id than the last written",
+  // stale streams (SNP-07 §Heartbeat)
+  "stream-silent": "no Heartbeat, first Full nor Full on a new tip on the stream for 30 s",
+  "stream-owed": "the stream has owed a template on a newer parent tip for 30 s",
+  "tip-age": "the NSP's parent tip is older than the chain's normal bound",
+  "stream-unproven": "no heartbeat within the tip-age bound since the stream opened",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
@@ -66,12 +73,15 @@ const MESSAGES = {
   "receipt-time": "the receipt's received_at lies outside the client's send-to-answer window",
   "receipt-version": "the receipt's tag names a receipt version this reader does not know",
   "false-refusal": "the receipt refuses a block the client's own check passes: a false refusal",
+  "status-other": "the status receipt names another block, state, key, group or endpoint",
+  "status-time": "the status receipt's recorded_at lies outside the client's window",
+  "payment-other": "the payment receipt names another order, key, invoice or amount",
   "checked-template": "checked template malformed (a field of the wrong size, an AuxCommit of the wrong shape, a chain twice or an unknown field)",
   // access
   "adjust-body": "adjustment body not canonical (unknown fields, or a Prepaid with more than announcement, paid_until and next)",
   "adjust-event": "adjustment event not a valid kind:27235 over the body",
   "adjust-signer": "adjustment signed by a key that is neither an operator key nor the announcer",
-  "access-zap": "an access zap request has exactly one p (the announcer), e and group",
+  "access-zap": "an access zap request has exactly one p (the announcer), e, group and order",
   // crediting, in SNP-07 §Crediting's refusal order (P3F5-7)
   "cap-range": "the credit cap is outside 31 to 400 days",
   overflow: "a time or amount of the credit passes 2^64 - 1",
@@ -94,13 +104,14 @@ const MESSAGES = {
   "event-shape": "a ChainEvent's block or prev_block is not 32 bytes",
   // no code in SNP-07 §Error codes: reported as "other"
   job: "the job cannot be built",
+  "not-template": "a heartbeat is not a template (Stream.read reads it)",
 } as const;
 
 /** The stable name of an SNP-07 error: its code (SNP-07 §Error codes, append-only), go-sharenote's `snp07.ErrorCode`. */
 export type ErrName = keyof typeof MESSAGES;
 
 /** The names above with no code in SNP-07 §Error codes, reported as `other`. */
-const NO_CODE: readonly string[] = ["job"];
+const NO_CODE: readonly string[] = ["job", "not-template"];
 
 /**
  * The codes of SNP-07 §Error codes (P3F4S7-5): every name above but {@link NO_CODE}, and `group` (a group whose chains

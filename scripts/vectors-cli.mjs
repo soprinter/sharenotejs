@@ -741,6 +741,7 @@ function account07(j) {
     zaps: (j.zaps ?? []).map((z) => ({ settledAt: BigInt(z.settled_at), seconds: BigInt(z.seconds) })),
     graceUsed: Object.fromEntries(Object.entries(j.grace_used ?? {}).map(([k, v]) => [k, BigInt(v)])),
     payments: (j.payments ?? []).map((r) => ({ hash: fixedHex(r.hash, 32), settledAt: BigInt(r.settled_at) })),
+    orders: (j.orders ?? []).map((r) => ({ order: fixedHex(r.order, 16), settledAt: BigInt(r.settled_at) })),
   };
 }
 
@@ -753,6 +754,8 @@ function account07Json(a) {
     zaps: a.zaps.map((z) => ({ settled_at: dec(z.settledAt), seconds: dec(z.seconds) })),
     grace_used: Object.fromEntries(Object.entries(a.graceUsed).map(([k, v]) => [k, dec(v)])),
     payments: (a.payments ?? []).map((r) => ({ hash: toHex(r.hash), settled_at: dec(r.settledAt) })),
+    // absent when none (go-sharenote's omitempty)
+    ...((a.orders ?? []).length > 0 ? { orders: a.orders.map((r) => ({ order: toHex(r.order), settled_at: dec(r.settledAt) })) } : {}),
   };
 }
 
@@ -908,7 +911,10 @@ const SNP07_SECTIONS = {
     const replay = new snp07.ReplayGuard();
     for (const id of i.seen ?? []) replay.use(ev?.pubkey ?? "", id, i.now + snp07.REPLAY_MEMORY, i.now);
     const req = fromHex(i.request);
-    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started: i.started, replay, now: () => i.now }, ev, i.method, req);
+    const started = i.started_ms ? i.started_ms / 1000 : i.started;
+    // the highest created_at accepted before the start: this event's key's, or another key's (highest_other)
+    const highestBefore = i.highest ? (k) => (i.highest_other || k !== ev?.pubkey ? 0 : i.highest) : undefined;
+    const r = snp07.verifyAuth({ endpointUrl: i.endpoint, started, replay, now: () => i.now, ...(highestBefore ? { highestBefore } : {}) }, ev, i.method, req);
     const o = { key: null, code: null, why: null, payload: snp07.payloadHash(req) };
     if ("key" in r) o.key = nullable(r.key);
     else [o.code, o.why] = [r.refusal.code, r.refusal.metadata.why ?? null];
@@ -1032,13 +1038,14 @@ const SNP07_SECTIONS = {
     let acc = account07(i.account);
     return i.steps.map((s) => {
       const p = s.payment;
-      const r = snp07.credit(acc, { hash: fixedHex(p.hash, 32), msat: BigInt(p.msat), receivedMsat: BigInt(p.received_msat ?? 0), settledAt: BigInt(p.settled_at), version: p.version }, book, BigInt(s.now), BigInt(s.cap_seconds));
+      const r = snp07.credit(acc, { hash: fixedHex(p.hash, 32), msat: BigInt(p.msat), receivedMsat: BigInt(p.received_msat ?? 0), settledAt: BigInt(p.settled_at), version: p.version, ...(p.order ? { order: fixedHex(p.order, 16) } : {}) }, book, BigInt(s.now), BigInt(s.cap_seconds));
       acc = r.account;
       const h = r.held;
       return {
         credited: r.credited,
         seconds: dec(r.seconds),
         uncredited_msat: dec(r.uncreditedMsat),
+        surplus: r.surplus,
         error: snp07.errName(r.error),
         held: h ? { reason: HELD_NAMES[h.reason], msat: dec(h.msat), superseded_by: h.supersededBy ? h.supersededBy.id : null, cap_seconds: dec(h.capSeconds), listed: h.listed, whole: h.whole } : null,
         excess: r.excess ? { reason: HELD_NAMES[r.excess.reason], msat: dec(r.excess.msat), listed: r.excess.listed } : null,
@@ -1085,13 +1092,97 @@ const SNP07_SECTIONS = {
     return { entries, digest: full, after_remove: toHex(d.bytes()) };
   },
   zap(i) {
-    const tags = snp07.accessZapTags(i.announcer, i.version, i.group, BigInt(i.msat), i.zap_relays ?? [], i.own_relays ?? []);
+    const tags = snp07.accessZapTags(i.announcer, i.version, i.group, i.order ?? "", BigInt(i.msat), i.zap_relays ?? [], i.own_relays ?? []);
     try {
       const t = snp07.accessZapTarget(i.read ?? tags, i.announcer);
-      return { tags, e: nullable(t.version), group: nullable(t.group), error: null };
+      return { tags, e: t.version, group: t.group, order: toHex(t.order), error: null };
     } catch (e) {
-      return { tags, e: null, group: null, error: snp07.errName(e) };
+      return { tags, e: null, group: null, order: null, error: snp07.errName(e) };
     }
+  },
+  heartbeat(i) {
+    const s = new snp07.Stream();
+    return i.messages.map((m) => {
+      let msg;
+      try {
+        msg = snp07.pb.Template.decode(fromHex(m));
+      } catch (e) {
+        if (e instanceof snp07.WireError) return { kind: null, error: "wire", reopen: false, template_id: null, heartbeat: null, canonical: null };
+        throw e;
+      }
+      try {
+        const r = s.read(msg);
+        if (r.template) return { kind: "template", error: null, reopen: false, template_id: toHex(r.template.id), heartbeat: null, canonical: null };
+        const h = r.heartbeat;
+        return { kind: "heartbeat", error: null, reopen: false, template_id: null,
+          heartbeat: { template_id: toHex(h.templateId), height: num(h.height), tip: toHex(h.tip), tip_age: h.tipAge }, canonical: toHex(snp07.appendHeartbeat(h)) };
+      } catch (e) {
+        return { kind: null, error: snp07.errName(e), reopen: snp07.reopens(e), template_id: null, heartbeat: null, canonical: null };
+      }
+    });
+  },
+  freshness(i) {
+    const c = types.defaultChainRegistry().lookup(i.chain);
+    const f = new snp07.Freshness({ ...c, targetInterval: i.interval }, i.opened);
+    const o = { stale: [], unproven: [], clean: [], backoff: [] };
+    for (const e of i.events) {
+      if (e.full) f.template(BigInt(e.full.height), fixedHex(e.full.prev, 32), e.at);
+      else if (e.heartbeat) f.heartbeat({ height: BigInt(e.heartbeat.height), tip: fixedHex(e.heartbeat.tip, 32), tipAge: e.heartbeat.tip_age }, e.at);
+      else if (e.reopen) f.reopen(e.at);
+      else if (e.ask) {
+        o.stale.push(f.stale(e.at));
+        o.unproven.push(f.unproven() !== null);
+        o.clean.push(f.clean(e.at));
+        o.backoff.push(f.reopenBackoff());
+      }
+    }
+    return o;
+  },
+  status_receipts(i) {
+    const j = i.receipt;
+    const r = snp07.pb.StatusReceipt.create({
+      body: withUnknown(snp07.pb.StatusBody.create({
+        receiptPubkey: fromHex(j.receipt_pubkey), announcer: fromHex(j.announcer), group: j.group, submitter: fromHex(j.submitter),
+        chain: j.chain, block: fromHex(j.block), height: BigInt(j.height), state: j.state, reason: j.reason, recordedAt: BigInt(j.recorded_at),
+      }), j.unknown),
+      sig: fromHex(j.sig),
+      tag: j.tag ?? "",
+    });
+    const st = { chain: i.state.chain, block: fromHex(i.state.block), height: BigInt(i.state.height), state: i.state.state, reason: i.state.reason };
+    const a = i.asked;
+    const asked = { submitter: fixedHex(a.submitter, 32), announcer: fixedHex(a.announcer, 32), group: a.group, sentAt: BigInt(a.sent_at), answeredAt: BigInt(a.answered_at) };
+    const o = { canonical: null, digest: null, valid: errOf(() => snp07.verifyStatus(r, versions07(i.versions))), names: errOf(() => snp07.statusNames(r, st, asked)) };
+    try {
+      const enc = snp07.statusBytes(r.body);
+      [o.canonical, o.digest] = [toHex(enc), bytes.sha256Hex(enc)];
+    } catch (e) {
+      if (snp07.errName(e) !== "receipt-shape") throw e;
+    }
+    return o;
+  },
+  payment_receipts(i) {
+    const j = i.receipt;
+    const r = snp07.pb.PaymentReceipt.create({
+      body: withUnknown(snp07.pb.PaymentBody.create({
+        receiptPubkey: fromHex(j.receipt_pubkey), announcer: fromHex(j.announcer), group: j.group, key: fromHex(j.key), orderId: fromHex(j.order_id),
+        paymentHash: fromHex(j.payment_hash), announcement: j.announcement, msat: BigInt(j.msat), receivedMsat: BigInt(j.received_msat),
+        settledAt: BigInt(j.settled_at), seconds: BigInt(j.seconds), heldMsat: BigInt(j.held_msat), heldReason: j.held_reason,
+        overpaidMsat: BigInt(j.overpaid_msat), surplus: j.surplus, paidUntil: BigInt(j.paid_until), bookedAt: BigInt(j.booked_at),
+      }), j.unknown),
+      sig: fromHex(j.sig),
+      tag: j.tag ?? "",
+    });
+    const od = i.order;
+    const order = { key: fixedHex(od.key, 32), announcer: fixedHex(od.announcer, 32), group: od.group, orderId: fixedHex(od.order_id, 16),
+      invoices: od.invoices.map((v) => ({ paymentHash: fixedHex(v.payment_hash, 32), announcement: v.announcement, msat: BigInt(v.msat) })) };
+    const o = { canonical: null, digest: null, valid: errOf(() => snp07.verifyPayment(r, versions07(i.versions))), names: errOf(() => snp07.paymentNames(r, order)) };
+    try {
+      const enc = snp07.paymentBytes(r.body);
+      [o.canonical, o.digest] = [toHex(enc), bytes.sha256Hex(enc)];
+    } catch (e) {
+      if (snp07.errName(e) !== "receipt-shape") throw e;
+    }
+    return o;
   },
   refusals(i) {
     const md = i.metadata ?? {};
@@ -1107,6 +1198,15 @@ const SNP07_SECTIONS = {
     return o;
   },
 };
+
+function errOf(f) {
+  try {
+    f();
+    return null;
+  } catch (e) {
+    return snp07.errName(e);
+  }
+}
 
 function snp07File(v) {
   const out = {};

@@ -14,11 +14,11 @@ const P = "sharenote.snp07.v1";
 /** The messages of snp07.proto in declaration order (the ones the codec also knows from other files are not listed). */
 const ORDER = [
   "WorkRequest", "ChainPayout", "Template", "Full", "AuxTree", "AuxEntry", "AuxCommit", "AuxRef", "AuxDelta", "Omitted",
-  "ChainEventsRequest", "ChainEvent", "BlockSubmission", "BlockResult", "ChainResult", "BlockStatusRequest", "BlockRef",
-  "BlockState", "SubmitReceipt", "ReceiptBody", "BlockReport", "CheckedTemplate", "ChainHeader", "ChainInfoRequest", "ChainInfoResponse",
+  "Heartbeat", "ChainEventsRequest", "ChainEvent", "BlockSubmission", "BlockResult", "ChainResult", "BlockStatusRequest", "BlockRef",
+  "BlockState", "SubmitReceipt", "ReceiptBody", "BlockReport", "CheckedTemplate", "ChainHeader", "StatusReceipt", "StatusBody", "ChainInfoRequest", "ChainInfoResponse",
   "VersionInfo", "VersionGroup", "ChainView", "HeaderAt", "AccountRequest", "AccountInfo", "SessionVersion",
   "FeeOnlyAccess", "Prepaid", "NextVersion", "CreditEntry", "ZapCredit", "ManualCredit", "AdjustmentCredit",
-  "AdjustmentBody", "HeldPayment",
+  "AdjustmentBody", "HeldPayment", "PaymentReceipt", "PaymentBody",
 ] as const satisfies readonly (keyof typeof pb)[];
 
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);

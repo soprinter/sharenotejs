@@ -21,6 +21,8 @@ import { NOW, SK, paidZaps, pk, sk, vector } from "./helpers.js";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
+// every access payment has an order (SPEC1-15)
+const ANY_ORDER = new Uint8Array(16).fill(0x0f);
 const fixedHex = (s: string, n: number) => {
   const b = fromHexStrict(s);
   if (b.length !== n) throw new Error(`want ${n} bytes`);
@@ -450,7 +452,7 @@ describe("credits: one refusal order; an unmappable payment held at what arrived
   const v = { id: "c".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 60_000n, minHours: 1n };
   const book: snp07.Book = { versions: [v] };
   const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-  const pay = { hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: "d".repeat(64) }; // unmappable
+  const pay = { order: ANY_ORDER, hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: "d".repeat(64) }; // unmappable
   const D = 86400n;
 
   it("received short and unmappable: unmappable, held whole at what arrived, no excess", () => {

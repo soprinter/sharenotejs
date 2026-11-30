@@ -241,12 +241,36 @@ export class ReplayGuard {
 export interface AuthCheck {
   /** The endpoint's url, exactly as announced. */
   readonly endpointUrl: string;
-  /** The NSP's last start (Unix seconds): an event created before it is auth-replayed. 0: none. */
+  /**
+   * The NSP's last start (Unix seconds, a fraction allowed): an event created before it is auth-replayed — a
+   * created_at of the start's own second too when the start has a fraction, the start rounded up (HASHUB-2004). An
+   * NSP passes {@link startAfter}(its start, the highest created_at it accepted before). 0: none.
+   */
   readonly started: number;
   /** Accepted event ids, a quota per key; absent checks no replay (tests only). */
   readonly replay?: ReplayGuard;
   /** The NSP's clock, Unix seconds. */
   readonly now: () => number;
+  /**
+   * Called with each accepted event's key and created_at, after its id is recorded and before the call is answered: the NSP
+   * keeps each key's highest past its stop across a restart (HASHUB-2004, SPEC1-16: per key). A throw refuses the call rate-limited, retry_after 1.
+   */
+  readonly accepted?: (key: string, createdAt: number) => void;
+  /**
+   * The highest created_at the NSP accepted from `key` before its last start (0: none): that key's start bound is
+   * {@link startAfter}(started, it), so a key that sent an event dated ahead holds back only itself (SPEC1-16).
+   */
+  readonly highestBefore?: (key: string) => number;
+}
+
+/**
+ * The started of an NSP that starts at start (Unix seconds) after accepting events up to created_at highest before
+ * it: the later of start and highest + 1 (SNP-07 §Auth). An event dated ahead of the NSP's clock, inside the window,
+ * accepted before a restart is then auth-replayed after it. highest <= 0 is none kept.
+ */
+export function startAfter(start: number, highest: number): number {
+  if (!(highest > 0) || highest >= 2 ** 62) return start;
+  return Math.max(start, highest + 1);
 }
 
 const MAX_UNIX = 2 ** 62 - 1;
@@ -301,7 +325,10 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
   const e = ev as NostrEvent;
   if (!authShape(e)) return refuse("auth-invalid", "shape");
   const createdAt = e.created_at;
-  if (a.started !== 0 && typeof createdAt === "number" && createdAt < a.started && createdAt <= 2 ** 62) return refuse("auth-replayed");
+  if (a.started !== 0 && typeof createdAt === "number" && createdAt <= 2 ** 62) {
+    const bound = a.highestBefore && typeof e.pubkey === "string" ? startAfter(a.started, a.highestBefore(e.pubkey)) : a.started;
+    if (createdAt < bound) return refuse("auth-replayed");
+  }
   // 1. kind 27235 from a key in its one spelling; 2. the signature
   if (e.kind !== KIND_HTTP_AUTH || typeof e.pubkey !== "string" || !lowerHex64(e.pubkey) || !verifyEvent(e)) return refuse("auth-invalid", "bad-sig");
   // 3. the window, in whole seconds as Go's now.Unix() (P3R7-ATT-07: a fractional now never moves the boundary)
@@ -328,6 +355,13 @@ export function verifyAuth(a: AuthCheck, ev: unknown, fullMethod: string, receiv
     if (u === "full") return limited("auth replay cache full");
     if (u === "key-quota") return limited("this key's auth quota is used up");
     if (u === "nearly-full") return limited("auth replay memory nearly full: only keys this NSP serves get in until ids expire");
+  }
+  if (a.accepted) {
+    try {
+      a.accepted(e.pubkey, createdAt);
+    } catch {
+      return { refusal: new Refusal("rate-limited", "auth accept not kept", { retry_after: "1" }) };
+    }
   }
   return { key: e.pubkey };
 }

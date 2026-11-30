@@ -30,6 +30,8 @@ type Any = any;
 
 // ---------------------------------------------------------------------------------------------- SNP-01 reading
 
+// every access payment has an order (SPEC1-15)
+const ANY_ORDER = new Uint8Array(16).fill(0x0f);
 describe("strict reading: bytes that are not UTF-8 are malformed, never U+FFFD (P3F3-4)", () => {
   const good = signEvent({ kind: 1, created_at: NOW, tags: [["d", "ask"]], content: "hi" }, sk(SK.ALICE));
   const text = JSON.stringify(good);
@@ -508,7 +510,7 @@ describe("block reports: false refusals re-run on the bound bytes, withheld back
 describe("credits: hash memory over 400 days, the excess of an unmappable payment (P3F3-6)", () => {
   const book: snp07.Book = { versions: [{ id: "c".repeat(64), createdAt: 100n, effectiveAt: 100n, hourly: true, priceMsat: 60_000n, minHours: 1n }] };
   const acc: snp07.Account = { creditSeq: 0n, carry: 0n, zaps: [], graceUsed: {} };
-  const pay = { hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: "c".repeat(64) };
+  const pay = { order: ANY_ORDER, hash: new Uint8Array(32).fill(1), msat: 60_000n, settledAt: 1000n, version: "c".repeat(64) };
   const cap31 = 31n * 86400n;
 
   it("a payment credited under a 31-d cap is refused duplicate under a 400-d cap 36 d later, and 1 s before 400 d", () => {

@@ -180,6 +180,15 @@ export interface Account {
   readonly graceUsed: Readonly<Record<string, bigint>>;
   /** The hashes taken, over the cap horizon (absent: none). */
   readonly payments?: readonly PaymentRecord[];
+  /** The orders booked, over the same horizon (absent: none): a later payment of one is a surplus. */
+  readonly orders?: readonly OrderRecord[];
+}
+
+/** An order an account booked a payment of (SNP-07 §Crediting, Orders), kept as long as a {@link PaymentRecord}. */
+export interface OrderRecord {
+  /** 16 bytes. */
+  readonly order: Uint8Array;
+  readonly settledAt: bigint;
 }
 
 /**
@@ -194,6 +203,8 @@ export interface Payment {
   readonly settledAt: bigint;
   /** The version its zap request's e names. */
   readonly version: string;
+  /** The zap request's order id (16 bytes); absent or all zero is no order: credit refuses it (`access-zap`). */
+  readonly order?: Uint8Array;
 }
 
 /** The part of a payment not credited. */
@@ -218,6 +229,8 @@ export interface CreditOutcome {
   readonly held?: Held;
   /** The part received above the zap request's amount, HELD_REASON_OVERPAID; absent when none. */
   readonly excess?: Held;
+  /** A later payment of an order the account booked before (SNP-07 §Crediting, Orders). */
+  readonly surplus: boolean;
   readonly account: Account;
   /**
    * `unmappable` when the payment names no hourly version of the group; `overflow` when a value would pass 2^64 − 1
@@ -282,7 +295,24 @@ function creditInputsInRange(acc: Account, p: Payment, now: bigint, capSeconds: 
  * returned unchanged, the payment left to the operator.
  */
 export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): CreditOutcome {
-  const refuse = (code: "overflow" | "cap-range" | "duplicate" | "payment-horizon" | "received"): CreditOutcome => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
+  // no access payment without an order (the callback refuses such a zap request): refused first, account unchanged
+  const order = p.order && p.order.length === ORDER_ID_SIZE && p.order.some((b) => b !== 0) ? p.order : undefined;
+  if (!order) return { credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error("access-zap"), surplus: false };
+  const r = creditPayment(acc0, p, book, now, capSeconds);
+  // An order is fulfilled once (SNP-07 §Crediting, Orders): a later payment of a booked order is a surplus, booked by
+  // the same steps. A refusal books nothing, nor does an unmappable payment (no version, no receipt).
+  if (r.error) return { ...r, surplus: false };
+  const keep = MAX_CAP_SECONDS;
+  const orders = (acc0.orders ?? []).filter((o) => !(o.settledAt + keep <= U64 && o.settledAt + keep <= now));
+  const surplus = orders.some((o) => bytesEqual(o.order, order));
+  if (!surplus) orders.push({ order: order.slice(), settledAt: p.settledAt });
+  return { ...r, surplus, account: { ...r.account, orders } };
+}
+
+type Booked = Omit<CreditOutcome, "surplus">;
+
+function creditPayment(acc0: Account, p: Payment, book: Book, now: bigint, capSeconds: bigint): Booked {
+  const refuse = (code: "overflow" | "cap-range" | "duplicate" | "payment-horizon" | "received"): Booked => ({ credited: false, seconds: 0n, uncreditedMsat: 0n, account: acc0, error: new Snp07Error(code) });
   const overflow = () => refuse("overflow");
   // the refusals, in one order (SNP-07 §Crediting, P3F5-7): cap-range, overflow, duplicate, payment-horizon,
   // unmappable, then received
@@ -322,8 +352,8 @@ export function credit(acc0: Account, p: Payment, book: Book, now: bigint, capSe
     };
   }
   const excess: Held | undefined = x > 0n ? { reason: HeldReason.OVERPAID, msat: x, capSeconds: 0n, listed: x >= e.priceMsat, whole: false } : undefined;
-  const withExcess = (o: CreditOutcome): CreditOutcome => (excess && !o.error ? { ...o, excess } : o);
-  const whole = (reason: number, by?: Version): CreditOutcome =>
+  const withExcess = (o: Booked): Booked => (excess && !o.error ? { ...o, excess } : o);
+  const whole = (reason: number, by?: Version): Booked =>
     withExcess({
       credited: false,
       seconds: 0n,
@@ -460,7 +490,7 @@ export function creditPlausible(seconds: bigint, priceMsat: bigint, msat: bigint
  * The tags of an access zap request: p = the announcer, amount, relays (the Zap's relays first, then up to 8 of the
  * payer's own not already listed), e = the accepted version, group.
  */
-export function accessZapTags(announcer: string, version: string, group: string, msat: bigint, zapRelays: readonly string[], own: readonly string[]): string[][] {
+export function accessZapTags(announcer: string, version: string, group: string, order: string, msat: bigint, zapRelays: readonly string[], own: readonly string[]): string[][] {
   u64("msat", msat);
   const relays = ["relays", ...zapRelays];
   let n = 0;
@@ -469,23 +499,44 @@ export function accessZapTags(announcer: string, version: string, group: string,
     relays.push(r);
     n++;
   }
-  return [["p", announcer], ["amount", msat.toString()], relays, ["e", version], ["group", group]];
+  return [["p", announcer], ["amount", msat.toString()], relays, ["e", version], ["group", group], ["order", order]];
+}
+
+/** The size of an order id: 16 random bytes, 32 lowercase hex characters in a zap request (SNP-07 §Paying). */
+export const ORDER_ID_SIZE = 16;
+
+/** Draws an order id, once per purchase: never all zero. */
+export function newOrderId(): Uint8Array {
+  for (;;) {
+    const o = globalThis.crypto.getRandomValues(new Uint8Array(ORDER_ID_SIZE));
+    if (o.some((b) => b !== 0)) return o;
+  }
+}
+
+/** Reads an order tag's value: exactly 32 lowercase hex characters, not all zero (no order); else undefined. */
+export function parseOrderId(s: string): Uint8Array | undefined {
+  if (!/^[0-9a-f]{32}$/.test(s) || /^0{32}$/.test(s)) return undefined;
+  return Uint8Array.from(s.match(/../g)!.map((h) => parseInt(h, 16)));
 }
 
 /**
- * What an access zap request pays for: its e and group, when it has exactly one p equal to the announcer and
- * exactly one e and one group; else `access-zap`.
+ * What an access zap request pays for: its e, group and order, when it has exactly one p equal to the announcer and
+ * exactly one e, one group and one order of 32 lowercase hex characters; else `access-zap`.
  */
-export function accessZapTarget(tags: readonly (readonly string[])[], announcer: string): { version: string; group: string } {
+export function accessZapTarget(tags: readonly (readonly string[])[], announcer: string): { version: string; group: string; order: Uint8Array } {
   const p: string[] = [];
   const e: string[] = [];
   const g: string[] = [];
+  const o: string[] = [];
   for (const t of tags) {
     if (t.length < 2) continue;
     if (t[0] === "p") p.push(t[1]!);
     else if (t[0] === "e") e.push(t[1]!);
     else if (t[0] === "group") g.push(t[1]!);
+    else if (t[0] === "order") o.push(t[1]!);
   }
-  if (p.length !== 1 || p[0] !== announcer || e.length !== 1 || g.length !== 1) throw new Snp07Error("access-zap");
-  return { version: e[0]!, group: g[0]! };
+  if (p.length !== 1 || p[0] !== announcer || e.length !== 1 || g.length !== 1 || o.length !== 1) throw new Snp07Error("access-zap");
+  const order = parseOrderId(o[0]!);
+  if (!order) throw new Snp07Error("access-zap");
+  return { version: e[0]!, group: g[0]!, order };
 }

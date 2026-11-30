@@ -8,6 +8,7 @@ import { bytesEqual, concatBytes } from "../bytes.js";
 import { COMMITMENT_SIZE, HEADER_SIZE, MAX_AUX_HEIGHT, MAX_BRANCH } from "../snp02/index.js";
 import { type ChainId, isChainId } from "../types/index.js";
 import { Snp07Error } from "./errors.js";
+import type { Heartbeat } from "./heartbeat.js";
 import type { AuxCommitMsg, AuxDelta, AuxTreeMsg, Full, OmittedMsg, TemplateMsg } from "./messages.js";
 import { pb } from "./messages.js";
 
@@ -229,7 +230,7 @@ function checkIdToken(m: TemplateMsg): void {
 
 /** Whether a delivery error asks the client to discard the template and reopen the stream. */
 export function reopens(err: unknown): boolean {
-  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain", "stream-chains", "features"].includes(err.code);
+  return err instanceof Snp07Error && ["unknown-case", "unknown-base", "unknown-ref", "first-not-full", "delta-chain", "stream-chains", "features", "repeat", "heartbeat"].includes(err.code);
 }
 
 /** Bounds a feature's part after "snpNN.". */
@@ -252,6 +253,8 @@ export function featureName(s: string): boolean {
  */
 export class Stream {
   private last: Template | undefined;
+  /** The id of the template message last written, decoded or not; undefined before the first. */
+  private lastId: Uint8Array | undefined;
   private written: Map<ChainId, AuxCommit> | undefined;
   private inEffect: string[] = [];
 
@@ -280,8 +283,13 @@ export class Stream {
     return this.last && cloneTemplate(this.last);
   }
 
-  /** Decodes the next message into the template it carries (a copy), or throws; the result still has to pass Check. */
+  /**
+   * Decodes the next message into the template it carries (a copy), or throws; the result still has to pass Check.
+   * A heartbeat is no template: `not-template`, the stream unchanged ({@link read} reads it). A template with the id
+   * of the template last written is `repeat` (every template is new work).
+   */
   apply(m: TemplateMsg): Template {
+    if (m.body?.case === "heartbeat") throw new Snp07Error("not-template");
     try {
       this.last = this.resolve(m);
     } catch (e) {
@@ -291,8 +299,27 @@ export class Stream {
     return cloneTemplate(this.last);
   }
 
+  /**
+   * Reads the next message: a template ({@link apply}) or a heartbeat, checked against the template last written
+   * (SNP-07 §Heartbeat). A heartbeat changes nothing of the stream; a delivery error ({@link reopens}) asks for a reopen.
+   */
+  read(m: TemplateMsg): { template: Template; heartbeat?: undefined } | { template?: undefined; heartbeat: Heartbeat } {
+    if (m.body?.case !== "heartbeat") return { template: this.apply(m) };
+    const b = m.body.value;
+    try {
+      if (this.lastId === undefined) throw new Snp07Error("first-not-full");
+      if (m.id.length > 0 || m.token.length > 0 || b.tip.length !== 32 || !bytesEqual(b.templateId, this.lastId)) throw new Snp07Error("heartbeat");
+    } catch (e) {
+      this.last = undefined;
+      throw e;
+    }
+    return { heartbeat: { templateId: b.templateId.slice(), height: b.height, tip: b.tip.slice(), tipAge: b.tipAge } };
+  }
+
   private resolve(m: TemplateMsg): Template {
     checkIdToken(m);
+    if (this.lastId !== undefined && bytesEqual(m.id, this.lastId)) throw new Snp07Error("repeat");
+    this.lastId = m.id.slice(); // a copy: the message's bytes may be reused by the caller
     const b = m.body;
     if (b?.case === "full") {
       const f = b.value;
