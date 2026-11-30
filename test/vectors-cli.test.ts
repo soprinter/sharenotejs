@@ -99,7 +99,7 @@ describe("parity CLI over the vectors", () => {
         expect(got[s][i].outcome, `${s}/${c.case}`).toEqual(c.expect);
         n++;
       });
-    expect(n).toBe(915); // H5S5F1 jcs trailing data; near-2^64 proven, block_rows (another announcer, another submitter, no announcer, export at 2^64 − 1), jcs; H5-EV-1 can_move, proven, block_rows; SPEC1-22b first Full life, sibling, backoff; SPEC1-22 fee refreshes no sign of life; SPEC1FO unproven clock + failback hold; SPEC1F6 cross-source rule removed (SPEC1-21) + SPEC1F5 branch rule + SPEC1F3 derived heights + SPEC1F2 quorum + SPEC1F1: freshness by header, orders, per-key bound; SPEC-1: heartbeat, freshness, status and payment receipts, orders, the start bound; P3 R11: the adjust case with its sig in upper case; P3 R12: an ignored 4400-digit literal
+    expect(n).toBe(916); // H5S5FO two submit receipts, the earliest starts the window; H5S5F1 jcs trailing data; near-2^64 proven, block_rows (another announcer, another submitter, no announcer, export at 2^64 − 1), jcs; H5-EV-1 can_move, proven, block_rows; SPEC1-22b first Full life, sibling, backoff; SPEC1-22 fee refreshes no sign of life; SPEC1FO unproven clock + failback hold; SPEC1F6 cross-source rule removed (SPEC1-21) + SPEC1F5 branch rule + SPEC1F3 derived heights + SPEC1F2 quorum + SPEC1F1: freshness by header, orders, per-key bound; SPEC-1: heartbeat, freshness, status and payment receipts, orders, the start bound; P3 R11: the adjust case with its sig in upper case; P3 R12: an ignored 4400-digit literal
   });
 
   it("snp09: payments and the header", () => {
