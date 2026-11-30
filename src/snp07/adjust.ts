@@ -27,6 +27,7 @@ export function adjustmentBytes(b: AdjustmentBody): Uint8Array {
   const p = b.entitlement?.case === "prepaid" ? b.entitlement.value : undefined;
   if (!p || p.graceUntil !== 0n || p.creditSeq !== 0n || p.credits.length !== 0 || p.held.length !== 0 || p.carry !== 0n) throw new Snp07Error("adjust-body");
   if (!deltaFits(p.paidUntil, b.previousPaidUntil, b.seconds, b.reason)) throw new Snp07Error("adjust-body", "seconds is not paid_until − previous_paid_until, or its sign does not fit the reason");
+  if (!counterpartFits(b)) throw new Snp07Error("adjust-body", "the counterpart does not fit the reason (a transfer names the other key, a decrease none)");
   try {
     return pb.AdjustmentBody.canonical(b);
   } catch (e) {
@@ -42,6 +43,13 @@ export function deltaFits(until: bigint, prev: bigint, seconds: bigint, reason: 
   if (reason === "decrease") return seconds < 0n;
   if (reason === "transfer") return seconds !== 0n;
   return false; // a reason outside the closed set {decrease, transfer} has no canonical form
+}
+
+/** Whether b's counterpart fits its reason: a transfer names the other side's key (32 bytes, not b's own), a decrease none. */
+export function counterpartFits(b: AdjustmentBody): boolean {
+  const c = b.counterpart ?? new Uint8Array();
+  if (b.reason === "transfer") return c.length === 32 && !(b.key.length === 32 && c.every((x, i) => x === b.key[i]));
+  return c.length === 0;
 }
 
 /** The unsigned kind:27235 event of an adjustment: u = snp07-adjust:<announcer>, POST, payload = SHA-256 of the body. */

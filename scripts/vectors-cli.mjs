@@ -724,6 +724,7 @@ function body07(j) {
     createdAt: BigInt(j.created_at),
     previousPaidUntil: BigInt(j.previous_paid_until ?? 0),
     seconds: BigInt(j.seconds ?? 0),
+    counterpart: fromHex(j.counterpart ?? ""),
   });
 }
 
@@ -1059,6 +1060,14 @@ const SNP07_SECTIONS = {
       return { error: null, adjust_id: b.adjustId, credit_seq: num(b.creditSeq) };
     } catch (e) {
       return { error: snp07.errName(e), adjust_id: null, credit_seq: null };
+    }
+  },
+  transfer_request(i) {
+    try {
+      const r = snp07.verifyTransferRequest(i.event, i.announcer, Number(i.now));
+      return { error: null, from: r.from, to: r.to, id: r.id };
+    } catch (e) {
+      return { error: snp07.errName(e), from: null, to: null, id: null };
     }
   },
   adjust_check(i) {

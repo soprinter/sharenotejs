@@ -11,6 +11,11 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Added — sdk/xfer (2026-11-30, V1-XFER)
+
+- `snp07`: `newTransferRequestEvent`, `verifyTransferRequest`, `TRANSFER_URL_PREFIX`; `AdjustmentBody.counterpart`
+  and `counterpartFits` (a transfer names the other key, a decrease none); vectors synced (transfer_request).
+
 ### Added — sdk/spec1 (go-sharenote sdk/spec1, 2026-11-29, SPEC-1)
 
 - `snp07`: `Stream.read`, `appendHeartbeat`, `Freshness`, `tipAgeBound`; `signStatus` / `verifyStatus` /
