@@ -11,6 +11,24 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Fixed — sdk/h5s5 H5S5F1 (go-sharenote sdk/h5s5 8da60e9 + ebe7b47, 2026-11-30, H5 S5 R1)
+
+- `snp07`: `proven` / `verifyBlockRow` times saturate at 2^64 − 1 (ATT-02, Go parity); `firstReceived` — the one start
+  of a status receipt's window for a write path and a verifier (ATT-06); a row naming no announcer (32 zero bytes)
+  verifies no receipt, `receipt-key` at the first (SEC-01: the caller binds the announcer to the row's NSP); `jcs`
+  (RFC 8785 canonical JSON of a JSON text, integers only within ±2^53, error code `jcs-number`; parsed without
+  JSON.parse so no integer is rounded; ATT-08). Vectors: proven `at` / block_rows `exported_at` are decimal strings;
+  new proven and block_rows cases near 2^64, another announcer / submitter, no announcer; section `jcs` (915 snp07
+  cases).
+
+### Added — sdk/h5s5 (go-sharenote sdk/h5s5 36002e6, 2026-11-29, H5-EV-1: snps sdk/h5s5 §Block states)
+
+- `snp07`: `canMove` (the SNP-07 move table), `proven` (a block's signed verdicts → the state a client shows as the
+  NSP's word, with refusals set aside, late arrivals ignored and conflicts listed; `Verdict`, `Conflict`,
+  `ProvenState`), `verifyBlockRow` (one exported block row checked offline: every submit/status receipt valid and
+  naming the row, the time bounds, the claim; `BlockRow`, `RowReceipt`, `RowError` with `index` and, for the claim,
+  `proven`); error code `row-claim`; vectors `can_move`, `proven`, `block_rows` (894 snp07 cases).
+
 ### Added — sdk/spec1 (go-sharenote sdk/spec1, 2026-11-29, SPEC-1)
 
 - `snp07`: `Stream.read`, `appendHeartbeat`, `Freshness`, `tipAgeBound`; `signStatus` / `verifyStatus` /

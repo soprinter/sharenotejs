@@ -677,6 +677,23 @@ function receipt07(j) {
   });
 }
 
+function status07(j) {
+  return snp07.pb.StatusReceipt.create({
+    body: withUnknown(snp07.pb.StatusBody.create({
+      receiptPubkey: fromHex(j.receipt_pubkey), announcer: fromHex(j.announcer), group: j.group, submitter: fromHex(j.submitter),
+      chain: j.chain, block: fromHex(j.block), height: BigInt(j.height), state: j.state, reason: j.reason, recordedAt: BigInt(j.recorded_at),
+    }), j.unknown),
+    sig: fromHex(j.sig),
+    tag: j.tag ?? "",
+  });
+}
+
+/** A ProvenState as the reference prints it. */
+const proven07 = (p) => ({
+  signed: p.signed, state: p.state, reason: p.reason, at: p.at.toString(), index: p.index, refused: p.refused, ignored: p.ignored,
+  conflicts: p.conflicts.map((c) => ({ index: c.index, from: c.from, to: c.to })),
+});
+
 const versions07 = (js) =>
   (js ?? []).map((v) => ({ announcer: fixedHex(v.announcer, 32), service: v.service, id: v.id, createdAt: BigInt(v.created_at), groups: v.groups ?? [], receiptKeys: (v.receipt_keys ?? []).map((k) => fixedHex(k, 32)) }));
 
@@ -1139,15 +1156,7 @@ const SNP07_SECTIONS = {
     return o;
   },
   status_receipts(i) {
-    const j = i.receipt;
-    const r = snp07.pb.StatusReceipt.create({
-      body: withUnknown(snp07.pb.StatusBody.create({
-        receiptPubkey: fromHex(j.receipt_pubkey), announcer: fromHex(j.announcer), group: j.group, submitter: fromHex(j.submitter),
-        chain: j.chain, block: fromHex(j.block), height: BigInt(j.height), state: j.state, reason: j.reason, recordedAt: BigInt(j.recorded_at),
-      }), j.unknown),
-      sig: fromHex(j.sig),
-      tag: j.tag ?? "",
-    });
+    const r = status07(i.receipt);
     const st = { chain: i.state.chain, block: fromHex(i.state.block), height: BigInt(i.state.height), state: i.state.state, reason: i.state.reason };
     const a = i.asked;
     const asked = { submitter: fixedHex(a.submitter, 32), announcer: fixedHex(a.announcer, 32), group: a.group, sentAt: BigInt(a.sent_at), answeredAt: BigInt(a.answered_at) };
@@ -1183,6 +1192,37 @@ const SNP07_SECTIONS = {
       if (snp07.errName(e) !== "receipt-shape") throw e;
     }
     return o;
+  },
+  can_move(i) {
+    return { allowed: snp07.canMove(i.from, i.to) };
+  },
+  proven(i) {
+    return proven07(snp07.proven(i.verdicts.map((v) => ({ state: v.state, reason: v.reason, at: BigInt(v.at) }))));
+  },
+  block_rows(i) {
+    const j = i.row;
+    const row = {
+      chain: j.chain, block: fixedHex(j.block, 32), height: BigInt(j.height), announcer: fixedHex(j.announcer, 32), group: j.group,
+      submitter: fixedHex(j.submitter, 32), submissionDigest: fixedHex(j.submission_digest, 32),
+      receipts: (j.receipts ?? []).map((x) => ({ submit: x.submit ? receipt07(x.submit) : undefined, status: x.status ? status07(x.status) : undefined })),
+      claimSigned: j.claim_signed, claimState: j.claim_state, claimReason: j.claim_reason,
+    };
+    try {
+      return { error: null, index: null, proven: proven07(snp07.verifyBlockRow(row, versions07(i.versions), BigInt(i.exported_at))) };
+    } catch (e) {
+      if (!(e instanceof snp07.RowError)) return { error: snp07.errName(e), index: null, proven: null };
+      return { error: snp07.errName(e), index: e.index, proven: e.index < 0 ? proven07(e.proven) : null };
+    }
+  },
+  jcs(i) {
+    let c;
+    try {
+      c = snp07.jcs(i.json);
+    } catch (e) {
+      const code = snp07.errName(e);
+      return { canonical: null, digest: null, error: code === "other" ? "jcs-json" : code };
+    }
+    return { canonical: c, digest: bytes.sha256Hex(bytes.utf8ToBytes(i.tag + c)), error: null };
   },
   refusals(i) {
     const md = i.metadata ?? {};

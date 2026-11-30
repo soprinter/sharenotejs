@@ -8,6 +8,8 @@
  *   (`cleared`) and the submission (`submission`);
  * - the NSP's block check, separate from the note check (`checkBlock`, B-5);
  * - receipts: canonical encoding, BIP-340 signing and validity, naming its submission; the kind:1736 block report;
+ * - block states: the move table (`canMove`), the signed state (`proven`) and the offline row check (`verifyBlockRow`,
+ *   `firstReceived`); RFC 8785 canonical JSON for a signed export (`jcs`);
  * - access as pure functions: order fit, crediting (grace, budget, carry, cap, holds), fold, adjustments, the billing
  *   state digest; the access zap request;
  * - refusals (code table, classes, downgrade, gRPC status both ways), negotiation reactions, NIP-98 call auth over
@@ -34,3 +36,5 @@ export * from "./access.js";
 export * from "./adjust.js";
 export * from "./heartbeat.js";
 export * from "./signed.js";
+export * from "./proven.js";
+export * from "./jcs.js";
