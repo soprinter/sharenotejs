@@ -33,6 +33,7 @@ const MESSAGES = {
   "stream-owed": "the stream has owed a template on a newer parent tip for 30 s",
   "tip-age": "the NSP's parent tip is older than the chain's normal bound",
   "stream-unproven": "no heartbeat within the tip-age bound since the stream opened",
+  "template-late": "the source named a parent tip and has served no template on it for 30 s",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
