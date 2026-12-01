@@ -1155,6 +1155,29 @@ const SNP07_SECTIONS = {
     }
     return o;
   },
+  late(i) {
+    const l = new snp07.Lateness(i.parent);
+    const o = { since: [], tip: [], overdue: [], stale: [], work: [] };
+    for (const x of i.events) {
+      const flaps = x.flaps ?? 0;
+      if (x.event) {
+        const e = x.event;
+        l.event(snp07.pb.ChainEvent.create({ chain: e.chain, kind: e.kind, height: BigInt(e.height), block: fromHex(e.block), prevBlock: fromHex(e.prev_block), header: fromHex(e.header) }), flaps, x.at);
+      } else if (x.full) l.template(fixedHex(x.full, 32), flaps, x.at);
+      else if (x.resync) l.resync();
+      else if (x.reopen) l.reopen();
+      else if (x.ask) {
+        const late = l.late();
+        const w = l.work();
+        o.since.push(late ? late.since : null);
+        o.tip.push(late ? toHex(late.tip) : null);
+        o.overdue.push(l.overdue(x.at));
+        o.stale.push(l.stale(x.at));
+        o.work.push(w ? { tip: toHex(w.tip), tip_prev: toHex(w.tipPrev), prev_block: toHex(w.prevBlock) } : null);
+      }
+    }
+    return o;
+  },
   status_receipts(i) {
     const r = status07(i.receipt);
     const st = { chain: i.state.chain, block: fromHex(i.state.block), height: BigInt(i.state.height), state: i.state.state, reason: i.state.reason };
