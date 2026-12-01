@@ -36,6 +36,7 @@ export * from "./access.js";
 export * from "./adjust.js";
 export * from "./transfer.js";
 export * from "./heartbeat.js";
+export * from "./late.js";
 export * from "./signed.js";
 export * from "./proven.js";
 export * from "./jcs.js";

@@ -11,6 +11,12 @@ Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharen
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity
 CLI. **Breaking** (R-0: nothing is kept for old clients).
 
+### Added — sdk/noidle (2026-12-01, V1-NOIDLE: snps spec/v1-noidle SNP-07 §Late)
+
+- `Lateness` (a source that named a parent tip and has served no template on it, from its own ChainEvents and Fulls
+  alone; kept across reopens and resyncs), the late grace (1 s doubling per flap, at most 30 s) and the stale code
+  `template-late`. Vectors: section `late` (22 cases).
+
 ### Fixed — sdk/h5s5 H5S5F1 (go-sharenote sdk/h5s5 8da60e9 + ebe7b47, 2026-11-30, H5 S5 R1)
 
 - `snp07`: `proven` / `verifyBlockRow` times saturate at 2^64 − 1 (ATT-02, Go parity); `firstReceived` — the one start
