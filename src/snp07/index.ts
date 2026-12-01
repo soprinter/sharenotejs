@@ -34,6 +34,7 @@ export * from "./falserefusal.js";
 export * from "./auth.js";
 export * from "./access.js";
 export * from "./adjust.js";
+export * from "./transfer.js";
 export * from "./heartbeat.js";
 export * from "./signed.js";
 export * from "./proven.js";

@@ -29,6 +29,11 @@ CLI. **Breaking** (R-0: nothing is kept for old clients).
   naming the row, the time bounds, the claim; `BlockRow`, `RowReceipt`, `RowError` with `index` and, for the claim,
   `proven`); error code `row-claim`; vectors `can_move`, `proven`, `block_rows` (894 snp07 cases).
 
+### Added — sdk/xfer (2026-11-30, V1-XFER)
+
+- `snp07`: `newTransferRequestEvent`, `verifyTransferRequest`, `TRANSFER_URL_PREFIX`; `AdjustmentBody.counterpart`
+  and `counterpartFits` (a transfer names the other key, a decrease none); vectors synced (transfer_request).
+
 ### Added — sdk/spec1 (go-sharenote sdk/spec1, 2026-11-29, SPEC-1)
 
 - `snp07`: `Stream.read`, `appendHeartbeat`, `Freshness`, `tipAgeBound`; `signStatus` / `verifyStatus` /

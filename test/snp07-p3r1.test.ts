@@ -6,7 +6,7 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import fc from "fast-check";
 import { concatBytes, fromHex, toHex } from "../src/bytes.js";
-import { type NostrEvent, signEvent } from "../src/nostr.js";
+import { type NostrEvent, getPublicKey, signEvent } from "../src/nostr.js";
 import * as snp07 from "../src/snp07/index.js";
 import { pb } from "../src/snp07/index.js";
 import { sk, vector } from "./helpers.js";
@@ -655,5 +655,29 @@ describe("order fit with a pending next, adjustment deltas, a payment that fits 
     // 1 s under the cap: credited 1 s, the rest held (not whole), carry the remainder
     const r2 = snp07.credit({ ...acc, entitlement: { announcement: "v1", paidUntil: 999n + cap } }, { order: ANY_ORDER, hash: new Uint8Array(32), msat: 5000n, settledAt: 1000n, version: "v1" }, book, 1000n, cap);
     expect([r2.credited, r2.seconds, r2.held?.whole]).toEqual([true, 1n, false]);
+  });
+});
+
+describe("V1-XFER transfer request", () => {
+  it("round-trips, binds the new key and windows created_at", () => {
+    const oldK = sk(0x51n), newK = sk(0x52n);
+    const to = getPublicKey(newK);
+    const ann = "50db6ced48946673cea8802d704fe3bf1e84e8e20ff9789e4af24d7a8298b47d";
+    const ev = signEvent(snp07.newTransferRequestEvent(to, ann, 1_800_000_000), oldK);
+    const r = snp07.verifyTransferRequest(ev, ann, 1_800_000_000);
+    expect([r.from, r.to, r.id]).toEqual([getPublicKey(oldK), to, ev.id]);
+    expect(() => snp07.verifyTransferRequest(ev, ann, 1_800_000_000 + snp07.TRANSFER_MAX_AGE + 1)).toThrow(/transfer request created_at/);
+    const swapped = signEvent({ ...ev, tags: ev.tags.map((t) => (t[0] === "p" ? ["p", getPublicKey(oldK)] : t)) }, oldK);
+    expect(() => snp07.verifyTransferRequest(swapped, ann, 1_800_000_000)).toThrow();
+  });
+  it("a transfer body needs a counterpart other than its own key", () => {
+    const key = new Uint8Array(32).fill(1);
+    const mk = (reason: string, counterpart: Uint8Array) =>
+      pb.AdjustmentBody.create({ adjustId: "a", key, group: "g", entitlement: { case: "prepaid", value: pb.Prepaid.create({ announcement: "x", paidUntil: 5n }) },
+        creditSeq: 9n, reason, previousPaidUntil: 10n, seconds: -5n, counterpart });
+    expect(() => snp07.adjustmentBytes(mk("transfer", new Uint8Array(32).fill(2)))).not.toThrow();
+    expect(() => snp07.adjustmentBytes(mk("transfer", key))).toThrow();
+    expect(() => snp07.adjustmentBytes(mk("transfer", new Uint8Array()))).toThrow();
+    expect(() => snp07.adjustmentBytes(mk("decrease", new Uint8Array(32).fill(2)))).toThrow();
   });
 });

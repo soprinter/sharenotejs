@@ -673,6 +673,8 @@ export interface AdjustmentBody extends Unknown {
   previousPaidUntil: bigint;
   /** paid_until − previous_paid_until: negative for a decrease. */
   seconds: bigint;
+  /** Transfer only: the other side's client key (32 bytes); empty for a decrease. */
+  counterpart: Uint8Array;
 }
 /** `HeldPayment`. */
 export interface HeldPayment extends Unknown {
@@ -765,6 +767,7 @@ const adjustmentBodyDef = def("sharenote.snp07.v1.AdjustmentBody", [
   F(7, "created_at", "uint64"),
   F(8, "previous_paid_until", "uint64"),
   F(9, "seconds", "sint64"),
+  F(10, "counterpart", "bytes"),
 ]);
 
 // ---------------------------------------------------------------------------------------------- handles
