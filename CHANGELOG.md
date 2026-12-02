@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.0.0-rc.1] - 2026-12-02
+
+Pre-release (npm dist-tag `next`; `latest` stays 1.0.0 until a final 2.0.0). The first release since 1.0.0
+(2026-04-07, the old SNIP protocol): the SNP-01…09 SDK. It contains everything listed below — the entries that follow
+here, and the internal rounds 2.0.0 … 5.6.0 further down, which were never published.
+
+Aligned releases: go-sharenote v2.0.0-rc.1, sharenotelib 2.0.0rc1.
+
+
 Ports plan-nspd P3 with parity on every case of the reference vectors (go-sharenote `p3/types` a35ab07,
 `p3/snp03-05` 46165e9, `p3/snp07` 88d1375, `p3/snp08` c8acd30): every file of snps `vectors/` (INT-2: the P3 files
 under snps' names, in `test/fixtures/vectors` with its MANIFEST) and `extra.json`, byte for byte through the parity

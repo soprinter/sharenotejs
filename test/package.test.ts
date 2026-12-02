@@ -12,7 +12,7 @@ describe("package", () => {
     expect(read("VERSION").trim()).toBe(version);
     expect(lock.version).toBe(version);
     expect(lock.packages[""].version).toBe(version);
-    expect(read("CHANGELOG.md").match(/^## \[(\d+\.\d+\.\d+)\]/m)?.[1]).toBe(version);
+    expect(read("CHANGELOG.md").match(/^## \[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]/m)?.[1]).toBe(version);
   });
 
   it("R5-D-10: yarn test builds first, so the parity CLI runs on dist/ built from src/", () => {

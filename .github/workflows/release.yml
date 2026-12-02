@@ -124,7 +124,9 @@ jobs:
       # (permissions.id-token: write) and authenticates against the configured
       # trusted publisher; provenance is attached automatically (public repo).
       - name: Publish to npm (OIDC trusted publishing)
-        run: npm publish --access public
+        env:
+          VERSION: ${{ steps.changelog.outputs.version }}
+        run: npm publish --access public $( [[ "$VERSION" == *-* ]] && echo --tag next )
 
       # Create the GitHub Release last, with the CHANGELOG.md section above as
       # its notes. gh creates the v<version> tag at this commit.
@@ -132,4 +134,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.changelog.outputs.version }}
-        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file /tmp/release-notes.md
+        run: gh release create "v$VERSION" $( [[ "$VERSION" == *-* ]] && echo --prerelease ) --target "$GITHUB_SHA" --title "v$VERSION" --notes-file /tmp/release-notes.md
