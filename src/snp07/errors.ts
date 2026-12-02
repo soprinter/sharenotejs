@@ -33,6 +33,7 @@ const MESSAGES = {
   "stream-owed": "the stream has owed a template on a newer parent tip for 30 s",
   "tip-age": "the NSP's parent tip is older than the chain's normal bound",
   "stream-unproven": "no heartbeat within the tip-age bound since the stream opened",
+  "template-late": "the source named a parent tip and has served no template on it for 30 s",
   // client checks
   "no-target": "bits encode no target above zero",
   coinbase: "the assembled coinbase does not parse",
@@ -86,6 +87,9 @@ const MESSAGES = {
   "adjust-event": "adjustment event not a valid kind:27235 over the body",
   "adjust-signer": "adjustment signed by a key that is neither an operator key nor the announcer",
   "access-zap": "an access zap request has exactly one p (the announcer), e, group and order",
+  // transfer requests (V1-XFER)
+  "transfer-request": "transfer request not a valid kind:27235 (u snp07-transfer:<announcer>, method POST, one p = the new key, payload = SHA-256 of it)",
+  "transfer-time": "transfer request created_at outside [now - 7 d, now + 10 min]",
   // crediting, in SNP-07 §Crediting's refusal order (P3F5-7)
   "cap-range": "the credit cap is outside 31 to 400 days",
   overflow: "a time or amount of the credit passes 2^64 - 1",

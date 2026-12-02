@@ -741,6 +741,7 @@ function body07(j) {
     createdAt: BigInt(j.created_at),
     previousPaidUntil: BigInt(j.previous_paid_until ?? 0),
     seconds: BigInt(j.seconds ?? 0),
+    counterpart: fromHex(j.counterpart ?? ""),
   });
 }
 
@@ -1078,6 +1079,14 @@ const SNP07_SECTIONS = {
       return { error: snp07.errName(e), adjust_id: null, credit_seq: null };
     }
   },
+  transfer_request(i) {
+    try {
+      const r = snp07.verifyTransferRequest(i.event, i.announcer, Number(i.now));
+      return { error: null, from: r.from, to: r.to, id: r.id };
+    } catch (e) {
+      return { error: snp07.errName(e), from: null, to: null, id: null };
+    }
+  },
   adjust_check(i) {
     const order = (a, b) => i.order.indexOf(a) - i.order.indexOf(b);
     const body = body07(i.body);
@@ -1151,6 +1160,29 @@ const SNP07_SECTIONS = {
         o.unproven.push(f.unproven() !== null);
         o.clean.push(f.clean(e.at));
         o.backoff.push(f.reopenBackoff());
+      }
+    }
+    return o;
+  },
+  late(i) {
+    const l = new snp07.Lateness(i.parent);
+    const o = { since: [], tip: [], overdue: [], stale: [], work: [] };
+    for (const x of i.events) {
+      const flaps = x.flaps ?? 0;
+      if (x.event) {
+        const e = x.event;
+        l.event(snp07.pb.ChainEvent.create({ chain: e.chain, kind: e.kind, height: BigInt(e.height), block: fromHex(e.block), prevBlock: fromHex(e.prev_block), header: fromHex(e.header) }), flaps, x.at);
+      } else if (x.full) l.template(fixedHex(x.full, 32), flaps, x.at);
+      else if (x.resync) l.resync();
+      else if (x.reopen) l.reopen();
+      else if (x.ask) {
+        const late = l.late();
+        const w = l.work();
+        o.since.push(late ? late.since : null);
+        o.tip.push(late ? toHex(late.tip) : null);
+        o.overdue.push(l.overdue(x.at));
+        o.stale.push(l.stale(x.at));
+        o.work.push(w ? { tip: toHex(w.tip), tip_prev: toHex(w.tipPrev), prev_block: toHex(w.prevBlock) } : null);
       }
     }
     return o;
