@@ -376,7 +376,7 @@ describe("SNP-05: the settled set is a chunked sorted list (P3F10-6, P3R10-LAT-0
     expect(new SpanSet().overlaps({ offer: OF, pot: false, from: 1, to: 1 })).toBe(false);
   });
 
-  it("newest first: judging 80 000 one-period payouts costs at most 3.2× judging 40 000 (best of 3; quadratic is 4×)", () => {
+  it("newest first: judging 80 000 one-period payouts costs at most 8× judging 20 000 (best of 3; near-linear is ≈4.6×, quadratic 16×)", () => {
     const l: S.Ledger = { ...ledger(), receipt: (r) => ({ offer: OF, pot: false, period: parseInt(r, 16), final: true }) };
     const payouts = (n: number) =>
       Array.from({ length: n }, (_, k) => {
@@ -397,8 +397,10 @@ describe("SNP-05: the settled set is a chunked sorted list (P3F10-6, P3R10-LAT-0
       return b;
     };
     best(5000); // warm up the JIT
-    const small = best(40_000);
+    // A 4× size gap separates near-linear (≈4.6×) from quadratic (16×) with room for a shared runner's noise:
+    // the 2× gap (2.1× vs 4×) failed CI at 3.25 against 3.2 (2026-12-03).
+    const small = best(20_000);
     const large = best(80_000);
-    expect(large / small, `40k ${small.toFixed(0)} ms, 80k ${large.toFixed(0)} ms`).toBeLessThanOrEqual(3.2);
+    expect(large / small, `20k ${small.toFixed(0)} ms, 80k ${large.toFixed(0)} ms`).toBeLessThanOrEqual(8);
   }, 120_000);
 });
